@@ -8,6 +8,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 
 ## [Unreleased]
 
+### Fixed
+- Reject generated WAVs with a different constant level in each channel.
+  A stereo clip can still carry sound on just one side.
+
 ## [0.3.2] - 2026-11-07
 
 ### Added

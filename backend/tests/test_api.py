@@ -7,7 +7,7 @@ import wave
 
 from helpers import FakeProvider, make_wav, wait_for_job
 
-from app.providers.base import Capability
+from app.providers.base import Capability, pcm_to_wav
 
 
 def _wav_info(data: bytes) -> tuple[int, int, float]:
@@ -191,6 +191,17 @@ def test_silent_output_fails_the_job(api, use_providers):
     assert job["status"] == "error"
     assert job["error"].startswith("SilentOutputError")
     assert job["audio_id"] is None
+
+
+def test_constant_stereo_channels_fail_before_storage(api, use_providers):
+    # Interleaving two different DC offsets looks like a signal even though neither channel changes.
+    wav = pcm_to_wav([[0.25] * 24000, [-0.125] * 24000], 24000)
+    use_providers(FakeProvider("stuck", Capability.MUSIC, wav=wav))
+    job = wait_for_job(api, api.post("/v1/audio/music", json={"prompt": "x"}).json()["id"])
+    assert job["status"] == "error"
+    assert job["error"].startswith("SilentOutputError")
+    assert job["audio_id"] is None and job["audio_url"] is None
+    assert api.get("/v1/storage").json()["audio_files"] == 0
 
 
 def test_speech_error_is_reported_inline(api, use_providers):
