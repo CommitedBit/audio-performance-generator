@@ -1,4 +1,5 @@
 import { get, set as cache } from 'idb-keyval';
+import { accountSignal } from '../api/accountScope';
 import { currentSession } from '../api/accounts';
 import { fetchAudioById } from '../api/client';
 import { newId } from '../lib/id';
@@ -19,13 +20,15 @@ function set(id: string, blob: Blob): Promise<void> {
  * server copy this one is the only one, so failing to keep it still throws.
  */
 export async function saveBlob(blob: Blob, audioId?: string | null): Promise<string> {
-  if (currentSession !== 'disabled' && !audioId) throw new Error('Missing server audio ID');
+  const scope = currentSession === 'disabled' ? undefined : accountSignal();
+  if (scope && !audioId) throw new Error('Missing server audio ID');
   const id = newId();
   try {
     await set(id, blob);
   } catch (err) {
     if (!audioId) throw err;
   }
+  scope?.throwIfAborted();
   return id;
 }
 
@@ -43,12 +46,19 @@ export async function getBlob(id: string): Promise<Blob | undefined> {
  * (older Firefox private windows) counts as an empty one.
  */
 export async function loadClipAudio(clip: Pick<Clip, 'blobId' | 'audioId'>): Promise<Blob> {
+  const scope = currentSession === 'disabled' ? undefined : accountSignal();
   const cached = await getBlob(clip.blobId).catch(() => undefined);
+  // A late cache miss cannot start a download with the next account's cookie.
+  scope?.throwIfAborted();
   if (cached) return cached;
   if (!clip.audioId) {
     throw new Error('audio missing: not cached in this browser, and the clip has no server copy');
   }
   const blob = await fetchAudioById(clip.audioId);
+  if (scope) {
+    scope.throwIfAborted();
+    return blob;
+  }
   // Cached again under the same key, so the next Play stays local. Best
   // effort: the audio is in hand either way.
   await set(clip.blobId, blob).catch(() => {});

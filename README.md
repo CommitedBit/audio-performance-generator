@@ -470,8 +470,8 @@ scans, moves or grants access to files.
 Use a private test installation with a fresh HTTPS origin, a dedicated
 media volume and separate browser profiles. Earlier installations can
 have publicly cached recordings or a saved service key. Signing out cannot
-recall downloaded material. Account switching across open tabs and local
-draft isolation still need verification.
+recall downloaded material. Close other open tabs before handing a shared
+device to someone else.
 
 1. Choose a new catalog in a private, writable directory on local storage.
    Set `STORY_CATALOG` to the absolute file path. From `backend/` run
@@ -488,8 +488,9 @@ draft isolation still need verification.
    network. The default Compose files leave accounts off.
 3. Open **Account**. Sign in, check the session or sign out.
    Switching accounts invalidates the previous browser session on the server.
-   Other devices keep their own sessions. Confirming a change closes any
-   unsaved timeline in that tab once the change succeeds.
+   Other devices keep their own sessions. A successful switch or sign-out
+   closes unsaved timelines and prompts in tabs that share the session.
+   This editor has no durable draft recovery yet.
 
 The gateway serves `GET`, `POST` and `DELETE` at `/v1/session`. The browser
 uses a Secure, HttpOnly, SameSite=Strict cookie. Sessions expire after
@@ -497,6 +498,26 @@ uses a Secure, HttpOnly, SameSite=Strict cookie. Sessions expire after
 digests and salted PBKDF2 password verifiers. Keep TLS termination and
 request throttling at a trusted boundary. This change adds no login rate
 limiter or password recovery flow.
+
+### What happens in other tabs
+
+Account tabs send a change notice through BroadcastChannel or a temporary
+storage marker. The notice carries no identity or story content. Each tab
+checks the cookie with the server. When the account changes, the editor
+stops playback, clears decoded audio and reloads the available models and
+voice list. A delayed response cannot add a clip to the next session, even
+when the same writer signs back in.
+
+The editor hides private content during focus and page restoration checks.
+If the check fails, choose **Retry**. The same writer can resume the
+in-memory work after a successful check. A rejected login leaves the
+previous account in place. A denied recording request leaves the current
+timeline available for a retry. Session expiry closes it.
+
+If both notification mechanisms are blocked, another open window may
+continue showing its previous contents until it checks again. Visible
+tabs check on focus and every minute. Background timers can be delayed.
+Use separate browser profiles on a shared device.
 
 ### Invitations and private project records
 

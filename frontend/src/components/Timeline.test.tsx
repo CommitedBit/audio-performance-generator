@@ -9,6 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'idb-keyval';
 import useProjectStore from '../store/useProjectStore';
 import type { Clip } from '../types/timeline';
+import { accountSignal, pausePlayback, resetAccountScope } from '../api/accountScope';
+import { AudioEngine } from '../engine/AudioEngine';
 import Timeline from './Timeline';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -310,4 +312,113 @@ it('checks the server again before replaying even a previously decoded private c
   } finally {
     mode.mockRestore();
   }
+});
+
+describe('private playback while access changes', () => {
+  beforeEach(async () => {
+    const accounts = await import('../api/accounts');
+    vi.spyOn(accounts, 'currentSession', 'get')
+      .mockReturnValue({ id: 'a', name: 'Ada', kind: 'full', admin: false });
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, blob: async () => AUDIO })));
+    withClips(clip({ blobId: 'boundary', audioId: 'private' }));
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('pauses for an access check without losing the draft or forcing a new sign-in', async () => {
+    const { host } = await renderTimeline();
+    const draft = useProjectStore.getState().project;
+    const scope = accountSignal();
+    await click(host, 'Play');
+    const clear = vi.spyOn(AudioEngine.prototype, 'clearDecodedAudio');
+    await act(async () => {
+      pausePlayback();
+      expect(sources[0].stopped).toBe(true);
+    });
+    expect(clear).toHaveBeenCalledOnce();
+    expect(useProjectStore.getState().playing).toBe(false);
+    expect(useProjectStore.getState().project).toBe(draft);
+    expect(accountSignal()).toBe(scope);
+    expect(scope.aborted).toBe(false);
+    await click(host, 'Play');
+    expect(sources[1].started).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('prevents a pending decode from starting while access is paused', async () => {
+    let finish!: (audio: { duration: number }) => void;
+    const decode = vi.spyOn(FakeContext.prototype, 'decodeAudioData')
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const { host } = await renderTimeline();
+    await click(host, 'Play');
+    expect(decode).toHaveBeenCalledOnce();
+    await act(async () => pausePlayback());
+    expect(useProjectStore.getState().playing).toBe(false);
+    await act(async () => finish({ duration: 10 }));
+    expect(sources).toHaveLength(0);
+    expect(host.querySelector('.error')).toBeNull();
+  });
+
+  it('silences scheduled sources immediately and leaves the new playing flag alone', async () => {
+    const { host } = await renderTimeline();
+    await click(host, 'Play');
+    expect(sources[0].started).toBe(true);
+    await act(async () => {
+      resetAccountScope();
+      expect(sources[0].stopped).toBe(true);
+      // A new editor can start before the old play promise settles.
+      useProjectStore.getState().setPlaying(true);
+    });
+    expect(useProjectStore.getState().playing).toBe(true);
+  });
+
+  it('keeps late failures out of the old editor while it is being replaced', async () => {
+    vi.spyOn(AudioEngine.prototype, 'play').mockImplementationOnce(async () => {
+      resetAccountScope();
+      throw new Error('private clip');
+    });
+    const { host } = await renderTimeline();
+    await click(host, 'Play');
+    expect(host.querySelector('.error')).toBeNull();
+  });
+
+  it('cannot stop a new playback from a stale editor or its cleanup', async () => {
+    const { host, root } = await renderTimeline();
+    await act(async () => {
+      resetAccountScope();
+      useProjectStore.getState().setPlaying(true);
+    });
+    const stop = vi.spyOn(AudioEngine.prototype, 'stop');
+    await click(host, 'Stop');
+    act(() => root.unmount());
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('evicts decoded audio even if the editor has already been left', async () => {
+    const { host, root } = await renderTimeline();
+    await click(host, 'Play');
+    expect(sources).toHaveLength(1);
+    await act(async () => root.unmount());
+    const clear = vi.spyOn(AudioEngine.prototype, 'clearDecodedAudio');
+    resetAccountScope();
+    expect(clear).toHaveBeenCalledOnce();
+  });
+
+  it('discards a delayed decode and blocks Play on the old editor before remount', async () => {
+    let finish!: (audio: { duration: number }) => void;
+    const decode = vi.spyOn(FakeContext.prototype, 'decodeAudioData')
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const { host } = await renderTimeline();
+    await click(host, 'Play');
+    expect(decode).toHaveBeenCalledOnce();
+    await act(async () => {
+      resetAccountScope();
+      useProjectStore.getState().setPlaying(false);
+      finish({ duration: 10 });
+    });
+    expect(sources).toHaveLength(0);
+    await click(host, 'Play');
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(host.querySelector('.error')).toBeNull();
+  });
 });

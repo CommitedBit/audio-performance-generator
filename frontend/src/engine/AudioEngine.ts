@@ -70,7 +70,8 @@ export class AudioEngine {
         Promise.all(clips.map(c => this.buffer(ctx, c))),
         ended,
       ]);
-      if (!buffers) return; // stop() was called while loading
+      // Stop can arrive after the buffers win the race but before we resume.
+      if (!buffers || this.current !== playback) return;
 
       const t0 = ctx.currentTime + START_LEAD;
       let remaining = 0;

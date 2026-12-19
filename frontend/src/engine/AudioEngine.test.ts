@@ -304,6 +304,25 @@ describe('stop', () => {
     expect(ctx().sources).toHaveLength(0);
   });
 
+  it('never schedules after Stop, even when the buffers just became ready', async () => {
+    const engine = new AudioEngine(tenSeconds);
+    const warm = engine.play([clip()]);
+    await settle();
+    finishAll();
+    await warm;
+
+    // Exercise each boundary between a cache hit, Promise.all, the race
+    // and scheduling. Stop can arrive after the buffers won the race.
+    for (let delay = 0; delay <= 6; delay++) {
+      const done = engine.play([clip()]);
+      for (let i = 0; i < delay; i++) await Promise.resolve();
+      const count = ctx().sources.length;
+      engine.stop();
+      await done;
+      expect(ctx().sources).toHaveLength(count);
+    }
+  });
+
   it('is what a second play() does to the first, and the second still plays', async () => {
     const engine = new AudioEngine(tenSeconds);
     const first = engine.play([clip()]);

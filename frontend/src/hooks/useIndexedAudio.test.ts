@@ -1,5 +1,7 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get, set } from 'idb-keyval';
+import { resetAccountScope } from '../api/accountScope';
+import * as client from '../api/client';
 import { loadClipAudio, saveBlob } from './useIndexedAudio';
 
 // No IndexedDB outside a browser; the key it is given is what matters here.
@@ -109,5 +111,40 @@ describe('loadClipAudio', () => {
       name: 'ApiError',
       status: 404,
     });
+  });
+});
+
+describe('private cache operations at an account change', () => {
+  beforeEach(async () => {
+    const accounts = await import('../api/accounts');
+    vi.spyOn(accounts, 'currentSession', 'get')
+      .mockReturnValue({ id: 'a', name: 'Ada', kind: 'full', admin: false });
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('never returns an old generation key to the next account', async () => {
+    const result = saveBlob(new Blob(['private']), 'audio');
+    resetAccountScope();
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  it('does not begin a fetch with a new cookie after checking the cache', async () => {
+    const request = vi.spyOn(client, 'fetchAudioById').mockResolvedValue(new Blob());
+    const result = loadClipAudio({ blobId: 'old', audioId: 'audio' });
+    resetAccountScope();
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('drops a private blob delivered just as the account changes', async () => {
+    vi.spyOn(client, 'fetchAudioById').mockImplementationOnce(async () => {
+      resetAccountScope();
+      return new Blob(['private']);
+    });
+    await expect(loadClipAudio({ blobId: 'old', audioId: 'audio' }))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(set).not.toHaveBeenCalled();
   });
 });

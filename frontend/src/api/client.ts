@@ -7,7 +7,8 @@
  * change.
  */
 
-import { currentSession, mediaApiBase as API_BASE } from './accounts';
+import { currentSession, expireAccount, mediaApiBase as API_BASE } from './accounts';
+import { accountSignal } from './accountScope';
 
 export type Capability = 'voice' | 'music' | 'sfx';
 
@@ -119,10 +120,12 @@ export function setApiKey(key: string): void {
 
 function withAuth(init?: RequestInit): RequestInit {
   if (currentSession !== 'disabled') {
+    const scope = accountSignal();
+    const signal = init?.signal ? AbortSignal.any([scope, init.signal]) : scope;
     const headers = new Headers(init?.headers);
     if (typeof currentSession === 'object') headers.set('X-Story-Account', currentSession.id);
     return {
-      ...init, headers, credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
+      ...init, signal, headers, credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
     };
   }
   const key = getApiKey();
@@ -135,7 +138,10 @@ function withAuth(init?: RequestInit): RequestInit {
 }
 
 function authError(): ApiError {
-  if (currentSession !== 'disabled') return new ApiError(401, 'Sign in on the Account page and try again.');
+  if (currentSession !== 'disabled') {
+    expireAccount();
+    return new ApiError(401, 'Sign in on the Account page and try again.');
+  }
   return new ApiError(
     401,
     getApiKey()
@@ -149,6 +155,8 @@ function isAbortError(err: unknown): boolean {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const scope = accountSignal();
+  if (currentSession === 'signed out' && path !== '/health') throw authError();
   let res: Response;
   try {
     res = await fetch(`${API_BASE}${path}`, withAuth(init));
@@ -162,6 +170,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(0, `cannot reach the model server at ${API_BASE} - is it running?`);
   }
 
+  scope.throwIfAborted();
   if (res.status === 401) throw authError();
   if (!res.ok) {
     // FastAPI puts the useful text in `detail`; keep the status either way.
@@ -172,10 +181,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       /* non-JSON error body; statusText is the best we have */
     }
+    scope.throwIfAborted();
     throw new ApiError(res.status, detail);
   }
 
-  return (await res.json()) as T;
+  const data = await res.json();
+  scope.throwIfAborted();
+  return data as T;
 }
 
 export function fetchModels(signal?: AbortSignal): Promise<ModelsResponse> {
@@ -321,6 +333,8 @@ export async function waitForJob(
   signal?: AbortSignal,
   { cancelOnAbort = false }: WaitOptions = {}
 ): Promise<JobInfo> {
+  const scope = accountSignal();
+  if (currentSession !== 'disabled') signal = signal ? AbortSignal.any([signal, scope]) : scope;
   let current = job;
   let delay = POLL_FIRST_MS;
   let failingSince: number | null = null;
@@ -344,7 +358,8 @@ export async function waitForJob(
   } catch (err) {
     // Stopping the poll alone leaves a queued job to take its turn on the GPU
     // and produce audio nobody collects.
-    if (cancelOnAbort && isAbortError(err)) abandonJob(current.id);
+    // The replacement account must never send a DELETE for the old job.
+    if (!scope.aborted && cancelOnAbort && isAbortError(err)) abandonJob(current.id);
     throw err;
   }
 
@@ -358,10 +373,15 @@ export async function waitForJob(
 }
 
 async function getAudio(path: string): Promise<Blob> {
+  const scope = accountSignal();
+  if (currentSession === 'signed out') throw authError();
   const res = await fetch(`${API_BASE}${path}`, withAuth());
+  scope.throwIfAborted();
   if (res.status === 401) throw authError();
   if (!res.ok) throw new ApiError(res.status, `could not fetch audio: ${res.statusText}`);
-  return await res.blob();
+  const blob = await res.blob();
+  scope.throwIfAborted();
+  return blob;
 }
 
 /** Fetch the finished audio so it can be cached locally and decoded. */
@@ -393,13 +413,18 @@ export async function generateAudio(
   signal?: AbortSignal,
   onUpdate?: (job: JobInfo) => void
 ): Promise<{ job: JobInfo; blob: Blob }> {
+  const scope = accountSignal();
   let job = await generate(capability, opts, signal);
+  scope.throwIfAborted();
   onUpdate?.(job);
   // Voice returns finished work; music and sfx come back queued.
   if (job.status !== 'done') {
     job = await waitForJob(job, onUpdate, signal, { cancelOnAbort: true });
   }
-  return { job, blob: await fetchAudio(job) };
+  scope.throwIfAborted();
+  const blob = await fetchAudio(job);
+  scope.throwIfAborted();
+  return { job, blob };
 }
 
 // -- voice clone references ---------------------------------------------------
