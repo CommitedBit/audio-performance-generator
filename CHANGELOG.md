@@ -8,6 +8,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 
 ## [Unreleased]
 
+### Fixed
+- Leaving the editor stops a pending audio download. A late download,
+  cache write or decode can no longer add a clip after you return.
+
 ## [0.3.2] - 2026-11-07
 
 ### Added
