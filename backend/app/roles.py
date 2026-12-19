@@ -73,6 +73,11 @@ def change(
     if role == "remove":
         db.execute("DELETE FROM memberships WHERE project_id = ? AND account_id = ?", (project_id, account_id))
     else:
+        # Deleting a membership cascades. A demotion keeps the row, so
+        # explicitly end every grant before a later promotion can reuse it.
+        if role != previous_role and db.execute("PRAGMA user_version").fetchone()[0] >= 5:
+            db.execute("DELETE FROM editor_grants WHERE project_id = ? AND account_id = ?", (project_id, account_id))
+            db.execute("DELETE FROM voice_grants WHERE project_id = ? AND account_id = ?", (project_id, account_id))
         db.execute(
             "UPDATE memberships SET role = ? WHERE project_id = ? AND account_id = ?",
             (role, project_id, account_id),

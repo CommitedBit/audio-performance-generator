@@ -1,7 +1,7 @@
 """Explicit, reversible SQLite schema for server projects.
 
 The catalog is a separate file. Migrations never inventory media or choose an
-owner. Rolling back hides the new tables from active use without dropping rows.
+owner. Rollback preserves project data and revokes credentials or grants it can no longer enforce.
 """
 from __future__ import annotations
 
@@ -58,7 +58,23 @@ _TRACKS = {
         name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 80 AND instr(name, char(0)) = 0),
         PRIMARY KEY (project_id, track_id)""",
 }
-_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS)
+_GRANTS = {
+    "editor_grants": """project_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        permission TEXT NOT NULL CHECK (permission IN ('approveMix', 'offline', 'copy')),
+        grantor_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        PRIMARY KEY (project_id, account_id, permission),
+        FOREIGN KEY (project_id, account_id) REFERENCES "{sharing}memberships"(project_id, account_id)
+            ON DELETE CASCADE""",
+    "voice_grants": """project_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        voice_id TEXT NOT NULL REFERENCES "{prefix}media"(id) ON DELETE CASCADE,
+        grantor_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        PRIMARY KEY (project_id, account_id, voice_id),
+        FOREIGN KEY (project_id, account_id) REFERENCES "{sharing}memberships"(project_id, account_id)
+            ON DELETE CASCADE""",
+}
+_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS)
 
 
 class CatalogError(RuntimeError):
@@ -76,7 +92,9 @@ def _schema(version: int, installed: int) -> dict[str, str]:
     for i, group in enumerate(_GROUPS[:installed], 1):
         for name, definition in group.items():
             table = _prefix(i, version) + name
-            columns = definition.format(prefix=_prefix(1, version), auth=_prefix(2, version))
+            columns = definition.format(
+                prefix=_prefix(1, version), auth=_prefix(2, version), sharing=_prefix(3, version),
+            )
             tables[table] = f'CREATE TABLE "{table}" ({columns})'
     return tables
 
@@ -105,7 +123,7 @@ def _rename(db: sqlite3.Connection, tables: dict[str, str], old: str, new: str) 
 
 
 def migrate(path: Path, target: int = len(_GROUPS)) -> None:
-    """Install or park core records (v1), sign-in (v2), sharing (v3) and track names (v4)."""
+    """Install or park records, sign-in, sharing, track names and individual permissions."""
     if type(target) is not int or not 0 <= target <= len(_GROUPS):
         raise ValueError("Unsupported catalog version")
     if target == 0 and not Path(path).exists():
@@ -123,6 +141,11 @@ def migrate(path: Path, target: int = len(_GROUPS)) -> None:
         if not installed:
             db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
         for i in range(current, target, -1):
+            # Older versions can change a role without invalidating its grants.
+            # Reapplying the schema must never revive that earlier consent.
+            if i == 5:
+                db.execute("DELETE FROM editor_grants")
+                db.execute("DELETE FROM voice_grants")
             # Bearer credentials must never spring back to life on upgrade.
             if i == 3:
                 db.execute("DELETE FROM invitations")

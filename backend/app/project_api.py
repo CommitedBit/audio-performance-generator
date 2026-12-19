@@ -8,11 +8,12 @@ from fastapi import APIRouter, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
-from . import catalog, invitations, project_access, records, roles, sessions
+from . import catalog, invitations, permission_api, project_access, records, roles, sessions
 from .session_api import COOKIE, NO_STORE, configuration, error, json_fields
 
 router = APIRouter()
 PROJECTS = "/v1/projects"
+VOICE_PERMISSIONS = "/v1/voice-permissions"
 INVITE = "/v1/invitations"
 ACCEPT = INVITE + "/accept"
 _STORY = PROJECTS + "/{project_id}"
@@ -67,6 +68,14 @@ def _command(
         if not identity or (expected and expected != [identity["id"]]):
             return error(401, "Sign in required")
         actor = identity["id"]
+        if route in ("permissions", VOICE_PERMISSIONS):
+            if version < 5:
+                raise catalog.CatalogError("Individual permissions unavailable")
+            if project_id is None:
+                result = permission_api.voice_permissions(db, actor, fields)
+            else:
+                result = permission_api.project_permissions(db, actor, project_id, fields)
+            return JSONResponse(result, headers=NO_STORE)
         if project_id is not None:
             if version < 4:
                 raise catalog.CatalogError("Project access unavailable")
@@ -87,6 +96,8 @@ def _command(
         raise ValueError("invalid request")
 
 
+@router.get(_STORY + "/permissions")
+@router.post(_STORY + "/permissions")
 @router.get(_STORY + "/access")
 @router.get(_STORY + "/tracks")
 @router.post(_STORY + "/tracks")
@@ -97,6 +108,8 @@ async def project_resource(request: Request, project_id: str) -> Response:
     return await _serve(request, resource, project_id)
 
 
+@router.get(VOICE_PERMISSIONS)
+@router.post(VOICE_PERMISSIONS)
 @router.get(PROJECTS)
 @router.post(PROJECTS)
 @router.post(INVITE)

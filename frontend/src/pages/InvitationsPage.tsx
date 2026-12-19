@@ -1,6 +1,7 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { accountRequest, requestSession, type Project, type Session } from '../api/accounts';
+import Permissions from './Permissions';
 import ProjectAccess from './ProjectAccess';
 
 type Access = { session: Session; projects: Project[] };
@@ -107,6 +108,13 @@ function InvitationForms() {
   const label = projectLabels(access?.projects ?? []);
   const owned = access?.projects.filter(p => p.role === 'owner') ?? [];
 
+  function toggle(key: string) {
+    setCode('');
+    setNotice('');
+    setError('');
+    setExpanded(expanded === key ? undefined : key);
+  }
+
   function submit(action: 'create' | 'project' | 'full' | 'accept') {
     return async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault();
@@ -174,6 +182,10 @@ function InvitationForms() {
           {account ? (
             <>
               <p>Signed in as {account.name} · {account.kind === 'full' ? 'Full account' : 'Guest'}</p>
+              <button type="button" aria-expanded={expanded === 'voices'} onClick={() => toggle('voices')}>
+                Voice permissions
+              </button>
+              {expanded === 'voices' && <Permissions accountId={account.id} onDenied={refresh} />}
               <h2>Your projects</h2>
               <p className="muted">Choose a project to check sharing and track names. Timeline clips and audio generation remain separate.</p>
               {access.projects.length ? (
@@ -181,12 +193,9 @@ function InvitationForms() {
                   {access.projects.map(p => (
                     <li key={p.id}>
                       <button type="button" aria-expanded={expanded === p.id}
-                        aria-label={'Project access for ' + label(p)} onClick={() => {
-                          setCode('');
-                          setNotice('');
-                          setError('');
-                          setExpanded(expanded === p.id ? undefined : p.id);
-                        }}>{label(p)} · {p.role}</button>
+                        aria-label={'Project access for ' + label(p)} onClick={() => toggle(p.id)}>
+                        {label(p)} · {p.role}
+                      </button>
                       {expanded === p.id && (
                         <ProjectAccess id={p.id} label={label(p)} accountId={account.id}
                           onUpdate={updateProject} onDenied={refresh} />
