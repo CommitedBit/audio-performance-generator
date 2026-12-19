@@ -74,9 +74,10 @@ request goes through `docker compose exec`. The steps:
    - **first:** downloads the weights, so allow up to an hour on a fresh volume
    - **warm:** the models are already loaded
    - **cold:** after restarting the model services, the weights load from disk
-4. **Check every clip.** Each must come from the right model, be the right
-   length, and not be silent. The script also records each model's time and
-   peak VRAM.
+4. **Check every clip.** The script checks the model, duration and complete
+   16-bit PCM WAV frames. It measures RMS across all samples and requires
+   variation in at least one channel. A failed check keeps the downloaded
+   clip for inspection. The script also records each model's time and peak VRAM.
 
 Everything lands in `smoke-results/<timestamp>/` (or the new directory
 `--out DIR` names): the clips, `report.txt`, and

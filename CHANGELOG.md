@@ -8,6 +8,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 
 ## [Unreleased]
 
+### Fixed
+- Smoke checks reject malformed, truncated and constant WAV output. They
+  measure every channel and compare duration and signal levels before rounding.
+
 ## [0.3.2] - 2026-11-07
 
 ### Added
