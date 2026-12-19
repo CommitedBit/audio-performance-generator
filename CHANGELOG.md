@@ -8,6 +8,11 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 
 ## [Unreleased]
 
+### Fixed
+- Smoke runs keep completed cases when a later step fails. An unavailable
+  final model inventory fails the run, and log collection errors leave the
+  original failure visible.
+
 ## [0.3.2] - 2026-11-07
 
 ### Added
