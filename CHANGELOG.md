@@ -8,6 +8,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 
 ## [Unreleased]
 
+### Fixed
+- Stop cancels outstanding playback requests. Play can retry a stalled
+  clip immediately, and a late load cannot restart or replace the audio.
+
 ## [0.3.2] - 2026-11-07
 
 ### Added
