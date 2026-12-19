@@ -83,6 +83,9 @@ export class AudioEngine {
         source.buffer = buffers[i];
         source.connect(gain).connect(ctx.destination);
         source.onended = () => {
+          // Chromium can fire ended twice. Counting one source twice cuts
+          // off the other clips when play() reaches its cleanup.
+          source.onended = null;
           if (--remaining === 0) end();
         };
         source.start(plan.when, plan.offset, plan.duration);

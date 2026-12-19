@@ -8,6 +8,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 
 ## [Unreleased]
 
+### Fixed
+- Let longer clips finish when a shorter overlapping clip sends more
+  than one end event.
+
 ## [0.3.2] - 2026-11-07
 
 ### Added

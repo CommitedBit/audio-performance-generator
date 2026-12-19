@@ -255,6 +255,27 @@ describe('play', () => {
     engine.stop();
   });
 
+  it('keeps the longer clip playing when the short source fires ended twice', async () => {
+    const engine = new AudioEngine(tenSeconds);
+    const clips = [clip({ duration: 1 }), clip({ id: 'c2', blobId: 'b2', duration: 5 })];
+    let settled = false;
+    const done = engine.play(clips).then(() => (settled = true));
+    await settle();
+    const [short, long] = ctx().sources;
+
+    short.finish();
+    await settle();
+    // Chromium can deliver a second ended event that the fake's finish() filters out.
+    short.onended?.();
+    await settle();
+    expect(long.stopped).toBe(false);
+    expect(settled).toBe(false);
+
+    long.finish();
+    await done;
+    expect(settled).toBe(true);
+  });
+
   // The playing flag follows this promise, so it must not settle while
   // anything is still sounding.
   it('settles only when the last clip has ended', async () => {
