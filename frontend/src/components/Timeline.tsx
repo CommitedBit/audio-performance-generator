@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError } from '../api/client';
 import useProjectStore, { orderedClips } from '../store/useProjectStore';
 import type { Clip, TrackType } from '../types/timeline';
@@ -27,6 +27,12 @@ export default function Timeline() {
   const setPlaying = useProjectStore(s => s.setPlaying);
   const [error, setError] = useState<string | null>(null);
 
+  const activeEdit = useRef<AbortController | null>(null);
+  const [preview, setPreview] = useState<{ clip: Clip; patch: Partial<Clip> } | null>(null);
+
+  // A release after navigating away must never commit the abandoned edit.
+  useLayoutEffect(() => () => activeEdit.current?.abort(), []);
+
   // The engine outlives this component; leaving the editor stops what it plays.
   useEffect(() => () => engine.stop(), []);
 
@@ -40,53 +46,49 @@ export default function Timeline() {
     });
   };
 
-  const handleMove = (
-    e: React.PointerEvent<HTMLDivElement>,
-    clipId: string,
-    startPx: number
-  ) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const target = e.currentTarget as HTMLElement;
-    let newLeft = startPx;
-    let raf = 0 as number | null;
-    const move = (ev: PointerEvent) => {
-      const delta = ev.clientX - startX;
-      newLeft = Math.max(0, startPx + delta);
-      if (!raf)
-        raf = requestAnimationFrame(() => {
-          target.style.left = `${newLeft}px`;
-          raf = 0;
-        });
-    };
-    const up = () => {
-      document.removeEventListener('pointermove', move);
-      document.removeEventListener('pointerup', up);
-      updateClip(clipId, { start: newLeft / PIXELS_PER_SEC });
-    };
-    document.addEventListener('pointermove', move);
-    document.addEventListener('pointerup', up);
-  };
-
-  const handleTrim = (e: React.PointerEvent<HTMLDivElement>, clip: Clip, side: TrimSide) => {
+  const beginEdit = (e: React.PointerEvent<HTMLDivElement>, clip: Clip, side?: TrimSide) => {
     e.stopPropagation();
+    if (activeEdit.current || e.button !== 0 || !e.isPrimary) return;
     e.preventDefault();
-    const startX = e.clientX;
-    const el = e.currentTarget.parentElement as HTMLElement;
-    let patch: ReturnType<typeof trimClip> | null = null;
+    const { pointerId, clientX } = e;
+    const controller = new window.AbortController();
+    activeEdit.current = controller;
+    const options = { signal: controller.signal };
+    let moved = false;
+    const patchAt = (x: number) => {
+      const delta = (x - clientX) / PIXELS_PER_SEC;
+      return side ? trimClip(clip, side, delta) : { start: Math.max(0, clip.start + delta) };
+    };
+
+    // Keep the preview out of the project until the initiating pointer releases.
     const move = (ev: PointerEvent) => {
-      patch = trimClip(clip, side, (ev.clientX - startX) / PIXELS_PER_SEC);
-      // A left trim moves the clip's left edge, not just its width.
-      el.style.left = `${patch.start * PIXELS_PER_SEC}px`;
-      el.style.width = `${patch.duration * PIXELS_PER_SEC}px`;
+      if (ev.pointerId !== pointerId) return;
+      moved = true;
+      setPreview({ clip, patch: patchAt(ev.clientX) });
     };
-    const up = () => {
-      document.removeEventListener('pointermove', move);
-      document.removeEventListener('pointerup', up);
-      if (patch) updateClip(clip.id, patch);
+    const cancel = () => {
+      controller.abort();
+      activeEdit.current = null;
+      setPreview(null);
     };
-    document.addEventListener('pointermove', move);
-    document.addEventListener('pointerup', up);
+    const finish = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cancel();
+      // A new version of this clip may have arrived during the drag.
+      if (ev.type === 'pointerup' && moved && useProjectStore.getState().project.clips.includes(clip)) {
+        updateClip(clip.id, patchAt(ev.clientX));
+      }
+    };
+
+    // A mouse release outside the window may be missed. Retire that edit
+    // before a new press with the same pointer id reaches a clip.
+    document.addEventListener('pointerdown', finish, { ...options, capture: true });
+    document.addEventListener('pointermove', move, options);
+    document.addEventListener('pointerup', finish, options);
+    document.addEventListener('pointercancel', finish, options);
+    document.addEventListener('lostpointercapture', finish, options);
+    window.addEventListener('blur', cancel, options);
+    window.addEventListener('pagehide', cancel, options);
   };
 
   return (
@@ -104,8 +106,9 @@ export default function Timeline() {
           <div key={track.id} className="track">
             <span className="track-label">{track.name}</span>
             {project.clips.filter(c => c.trackId === track.id).map(c => {
-              const left = c.start * PIXELS_PER_SEC;
-              const width = c.duration * PIXELS_PER_SEC;
+              const patch = preview?.clip === c ? preview.patch : undefined;
+              const left = (patch?.start ?? c.start) * PIXELS_PER_SEC;
+              const width = (patch?.duration ?? c.duration) * PIXELS_PER_SEC;
               return (
                 <div
                   key={c.id}
@@ -119,7 +122,7 @@ export default function Timeline() {
                     height: 48,
                     background: colors[track.type],
                   }}
-                  onPointerDown={e => handleMove(e, c.id, left)}
+                  onPointerDown={e => beginEdit(e, c)}
                 >
                   {c.label && <span className="clip-label">{c.label}</span>}
                   <div
@@ -133,7 +136,7 @@ export default function Timeline() {
                       cursor: 'ew-resize',
                       background: '#fff',
                     }}
-                    onPointerDown={e => handleTrim(e, c, 'left')}
+                    onPointerDown={e => beginEdit(e, c, 'left')}
                   />
                   <div
                     className="right-handle"
@@ -146,7 +149,7 @@ export default function Timeline() {
                       cursor: 'ew-resize',
                       background: '#fff',
                     }}
-                    onPointerDown={e => handleTrim(e, c, 'right')}
+                    onPointerDown={e => beginEdit(e, c, 'right')}
                   />
                 </div>
               );

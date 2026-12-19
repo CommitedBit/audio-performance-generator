@@ -8,6 +8,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 
 ## [Unreleased]
 
+### Fixed
+- Cancel interrupted timeline moves and trims without changing the clip.
+  A second pointer can no longer finish another pointer’s edit.
+
 ## [0.3.2] - 2026-11-07
 
 ### Added
