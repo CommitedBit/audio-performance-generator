@@ -74,7 +74,20 @@ _GRANTS = {
         FOREIGN KEY (project_id, account_id) REFERENCES "{sharing}memberships"(project_id, account_id)
             ON DELETE CASCADE""",
 }
-_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS)
+_MEDIA = {
+    "private_takes": """media_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}media"(id),
+        project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id)""",
+    "project_audio": """project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id),
+        media_id TEXT NOT NULL REFERENCES "{prefix}media"(id),
+        PRIMARY KEY (project_id, media_id)""",
+    "media_relays": """digest BLOB PRIMARY KEY NOT NULL,
+        method TEXT NOT NULL, route TEXT NOT NULL, expires_at INTEGER NOT NULL,
+        session_digest BLOB REFERENCES "{auth}sessions"(digest) ON DELETE CASCADE,
+        project_id TEXT REFERENCES "{prefix}projects"(id),
+        CHECK (session_digest IS NOT NULL OR
+            (method = 'GET' AND route = '/v1/models' AND project_id IS NULL))""",
+}
+_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA)
 
 
 class CatalogError(RuntimeError):
@@ -123,7 +136,7 @@ def _rename(db: sqlite3.Connection, tables: dict[str, str], old: str, new: str) 
 
 
 def migrate(path: Path, target: int = len(_GROUPS)) -> None:
-    """Install or park records, sign-in, sharing, track names and individual permissions."""
+    """Install or park records, sign-in, sharing, track names, permissions and recording access."""
     if type(target) is not int or not 0 <= target <= len(_GROUPS):
         raise ValueError("Unsupported catalog version")
     if target == 0 and not Path(path).exists():
@@ -141,6 +154,8 @@ def migrate(path: Path, target: int = len(_GROUPS)) -> None:
         if not installed:
             db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
         for i in range(current, target, -1):
+            if i == 6:
+                db.execute("DELETE FROM media_relays")
             # Older versions can change a role without invalidating its grants.
             # Reapplying the schema must never revive that earlier consent.
             if i == 5:

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { currentSession } from '../api/accounts';
 import {
   type CapabilityStatus,
   type HealthInfo,
@@ -33,8 +34,10 @@ export default function SettingsPage() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-  const [keyInput, setKeyInput] = useState(getApiKey());
-  const [keySaved, setKeySaved] = useState(getApiKey() !== '');
+  const legacy = currentSession === 'disabled';
+  const canUpload = legacy || (typeof currentSession === 'object' && currentSession.kind === 'full');
+  const [keyInput, setKeyInput] = useState(() => legacy ? getApiKey() : '');
+  const [keySaved, setKeySaved] = useState(keyInput !== '');
 
   useEffect(() => {
     const ac = new AbortController();
@@ -92,24 +95,30 @@ export default function SettingsPage() {
 
   return (
     <div className="panel">
-      <Link to="/account">Account</Link>
-      <h2>Access key</h2>
-      <p className="muted small">
-        Only needed when the server sets <code>API_KEY</code>. Stored in this browser for
-        editor and server requests. Account sign-in is separate.
-      </p>
-      <div className="row">
-        <input
-          type="password"
-          value={keyInput}
-          onChange={e => setKeyInput(e.target.value)}
-          placeholder={keySaved ? '' : 'not set'}
-          autoComplete="off"
-          aria-label="API key"
-        />
-        <button onClick={() => saveKey(keyInput)}>Save</button>
-        {keySaved && <button onClick={() => saveKey('')}>Clear</button>}
-      </div>
+      {legacy ? (
+        <>
+          <Link to="/account">Account</Link>
+          <h2>Access key</h2>
+          <p className="muted small">
+            Only needed when the server sets <code>API_KEY</code>. Stored in this browser for
+            editor and server requests.
+          </p>
+          <div className="row">
+            <input
+              type="password"
+              value={keyInput}
+              onChange={e => setKeyInput(e.target.value)}
+              placeholder={keySaved ? '' : 'not set'}
+              autoComplete="off"
+              aria-label="API key"
+            />
+            <button onClick={() => saveKey(keyInput)}>Save</button>
+            {keySaved && <button onClick={() => saveKey('')}>Clear</button>}
+          </div>
+        </>
+      ) : (
+        <p>{currentSession === 'signed out' ? <Link to="/account">Sign in</Link> : 'Server access uses your account.'}</p>
+      )}
 
       <h2>Model server</h2>
 
@@ -192,27 +201,26 @@ export default function SettingsPage() {
       )}
 
       <h2>Voice references</h2>
-      <p className="muted small">
-        Uploaded samples are used for zero-shot voice cloning. Only clone a voice you have
-        permission to use.
-      </p>
-
-      <div className="row">
-        <input ref={fileRef} type="file" accept="audio/*" disabled={busy} />
-        <button onClick={onUpload} disabled={busy}>
-          Upload reference
-        </button>
-      </div>
-
+      {!legacy && <p className="muted">Full accounts can upload personal voice samples. Deletion is unavailable.</p>}
+      {canUpload && (
+        <>
+          <p className="muted small">
+            Uploaded samples are used for zero-shot voice cloning. Only clone a voice you have
+            permission to use.
+          </p>
+          <div className="row">
+            <input ref={fileRef} type="file" accept="audio/*" disabled={busy} />
+            <button onClick={onUpload} disabled={busy}>Upload reference</button>
+          </div>
+        </>
+      )}
       {notice && <p className="muted">{notice}</p>}
 
       <ul className="voices">
         {voices.map(v => (
           <li key={v.id}>
             {v.name} <span className="muted small">({Math.round(v.bytes / 1024)} KB)</span>
-            <button onClick={() => onDelete(v.id)} disabled={busy}>
-              remove
-            </button>
+            {legacy && <button onClick={() => onDelete(v.id)} disabled={busy}>remove</button>}
           </li>
         ))}
         {voices.length === 0 && <li className="muted">none yet</li>}

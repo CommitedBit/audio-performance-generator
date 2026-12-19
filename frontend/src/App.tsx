@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { BrowserRouter, Link, Route, Routes, useLocation } from 'react-router-dom';
+import { currentSession } from './api/accounts';
 import AccountPage from './pages/AccountPage';
 import EditorPage from './pages/EditorPage';
 import InvitationsPage from './pages/InvitationsPage';
@@ -14,6 +15,7 @@ export default function App() {
           {/* The /settings route previously existed with nothing linking to it. */}
           <Link to="/">Editor</Link>
           <Link to="/settings">Server</Link>
+          {currentSession !== 'disabled' && <Link to="/account">Account</Link>}
         </nav>
       </header>
       <main>

@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- In account mode the gateway and model services restrict recordings,
+  voice libraries, job lists and cancellation to the signed-in account
+  and current project permissions. The editor uses the session instead
+  of asking for a service key. All services require catalog v6.
 - Project Owners can grant each Editor mix approval, offline access and,
   for full accounts, independent copying. Sample owners can approve a
   cloned voice for one Editor and story. Each permission can be revoked

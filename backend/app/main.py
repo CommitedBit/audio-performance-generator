@@ -22,9 +22,8 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import __version__, storage
+from . import __version__, media_access, storage
 from . import health as health_status
-from .auth import api_key_middleware
 from .config import get_settings
 from .gpu_lock import gpu_slot
 from .jobs import Job, JobQueue, JobStatus
@@ -97,7 +96,13 @@ app = FastAPI(
     version=__version__,
     lifespan=lifespan,
 )
-app.middleware("http")(api_key_middleware)
+
+
+@app.middleware("http")
+async def media_auth(request, call_next):
+    return await media_access.middleware(request, call_next, upstream=True)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -148,14 +153,14 @@ def health():
 def list_models():
     """Everything the UI needs to render its controls without hardcoding."""
     reg = get_registry()
-    return {
+    return media_access.public_models({
         "device": settings.device,
         "providers": [p.info() for p in reg.all()],
         "defaults": {
             cap.value: (reg.default_for(cap).id if reg.default_for(cap) else None)
             for cap in Capability
         },
-    }
+    })
 
 
 def _run_generation(provider, req: GenerateRequest, kind: str):
@@ -179,6 +184,9 @@ def _run_generation(provider, req: GenerateRequest, kind: str):
                 if not provider.remote and not provider.loaded:
                     job.message, job.progress = f"loading {provider.id}", PROGRESS["loading"]
                     provider.load()
+                # Either the queue or model loading can outlast a voice grant.
+                if job._actor is not None:
+                    media_access.authorize_generation(job._actor, req.voice_id, provider.id)
                 job.message, job.progress = f"generating with {provider.id}", PROGRESS["generating"]
                 result = provider.generate(req)
         job.message, job.progress = "saving", PROGRESS["saving"]
@@ -214,6 +222,8 @@ def _run_generation(provider, req: GenerateRequest, kind: str):
                 "mime": result.mime,
             },
         )
+        if job._actor is not None:
+            media_access.record_audio(job._actor, audio_id)
         return {
             "audio_id": audio_id,
             "meta": {
@@ -275,6 +285,16 @@ def _job_payload(job: Job) -> dict:
     return payload
 
 
+async def _submit(provider, req: GenerateRequest, kind: str) -> Job:
+    actor = media_access.current()
+    if actor is not None:
+        await asyncio.to_thread(media_access.authorize_generation, actor, req.voice_id, provider.id)
+    return queue.submit(
+        kind, _run_generation(provider, req, req.capability.value),
+        meta={"provider": provider.id}, remote=provider.remote, actor=actor,
+    )
+
+
 @app.post("/v1/audio/speech")
 async def generate_speech(body: SpeechBody, wait: bool = Query(True)):
     prompt = body.resolved_prompt()
@@ -292,10 +312,13 @@ async def generate_speech(body: SpeechBody, wait: bool = Query(True)):
         seed=body.seed,
         params=params,
     )
-    job = queue.submit("speech", _run_generation(provider, req, "voice"),
-                       meta={"provider": provider.id}, remote=provider.remote)
+    job = await _submit(provider, req, "speech")
     if wait:
         await queue.wait_for(job, timeout=SPEECH_INLINE_WAIT)
+        if job._actor is not None:
+            # Like a poll, an inline reply needs current project access. A
+            # completed take no longer needs permission to synthesize a line.
+            await asyncio.to_thread(media_access.authorize_generation, job._actor, None, provider.id)
         if job.status is JobStatus.ERROR:
             raise HTTPException(500, job.error or "generation failed")
     return JSONResponse(_job_payload(job), status_code=200 if job.audio_id else 202)
@@ -313,8 +336,7 @@ async def _enqueue(capability: Capability, body: GenerateBody, kind: str):
         seed=body.seed,
         params=params,
     )
-    job = queue.submit(kind, _run_generation(provider, req, kind), meta={"provider": provider.id},
-                       remote=provider.remote)
+    job = await _submit(provider, req, kind)
     return JSONResponse(_job_payload(job), status_code=202)
 
 
@@ -334,8 +356,13 @@ def list_jobs(limit: int = Query(50, ge=1, le=200)):
     # can be recovered without a second request.
     return {"jobs": [
         {**j, "audio_url": f"/v1/audio/{j['audio_id']}" if j.get("audio_id") else None}
-        for j in queue.list(limit)
+        for j in queue.list(limit, actor=media_access.current())
     ]}
+
+
+def _require_requester(job: Job) -> None:
+    if job._actor != media_access.current():
+        raise HTTPException(404, "unknown job")
 
 
 @app.get("/v1/jobs/{job_id}")
@@ -343,6 +370,7 @@ def get_job(job_id: str):
     job = queue.get(job_id)
     if job is None:
         raise HTTPException(404, "unknown job")
+    _require_requester(job)
     return _job_payload(job)
 
 
@@ -351,6 +379,7 @@ def cancel_job(job_id: str):
     job = queue.get(job_id)
     if job is None:
         raise HTTPException(404, "unknown job")
+    _require_requester(job)
     cancelled = queue.cancel(job_id)
     if not cancelled:
         # Be honest: work already inside torch cannot be interrupted.
@@ -405,7 +434,7 @@ async def add_voice(file: UploadFile = File(...), name: str = Form("")):
     suffix = "." + (file.filename or "ref.wav").rsplit(".", 1)[-1].lower()
     if suffix not in {".wav", ".mp3", ".flac", ".ogg", ".m4a"}:
         raise HTTPException(415, f"unsupported audio type: {suffix}")
-    return storage.save_voice_reference(data, name or (file.filename or "Reference"), suffix=suffix)
+    return await media_access.save_voice(data, name or (file.filename or "Reference"), suffix)
 
 
 @app.delete("/v1/voices/{voice_id}")

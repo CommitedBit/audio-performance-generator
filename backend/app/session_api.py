@@ -78,7 +78,7 @@ async def _login(request: Request, path: Path, previous: str | None) -> Response
     return response
 
 
-def configuration(request: Request) -> Path | Response:
+def configured_catalog() -> Path | Response:
     location = os.getenv("STORY_CATALOG")
     origin = os.getenv("STORY_ORIGIN", "")
     if not location or not origin:
@@ -87,10 +87,17 @@ def configuration(request: Request) -> Path | Response:
     if not path.is_absolute() or not _valid_origin(origin):
         return error(503, "Account configuration unavailable")
 
+    return path
+
+
+def configuration(request: Request) -> Path | Response:
+    path = configured_catalog()
+    if isinstance(path, Response):
+        return path
     # The proxy may terminate TLS. Compare against the configured public origin,
     # never a Host or forwarded header supplied by a client.
     origins = request.headers.getlist("origin")
-    if (request.method != "GET" or origins) and origins != [origin]:
+    if (request.method != "GET" or origins) and origins != [os.getenv("STORY_ORIGIN")]:
         return error(403, "Origin not allowed")
     if not path.is_file():
         return error(503, "Account catalog unavailable")
@@ -103,6 +110,9 @@ def configuration(request: Request) -> Path | Response:
 async def session(request: Request) -> Response:
     path = configuration(request)
     if isinstance(path, Response):
+        # A 404 here tells the browser it may use a saved legacy service key.
+        if path.status_code == 404 and ("STORY_CATALOG" in os.environ or "STORY_ORIGIN" in os.environ):
+            return error(503, "Account configuration unavailable")
         return path
     token = request.cookies.get(COOKIE)
     try:

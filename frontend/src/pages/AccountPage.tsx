@@ -60,8 +60,8 @@ export default function AccountPage({ onChanging }: { onChanging: (busy: boolean
     <div className="panel account">
       <h1>Account</h1>
       <p className="muted">
-        Accounts are optional. Signing in does not grant access to the editor or existing media.
-        Signing out leaves the shared server key in this browser.
+        On servers with accounts, sign in to access your recordings and invitations.
+        A full account can generate personal audio. Shared projects have separate permissions.
       </p>
       <p role="status">
         {busy ? 'Checking session…'

@@ -23,16 +23,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.routing import get_route_path
 
-from . import __version__, project_api, session_api, storage
+from . import __version__, media_access, project_api, session_api, storage
 from . import health as health_status
-from .auth import api_key_middleware
 from .config import get_settings
 from .registry import preference_rank
 from .schemas import GenerateBody, HealthResponse, SpeechBody
@@ -95,12 +96,10 @@ app.include_router(project_api.router)
 
 @app.middleware("http")
 async def gateway_auth(request, call_next):
-    # Only these exact routes authenticate independently. A browser
-    # session never substitutes for the model services' existing key.
-    path = request.scope["path"]
+    path = get_route_path(request.scope)
     if path == session_api.PATH or project_api.handles(path):
         return await call_next(request)
-    return await api_key_middleware(request, call_next)
+    return await media_access.middleware(request, call_next, upstream=False)
 
 
 app.add_middleware(
@@ -114,7 +113,8 @@ app.add_middleware(
 
 async def _get_json(client: httpx.AsyncClient, key: str, path: str, timeout: float | None = None) -> dict | None:
     try:
-        r = await client.get(f"{UPSTREAMS[key]}{path}", timeout=timeout or DISCOVERY_TIMEOUT)
+        target, headers = await media_access.upstream_request(path)
+        r = await client.get(f"{UPSTREAMS[key]}{target}", timeout=timeout or DISCOVERY_TIMEOUT, headers=headers)
         r.raise_for_status()
         return r.json()
     except Exception as exc:                       # noqa: BLE001
@@ -271,12 +271,12 @@ async def ready():
 @app.get("/v1/models")
 async def list_models():
     providers, _, down = await _gather_models()
-    return {
+    return media_access.public_models({
         "device": "multi-service",
         "providers": providers,
         "defaults": _defaults(providers),
         "upstreams_down": down,
-    }
+    })
 
 
 async def _resolve_service(capability: str, provider_id: str | None) -> tuple[str, str]:
@@ -329,10 +329,11 @@ def _tag_job(service: str, payload: dict) -> dict:
 
 
 async def _forward(service: str, path: str, body: dict) -> JSONResponse:
-    url = f"{UPSTREAMS[service]}{path}"
+    target, headers = await media_access.upstream_request(path, "POST")
+    url = f"{UPSTREAMS[service]}{target}"
     try:
         async with httpx.AsyncClient() as client:
-            r = await client.post(url, json=body, timeout=FORWARD_TIMEOUT)
+            r = await client.post(url, json=body, timeout=FORWARD_TIMEOUT, headers=headers)
     except httpx.TimeoutException as exc:
         raise HTTPException(504, f"{service} timed out after {FORWARD_TIMEOUT}s") from exc
     except httpx.HTTPError as exc:
@@ -398,10 +399,13 @@ async def _proxy_job(method: str, job_id: str):
     is gone", not "cannot reach". Only transport failures become 502/504.
     """
     service, real_id = _split_job_id(job_id)
-    url = f"{UPSTREAMS[service]}/v1/jobs/{real_id}"
+    if media_access.current() and not re.fullmatch("[0-9a-f]{32}", real_id):
+        raise HTTPException(404, "unknown job")
+    target, headers = await media_access.upstream_request(f"/v1/jobs/{real_id}", method)
+    url = f"{UPSTREAMS[service]}{target}"
     try:
         async with httpx.AsyncClient() as client:
-            r = await client.request(method, url, timeout=DISCOVERY_TIMEOUT)
+            r = await client.request(method, url, timeout=DISCOVERY_TIMEOUT, headers=headers)
     except httpx.TimeoutException as exc:
         raise HTTPException(504, f"{service} timed out after {DISCOVERY_TIMEOUT}s") from exc
     except httpx.HTTPError as exc:
@@ -496,7 +500,7 @@ async def add_voice(file: UploadFile = File(...), name: str = Form("")):
     suffix = "." + (file.filename or "ref.wav").rsplit(".", 1)[-1].lower()
     if suffix not in {".wav", ".mp3", ".flac", ".ogg", ".m4a"}:
         raise HTTPException(415, f"unsupported audio type: {suffix}")
-    return storage.save_voice_reference(data, name or (file.filename or "Reference"), suffix=suffix)
+    return await media_access.save_voice(data, name or (file.filename or "Reference"), suffix)
 
 
 @app.delete("/v1/voices/{voice_id}")

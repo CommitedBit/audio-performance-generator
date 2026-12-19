@@ -1,7 +1,13 @@
-import { get, set } from 'idb-keyval';
+import { get, set as cache } from 'idb-keyval';
+import { currentSession } from '../api/accounts';
 import { fetchAudioById } from '../api/client';
 import { newId } from '../lib/id';
 import type { Clip } from '../types/timeline';
+
+// The shared legacy cache has no concept of account or current access.
+function set(id: string, blob: Blob): Promise<void> {
+  return currentSession === 'disabled' ? cache(id, blob) : Promise.resolve();
+}
 
 /**
  * Cache freshly generated audio in this browser, and return its key.
@@ -13,6 +19,7 @@ import type { Clip } from '../types/timeline';
  * server copy this one is the only one, so failing to keep it still throws.
  */
 export async function saveBlob(blob: Blob, audioId?: string | null): Promise<string> {
+  if (currentSession !== 'disabled' && !audioId) throw new Error('Missing server audio ID');
   const id = newId();
   try {
     await set(id, blob);
@@ -23,7 +30,7 @@ export async function saveBlob(blob: Blob, audioId?: string | null): Promise<str
 }
 
 export async function getBlob(id: string): Promise<Blob | undefined> {
-  return await get<Blob>(id);
+  return currentSession === 'disabled' ? await get<Blob>(id) : undefined;
 }
 
 /**
