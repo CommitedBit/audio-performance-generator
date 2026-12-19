@@ -8,6 +8,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 
 ## [Unreleased]
 
+### Fixed
+- Playback errors identify the clip, track and start time when audio
+  cannot load. A missing server file now includes instructions to retry.
+
 ## [0.3.2] - 2026-11-07
 
 ### Added
