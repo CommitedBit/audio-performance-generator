@@ -421,7 +421,7 @@ Voice cloning: only clone a voice you have permission to use.
 
 The backend has an opt-in SQLite catalog for account, device, project and
 media identities. The running services do not initialize it or import existing
-files. Permissions and saving the timeline still need integration.
+files. Media permissions and saving the full timeline still need integration.
 
 For a disposable rehearsal, run this from `backend/` in the development environment.
 
@@ -445,6 +445,8 @@ with TemporaryDirectory() as folder:
 Use a dedicated database on local storage. Keep writer transactions short.
 The schema and its version change together. Version two adds credentials
 and sessions. Version three adds invitations and project memberships.
+Version four adds shared track names. Downgrading to three parks those
+names and disables project detail and role changes.
 Downgrading to two cancels outstanding invitations and parks memberships.
 Downgrading to one also revokes sessions and parks credentials.
 Version zero also parks the core records and disables catalog access.
@@ -491,7 +493,7 @@ limiter or password recovery flow.
 
 ### Invitations and private project records
 
-For an existing v2 test catalog, first stop the gateway and keep a private
+For an existing v2 or v3 test catalog, first stop the gateway and keep a private
 copy of the database. From `backend/` with the same `STORY_CATALOG` set,
 upgrade using the current migration code. Fresh administrator setup already
 installs the current schema.
@@ -510,9 +512,10 @@ PYTHON
 ```
 
 Restart the gateway. Open **Server → Account → Invitations** on the same
-HTTPS origin. The page lists project titles and your role. These records
-control membership only. They do not yet save the editor timeline or
-limit access to legacy recordings.
+HTTPS origin. The page lists project titles and your role. Select a title
+to check your current access. Track names here belong to the server project.
+The separate editor still runs in memory. These controls do not yet save
+clips or restrict legacy recording and generation routes.
 
 - An administrator can invite a login to a full account. Anyone with a
   full account can create a private project and becomes its Owner.
@@ -534,6 +537,39 @@ to accept it. These routes use the same origin checks as sign-in. The
 browser supplies the displayed account ID in `X-Story-Account` to prevent
 accidental changes after another tab switches users. Only the session
 cookie establishes identity. The catalog stores a digest of each code.
+
+### Project roles
+
+Each project has one Owner. A full account or administrator can still be
+a Listener on another person's story. Administrator status alone gives no
+access to that story.
+
+| Role | Actions in the project panel |
+| --- | --- |
+| Owner | See and rename tracks, list members, change roles and remove members |
+| Editor | See and rename tracks, including as a guest |
+| Viewer | Read track names |
+| Listener | Check whether an approved mix is available |
+
+All four roles can check mix availability. The panel reports that no mix
+is available until the server can produce approved mixes. Listeners receive
+no track names or member list. Only the Owner sees member logins.
+
+Open a project to see the current role. Use **Refresh access** to check
+again after someone changes your access. To rename a track, enter a name
+of 1–80 characters and use its Rename button. Owners can select a role for
+each member or confirm removal. Changing a role or removing a member also
+cancels earlier pending invitations for that login on this project. The
+person's other memberships and account stay in place.
+
+The gateway checks the session and current project role together on every
+request. `GET /v1/projects/{project_id}/access` returns the permitted
+details. The sibling `tracks` and `members` routes support `GET` and
+`POST` and independently check access. A write includes the previous
+track name or role. If that value has changed, the server returns 409 and
+the panel refreshes without replaying the write. A removed member loses
+online access on the next request. An already visible page can still show
+what it previously received.
 
 ## Status
 

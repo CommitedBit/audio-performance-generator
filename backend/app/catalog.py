@@ -52,7 +52,13 @@ _SHARING = {
         CHECK ((project_id IS NULL AND role IS NULL) OR
             (project_id IS NOT NULL AND role IS NOT NULL AND role IN ('editor', 'viewer', 'listener')))""",
 }
-_GROUPS = (_TABLES, _AUTH, _SHARING)
+_TRACKS = {
+    "track_names": """project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id),
+        track_id TEXT NOT NULL CHECK (track_id IN ('track-voice', 'track-sfx', 'track-music')),
+        name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 80 AND instr(name, char(0)) = 0),
+        PRIMARY KEY (project_id, track_id)""",
+}
+_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS)
 
 
 class CatalogError(RuntimeError):
@@ -99,7 +105,7 @@ def _rename(db: sqlite3.Connection, tables: dict[str, str], old: str, new: str) 
 
 
 def migrate(path: Path, target: int = len(_GROUPS)) -> None:
-    """Install or park core records (v1), sign-in (v2) and sharing (v3)."""
+    """Install or park core records (v1), sign-in (v2), sharing (v3) and track names (v4)."""
     if type(target) is not int or not 0 <= target <= len(_GROUPS):
         raise ValueError("Unsupported catalog version")
     if target == 0 and not Path(path).exists():

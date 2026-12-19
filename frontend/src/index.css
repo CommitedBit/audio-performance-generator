@@ -173,3 +173,14 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .invitations fieldset { border: none; margin: 0; padding: 0; min-width: 0; }
 .invitations select { min-width: 0; max-width: 100%; }
 .invitations code { padding: 10px; background: var(--bg); user-select: all; }
+
+.project-list { list-style: none; padding: 0; }
+.project-list > li > button { width: 100%; margin: 3px 0; text-align: left; }
+.project-list > li > button::after { content: '+'; float: right; }
+.project-list > li > button[aria-expanded='true'] { border-color: var(--accent); }
+.project-list > li > button[aria-expanded='true']::after { content: '−'; }
+.project-access { padding: 14px; background: var(--bg); border-radius: 6px; }
+.project-access h3 { font-size: 1rem; margin-bottom: 4px; }
+.project-access form { gap: 8px; margin: 12px 0; }
+.project-access dd { margin: 0; }
+.project-access dt { color: var(--muted); font-size: 14px; }

@@ -8,14 +8,19 @@ from fastapi import APIRouter, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
-from . import catalog, invitations, records, sessions
+from . import catalog, invitations, project_access, records, roles, sessions
 from .session_api import COOKIE, NO_STORE, configuration, error, json_fields
 
 router = APIRouter()
 PROJECTS = "/v1/projects"
 INVITE = "/v1/invitations"
 ACCEPT = INVITE + "/accept"
-PATHS = {PROJECTS, INVITE, ACCEPT}
+_STORY = PROJECTS + "/{project_id}"
+
+
+def handles(path: str) -> bool:
+    # Keep unrelated and nested service paths behind the legacy key.
+    return any(route.path_regex.fullmatch(path) for route in router.routes)
 
 
 def _projects(db: sqlite3.Connection, actor: str) -> list[dict]:
@@ -37,12 +42,13 @@ def _issue(db: sqlite3.Connection, actor: str, fields: dict[str, str]) -> str:
 
 
 def _command(
-    path: Path, route: str, fields: dict[str, str] | None, token: str | None, expected: list[str],
+    path: Path, route: str, project_id: str | None, fields: dict[str, str] | None, token: str | None, expected: list[str],
 ) -> Response:
     with catalog.connect(path) as db:
         # A v2 catalog can still serve sessions, but must not accept new
         # projects until sharing and membership checks are installed.
-        if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version < 3:
             raise catalog.CatalogError("Sharing unavailable")
         identity = sessions.current_in(db, token)
         if route == ACCEPT and fields is not None and fields.keys() != {"code"}:
@@ -61,6 +67,11 @@ def _command(
         if not identity or (expected and expected != [identity["id"]]):
             return error(401, "Sign in required")
         actor = identity["id"]
+        if project_id is not None:
+            if version < 4:
+                raise catalog.CatalogError("Project access unavailable")
+            result = project_access.command(db, actor, project_id, route, fields)
+            return JSONResponse(result, headers=NO_STORE)
         if route == PROJECTS:
             if fields is None:
                 return JSONResponse({"projects": _projects(db, actor)}, headers=NO_STORE)
@@ -76,11 +87,25 @@ def _command(
         raise ValueError("invalid request")
 
 
+@router.get(_STORY + "/access")
+@router.get(_STORY + "/tracks")
+@router.post(_STORY + "/tracks")
+@router.get(_STORY + "/members")
+@router.post(_STORY + "/members")
+async def project_resource(request: Request, project_id: str) -> Response:
+    resource = request.scope["path"].rsplit("/", 1)[-1]
+    return await _serve(request, resource, project_id)
+
+
 @router.get(PROJECTS)
 @router.post(PROJECTS)
 @router.post(INVITE)
 @router.post(ACCEPT)
 async def project_command(request: Request) -> Response:
+    return await _serve(request, request.scope["path"], None)
+
+
+async def _serve(request: Request, route: str, project_id: str | None) -> Response:
     path = configuration(request)
     if isinstance(path, Response):
         return path
@@ -91,9 +116,11 @@ async def project_command(request: Request) -> Response:
             return fields
     try:
         return await run_in_threadpool(
-            _command, path, request.scope["path"], fields, request.cookies.get(COOKIE),
+            _command, path, route, project_id, fields, request.cookies.get(COOKIE),
             request.headers.getlist("x-story-account"),
         )
+    except roles.ConflictError:
+        return error(409, "Project changed. Refresh before trying again.")
     except (PermissionError, sqlite3.IntegrityError):
         return error(403, "Action unavailable")
     except ValueError:
