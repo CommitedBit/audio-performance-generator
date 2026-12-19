@@ -8,6 +8,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 
 ## [Unreleased]
 
+### Fixed
+- Playback now uses the server's copy of a clip even when the browser
+  denies access to IndexedDB before a cache write can start.
+
 ## [0.3.2] - 2026-11-07
 
 ### Added

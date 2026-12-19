@@ -42,8 +42,11 @@ export async function loadClipAudio(clip: Pick<Clip, 'blobId' | 'audioId'>): Pro
     throw new Error('audio missing: not cached in this browser, and the clip has no server copy');
   }
   const blob = await fetchAudioById(clip.audioId);
-  // Cached again under the same key, so the next Play stays local. Best
-  // effort: the audio is in hand either way.
-  await set(clip.blobId, blob).catch(() => {});
+  try {
+    await set(clip.blobId, blob);
+  } catch {
+    // IndexedDB can throw before set returns a promise. The server audio
+    // is already in hand even if the next Play has to fetch it again.
+  }
   return blob;
 }
