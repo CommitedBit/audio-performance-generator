@@ -8,6 +8,11 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 
 ## [Unreleased]
 
+### Added
+- An opt-in SQLite catalog gives accounts, devices, projects and media
+  stable IDs. Rolling back the schema preserves its records and leaves
+  existing audio and voice files untouched.
+
 ## [0.3.2] - 2026-11-07
 
 ### Added
