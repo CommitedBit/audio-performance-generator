@@ -28,7 +28,6 @@ _TABLES = {
             AND source_id NOT GLOB '*[^A-Za-z0-9_-]*'),
         UNIQUE (kind, source_id)""",
 }
-_PARKED = "_saved_v1_"
 _AUTH = {
     "credentials": """account_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}accounts"(id),
         login TEXT UNIQUE NOT NULL COLLATE NOCASE,
@@ -39,41 +38,59 @@ _AUTH = {
         account_id TEXT NOT NULL REFERENCES "{auth}credentials"(account_id),
         expires_at INTEGER NOT NULL""",
 }
-_PARKED_AUTH = "_saved_v2_"
+_SHARING = {
+    "memberships": """project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id),
+        account_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        role TEXT NOT NULL CHECK (role IN ('editor', 'viewer', 'listener')),
+        PRIMARY KEY (project_id, account_id)""",
+    "invitations": """digest BLOB PRIMARY KEY NOT NULL,
+        issuer_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        login TEXT NOT NULL COLLATE NOCASE,
+        project_id TEXT REFERENCES "{prefix}projects"(id),
+        role TEXT,
+        expires_at INTEGER NOT NULL,
+        CHECK ((project_id IS NULL AND role IS NULL) OR
+            (project_id IS NOT NULL AND role IS NOT NULL AND role IN ('editor', 'viewer', 'listener')))""",
+}
+_GROUPS = (_TABLES, _AUTH, _SHARING)
 
 
 class CatalogError(RuntimeError):
     """The selected database cannot safely be opened as a project catalog."""
 
 
-def _schema(version: int, *, credentials: bool) -> dict[str, str]:
-    # Quote names the same way as SQLite's ALTER TABLE RENAME. The schema
-    # check also covers constraints, which a column-name check would miss.
-    prefix = _PARKED if version == 0 else ""
-    tables = {
-        prefix + name: f'CREATE TABLE "{prefix}{name}" ({columns.format(prefix=prefix)})'
-        for name, columns in _TABLES.items()
-    }
-    if credentials:
-        auth = "" if version == 2 else _PARKED_AUTH
-        for name, definition in _AUTH.items():
-            columns = definition.format(prefix=prefix, auth=auth)
-            tables[auth + name] = f'CREATE TABLE "{auth}{name}" ({columns})'
+def _prefix(group: int, version: int) -> str:
+    return "" if group <= version else f"_saved_v{group}_"
+
+
+def _schema(version: int, installed: int) -> dict[str, str]:
+    # SQLite rewrites quoted foreign keys on rename. Include parked groups
+    # and their references in the same exact schema check as live tables.
+    tables = {}
+    for i, group in enumerate(_GROUPS[:installed], 1):
+        for name, definition in group.items():
+            table = _prefix(i, version) + name
+            columns = definition.format(prefix=_prefix(1, version), auth=_prefix(2, version))
+            tables[table] = f'CREATE TABLE "{table}" ({columns})'
     return tables
 
 
-def _version(db: sqlite3.Connection) -> int | None:
+def _state(db: sqlite3.Connection) -> tuple[int, int]:
+    """Return the active version and the highest installed (possibly parked) group."""
     app = db.execute("PRAGMA application_id").fetchone()[0]
     version = db.execute("PRAGMA user_version").fetchone()[0]
     objects = dict(db.execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
     if not app and not version and not objects:
-        return None
-    if app != _APPLICATION_ID or version not in (0, 1, 2):
+        return 0, 0
+    if app != _APPLICATION_ID or not 0 <= version <= len(_GROUPS):
         raise CatalogError("Unrecognized catalog or unsupported version")
-    credentials = version == 2 or _PARKED_AUTH + "credentials" in objects
-    if objects != _schema(version, credentials=credentials):
+    installed = version
+    for i, group in enumerate(_GROUPS, 1):
+        if i > version and _prefix(i, version) + next(iter(group)) in objects:
+            installed = i
+    if not installed or objects != _schema(version, installed):
         raise CatalogError("Catalog schema mismatch")
-    return version
+    return version, installed
 
 
 def _rename(db: sqlite3.Connection, tables: dict[str, str], old: str, new: str) -> None:
@@ -81,9 +98,9 @@ def _rename(db: sqlite3.Connection, tables: dict[str, str], old: str, new: str) 
         db.execute(f'ALTER TABLE "{old}{name}" RENAME TO "{new}{name}"')
 
 
-def migrate(path: Path, target: int = 2) -> None:
-    """Install or park core records (v1) and sign-in tables (v2)."""
-    if type(target) is not int or target not in (0, 1, 2):
+def migrate(path: Path, target: int = len(_GROUPS)) -> None:
+    """Install or park core records (v1), sign-in (v2) and sharing (v3)."""
+    if type(target) is not int or not 0 <= target <= len(_GROUPS):
         raise ValueError("Unsupported catalog version")
     if target == 0 and not Path(path).exists():
         return
@@ -92,33 +109,30 @@ def migrate(path: Path, target: int = 2) -> None:
         # DDL does not start a transaction implicitly. Take the write lock
         # before checking the version so two installers cannot race.
         db.execute("BEGIN IMMEDIATE")
-        current = _version(db)
+        current, installed = _state(db)
         if db.execute("PRAGMA foreign_key_check").fetchone():
             raise CatalogError("Catalog contains an unknown owner")
-        if current == target or (current is None and target == 0):
+        if current == target:
             return
-        if current is None:
+        if not installed:
             db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
-            for statement in _schema(1, credentials=False).values():
-                db.execute(statement)
-        if current == 2:
-            # Downgrading must never make old cookies valid after a later upgrade.
-            db.execute("DELETE FROM sessions")
-            _rename(db, _AUTH, "", _PARKED_AUTH)
-        if current == 0:
-            _rename(db, _TABLES, _PARKED, "")
-        if target == 0:
-            _rename(db, _TABLES, "", _PARKED)
-        if target == 2:
-            parked = db.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (_PARKED_AUTH + "credentials",))
-            if parked.fetchone():
-                _rename(db, _AUTH, _PARKED_AUTH, "")
+        for i in range(current, target, -1):
+            # Bearer credentials must never spring back to life on upgrade.
+            if i == 3:
+                db.execute("DELETE FROM invitations")
+            if i == 2:
+                db.execute("DELETE FROM sessions")
+            _rename(db, _GROUPS[i - 1], "", _prefix(i, target))
+        for i in range(current + 1, target + 1):
+            group = _GROUPS[i - 1]
+            if i <= installed:
+                _rename(db, group, _prefix(i, current), "")
             else:
-                schema = _schema(2, credentials=True)
-                for name in _AUTH:
+                schema = _schema(i, i)
+                for name in group:
                     db.execute(schema[name])
         db.execute(f"PRAGMA user_version = {target}")
-        if _version(db) != target or db.execute("PRAGMA foreign_key_check").fetchone():
+        if _state(db) != (target, max(installed, target)) or db.execute("PRAGMA foreign_key_check").fetchone():
             raise CatalogError("Incomplete catalog migration")
 
 
@@ -132,6 +146,6 @@ def connect(path: Path) -> Iterator[sqlite3.Connection]:
         # Reserve the writer before reading the schema. Two deferred readers
         # cannot both upgrade their locks when the same import is retried.
         db.execute("BEGIN IMMEDIATE")
-        if _version(db) not in (1, 2):
+        if not _state(db)[0]:
             raise CatalogError("Project catalog is inactive")
         yield db

@@ -253,7 +253,7 @@ The API ships **unauthenticated and bound to loopback**. Both matter:
   **bypass ufw**, so `0.0.0.0` would expose the GPU to your whole LAN.
 - Set `API_KEY` before exposing it anywhere, then enter the same value in the
   UI on the **Server** page. The editor uses it for model and media
-  requests. The optional account endpoint handles its own credentials.
+  requests. Account and project endpoints use their own credentials.
   Health probes stay open.
 - nginx deliberately does **not** attach the key for you. A proxy that
   injects the key authenticates every anonymous caller along with you, so
@@ -444,7 +444,9 @@ with TemporaryDirectory() as folder:
 
 Use a dedicated database on local storage. Keep writer transactions short.
 The schema and its version change together. Version two adds credentials
-and sessions. Downgrading to one revokes sessions and parks credentials.
+and sessions. Version three adds invitations and project memberships.
+Downgrading to two cancels outstanding invitations and parks memberships.
+Downgrading to one also revokes sessions and parks credentials.
 Version zero also parks the core records and disables catalog access.
 Reapply with the current migration code to restore the records. Older
 binaries may reject a catalog containing parked tables. Keep the database
@@ -486,6 +488,52 @@ uses a Secure, HttpOnly, SameSite=Strict cookie. Sessions expire after
 digests and salted PBKDF2 password verifiers. Keep TLS termination and
 request throttling at a trusted boundary. This change adds no login rate
 limiter or password recovery flow.
+
+### Invitations and private project records
+
+For an existing v2 test catalog, first stop the gateway and keep a private
+copy of the database. From `backend/` with the same `STORY_CATALOG` set,
+upgrade using the current migration code. Fresh administrator setup already
+installs the current schema.
+
+```sh
+python - <<'PYTHON'
+import os
+from pathlib import Path
+from app import catalog
+
+path = Path(os.environ["STORY_CATALOG"])
+if not path.is_absolute() or not path.is_file():
+    raise SystemExit("Choose an existing catalog by absolute path.")
+catalog.migrate(path)
+PYTHON
+```
+
+Restart the gateway. Open **Server → Account → Invitations** on the same
+HTTPS origin. The page lists project titles and your role. These records
+control membership only. They do not yet save the editor timeline or
+limit access to legacy recordings.
+
+- An administrator can invite a login to a full account. Anyone with a
+  full account can create a private project and becomes its Owner.
+- An Owner can invite a login to a single project as an Editor, Viewer
+  or Listener. A new project-only account starts as a guest. Guests can
+  join additional projects by invitation. They cannot create a project.
+- Copy the code while it is visible and share it privately with the intended
+  person. The app sends no email. Each code works once for the specified
+  login within seven days. Keep the code secret. For a new login, the
+  person with the code sets the password.
+- New users enter the code, invited login and a new password while signed
+  out, then sign in separately. Existing users sign in first and enter only
+  the code. Accepting a full invitation upgrades a guest in place, keeping
+  the same login and memberships. It grants no administrator rights.
+
+The gateway lists and creates records with `GET` and `POST /v1/projects`.
+Use `POST /v1/invitations` to issue a code and `POST /v1/invitations/accept`
+to accept it. These routes use the same origin checks as sign-in. The
+browser supplies the displayed account ID in `X-Story-Account` to prevent
+accidental changes after another tab switches users. Only the session
+cookie establishes identity. The catalog stores a digest of each code.
 
 ## Status
 

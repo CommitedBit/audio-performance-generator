@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { BrowserRouter, Link, Route, Routes, useLocation } from 'react-router-dom';
 import AccountPage from './pages/AccountPage';
 import EditorPage from './pages/EditorPage';
+import InvitationsPage from './pages/InvitationsPage';
 import SettingsPage from './pages/SettingsPage';
 
 export default function App() {
@@ -30,6 +31,7 @@ function PageRoutes() {
   return (
     <Routes location={changing ? '/account' : location}>
       <Route path="/account" element={<AccountPage onChanging={setChanging} />} />
+      <Route path="/invitations" element={<InvitationsPage />} />
       <Route path="/settings" element={<SettingsPage />} />
       <Route path="/" element={<EditorPage />} />
     </Routes>

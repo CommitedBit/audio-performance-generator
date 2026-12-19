@@ -1,32 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { InvalidLogin, requestSession, type Session } from '../api/accounts';
 import useProjectStore from '../store/useProjectStore';
-
-type Session = 'disabled' | 'signed out' | { id: string; name: string };
-type Method = 'GET' | 'POST' | 'DELETE';
-
-class InvalidLogin extends Error {}
-
-async function request(method: Method, body?: string, signal?: AbortSignal): Promise<Session> {
-  // The editor client can target another host and attaches the shared key.
-  // Passwords and the browser-managed session must stay on this origin.
-  const deadline = AbortSignal.timeout(15_000);
-  const response = await fetch('/api/v1/session', {
-    method, body, signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
-    credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
-  });
-  if (response.status === 404) return 'disabled';
-  if (method === 'GET' && response.status === 401) return 'signed out';
-  if (method === 'POST' && response.status === 401) throw new InvalidLogin();
-  if (method === 'DELETE' && response.status === 204) return 'signed out';
-  if (method !== 'DELETE' && response.status === 200) {
-    const account = await response.json();
-    if (typeof account?.id === 'string' && typeof account.name === 'string') {
-      return { id: account.id, name: account.name };
-    }
-  }
-  throw new Error('Session request failed');
-}
 
 export default function AccountPage({ onChanging }: { onChanging: (busy: boolean) => void }) {
   const [session, setSession] = useState<Session>();
@@ -39,14 +14,14 @@ export default function AccountPage({ onChanging }: { onChanging: (busy: boolean
 
   useEffect(() => {
     const ac = new AbortController();
-    request('GET', undefined, ac.signal)
+    requestSession('GET', undefined, ac.signal)
       .then(result => { if (!ac.signal.aborted) setSession(result); })
       .catch(() => { if (!ac.signal.aborted) setError(checkError); })
       .finally(() => { if (!ac.signal.aborted) setBusy(false); });
     return () => ac.abort();
   }, []);
 
-  async function update(method: Method, body?: string) {
+  async function update(method: 'GET' | 'POST' | 'DELETE', body?: string) {
     if (busy) return;
     form.current?.reset();
     if (method !== 'GET' && useProjectStore.getState().project.clips.length &&
@@ -58,7 +33,7 @@ export default function AccountPage({ onChanging }: { onChanging: (busy: boolean
     setBusy(true);
     setError('');
     try {
-      const next = await request(method, body);
+      const next = await requestSession(method, body);
       // Opening this page or a failed switch must leave the timeline intact.
       // Only close this tab's in-memory project. Recorded audio stays put.
       if (method !== 'GET' && next !== 'disabled') {
@@ -97,6 +72,7 @@ export default function AccountPage({ onChanging }: { onChanging: (busy: boolean
       {error && <p role="alert" className="error">{error}</p>}
       <div className="row">
         <button disabled={busy} onClick={() => update('GET')}>Check session</button>
+        {secure && session && session !== 'disabled' && !busy && <Link to="/invitations">Invitations</Link>}
         {secure && signedIn && <button disabled={busy} onClick={() => update('DELETE')}>Sign out</button>}
       </div>
       {session && session !== 'disabled' && (secure ? (

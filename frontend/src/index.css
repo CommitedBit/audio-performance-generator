@@ -168,3 +168,8 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .account label { display: grid; }
 .account input { min-width: 0; }
 .account button[type='submit'] { background: var(--accent); color: #0d1017; font-weight: 600; }
+.invitations { max-width: 34rem; }
+.invitations h2 { margin: 24px 0 0; font-size: 1.1rem; }
+.invitations fieldset { border: none; margin: 0; padding: 0; min-width: 0; }
+.invitations select { min-width: 0; max-width: 100%; }
+.invitations code { padding: 10px; background: var(--bg); user-select: all; }
