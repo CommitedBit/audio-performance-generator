@@ -1,4 +1,6 @@
-import { BrowserRouter, Link, Route, Routes } from 'react-router-dom';
+import { useState } from 'react';
+import { BrowserRouter, Link, Route, Routes, useLocation } from 'react-router-dom';
+import AccountPage from './pages/AccountPage';
 import EditorPage from './pages/EditorPage';
 import SettingsPage from './pages/SettingsPage';
 
@@ -14,11 +16,22 @@ export default function App() {
         </nav>
       </header>
       <main>
-        <Routes>
-          <Route path="/settings" element={<SettingsPage />} />
-          <Route path="/" element={<EditorPage />} />
-        </Routes>
+        <PageRoutes />
       </main>
     </BrowserRouter>
+  );
+}
+
+function PageRoutes() {
+  const location = useLocation();
+  const [changing, setChanging] = useState(false);
+  // Delay even Back navigation until a pending account change has settled.
+  // Otherwise its response can clear work just started in the editor.
+  return (
+    <Routes location={changing ? '/account' : location}>
+      <Route path="/account" element={<AccountPage onChanging={setChanging} />} />
+      <Route path="/settings" element={<SettingsPage />} />
+      <Route path="/" element={<EditorPage />} />
+    </Routes>
   );
 }

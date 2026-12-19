@@ -161,3 +161,10 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .voices { list-style: none; padding: 0; }
 .voices li { display: flex; align-items: center; gap: 10px; padding: 5px 0; }
+
+.account { max-width: 28rem; margin: 24px auto; padding: 24px; overflow-wrap: anywhere; }
+.account h1 { margin: 0; font-size: 1.4rem; }
+.account form { display: grid; gap: 14px; margin-top: 20px; }
+.account label { display: grid; }
+.account input { min-width: 0; }
+.account button[type='submit'] { background: var(--accent); color: #0d1017; font-weight: 600; }

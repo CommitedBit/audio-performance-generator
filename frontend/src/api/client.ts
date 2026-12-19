@@ -87,8 +87,8 @@ export class ApiError extends Error {
 
 // -- access key ---------------------------------------------------------------
 //
-// When the server sets API_KEY, every request must carry it. The user enters
-// it once on the Server page and it is kept in this browser.
+// When the server sets API_KEY, requests from this client must carry it.
+// The user enters it once on the Server page and it is kept in this browser.
 //
 // It is deliberately NOT injected by nginx. A proxy that attaches the key to
 // every request authenticates anonymous callers along with everyone else, so

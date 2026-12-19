@@ -170,6 +170,21 @@ describe('GenerationPanel', () => {
     });
   });
 
+  it('never puts a late cache result in the next account’s editor', async () => {
+    vi.useFakeTimers();
+    doneServer();
+    let finish!: () => void;
+    vi.mocked(set).mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const { root } = await generateMusic('private prompt');
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    act(() => root.unmount());
+
+    useProjectStore.setState(initialStore, true);
+    finish();
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(useProjectStore.getState().project.clips).toHaveLength(0);
+  });
+
   // IndexedDB full, or not there at all: the panel showed the error and made
   // no clip, throwing away the GPU's work although the server had kept the
   // audio and the clip could be played from there.

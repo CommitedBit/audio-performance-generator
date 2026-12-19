@@ -252,9 +252,9 @@ The API ships **unauthenticated and bound to loopback**. Both matter:
 - Compose publishes on `127.0.0.1` by default. Docker's published ports
   **bypass ufw**, so `0.0.0.0` would expose the GPU to your whole LAN.
 - Set `API_KEY` before exposing it anywhere, then enter the same value in the
-  UI on the **Server** page. The browser stores it and sends it with every
-  request, and the gateway enforces it; `/health` stays open so container
-  probes keep working.
+  UI on the **Server** page. The editor uses it for model and media
+  requests. The optional account endpoint handles its own credentials.
+  Health probes stay open.
 - nginx deliberately does **not** attach the key for you. A proxy that
   injects the key authenticates every anonymous caller along with you, so
   `API_KEY` would protect nothing on an exposed port.
@@ -421,7 +421,7 @@ Voice cloning: only clone a voice you have permission to use.
 
 The backend has an opt-in SQLite catalog for account, device, project and
 media identities. The running services do not initialize it or import existing
-files. Sign-in, permissions and saving the timeline still need integration.
+files. Permissions and saving the timeline still need integration.
 
 For a disposable rehearsal, run this from `backend/` in the development environment.
 
@@ -443,14 +443,49 @@ with TemporaryDirectory() as folder:
 ```
 
 Use a dedicated database on local storage. Keep writer transactions short.
-The schema and its version change together. Version zero parks the four
-tables inside the same file and disables catalog access. Reapplying version
-one restores them. Keep the database private even while rolled back.
+The schema and its version change together. Version two adds credentials
+and sessions. Downgrading to one revokes sessions and parks credentials.
+Version zero also parks the core records and disables catalog access.
+Reapply with the current migration code to restore the records. Older
+binaries may reject a catalog containing parked tables. Keep the database
+private even while rolled back.
 Rollback preserves new records and cannot recover a lost database.
 
 The recording and voice directories remain separate. Registration links
 an existing source ID and its directory to an explicit account. It never
 scans, moves or grants access to files.
+
+### Optional gateway sign-in
+
+Use a private test installation. **Account sessions do not protect existing
+model, audio or voice routes.** Those still use the shared key described
+under Security. Signing out leaves that key and local media caches in the
+browser. Keep the installation isolated while project permissions and cache
+separation are unfinished.
+
+1. Choose a new catalog in a private, writable directory on local storage.
+   Set `STORY_CATALOG` to the absolute file path. From `backend/` run
+   `python -m app.setup_admin alice` in the development environment.
+   Supply a password of 15–128 characters at the hidden prompts. Login
+   names are case-insensitive and use 1–64 ASCII letters, digits, dots,
+   underscores or hyphens. Setup refuses an existing account and never
+   promotes one. There is no HTTP setup endpoint.
+2. Give the gateway the same catalog and set `STORY_ORIGIN` to the exact
+   public HTTPS origin, including a non-default port if applicable and no
+   trailing slash. Serve the editor and `/api/` on that origin. Preserve
+   Origin and cookie headers through the proxy. These settings are opt-in
+   gateway process variables. The default Compose files leave accounts off.
+3. Open **Server → Account**. Sign in, check the session or sign out.
+   Switching accounts invalidates the previous browser session on the server.
+   Other devices keep their own sessions. Confirming a change closes any
+   unsaved timeline in that tab once the change succeeds.
+
+The gateway serves `GET`, `POST` and `DELETE` at `/v1/session`. The browser
+uses a Secure, HttpOnly, SameSite=Strict cookie. Sessions expire after
+12 hours, including when the browser stays open. The gateway stores token
+digests and salted PBKDF2 password verifiers. Keep TLS termination and
+request throttling at a trusted boundary. This change adds no login rate
+limiter or password recovery flow.
 
 ## Status
 
