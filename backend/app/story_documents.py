@@ -481,6 +481,7 @@ def _check_merge(
     checked = {}
     proof = None
     original = None
+    queued_move = None
     disputed = False
     changes = []
     last_timing = {}
@@ -506,12 +507,17 @@ def _check_merge(
                 expected = story_format.encode(history)
             if row["body"] != expected:
                 raise StaleRevision
+            # A queued move can follow a receipt that already includes
+            # somebody else's move. Rebuild the local starting point from
+            # the downloaded clip and only this queue's confirmed edits.
+            if previous == base and submitted > base and edit["kind"] == "move" and recover is None:
+                queued_move = _clip(history, edit).copy()
             if previous == submitted:
                 if _etag(expected, previous) != parent:
                     raise StaleRevision
                 # Check the submitted gesture on the exact clip it began
                 # with. Comparing only the newest offset can disguise a cut.
-                if edit["kind"] in timeline_edits.TIMING:
+                if edit["kind"] in timeline_edits.TIMING and queued_move is None:
                     clip = _clip(history, edit)
                     original = timeline_edits.placement(clip)
                     if not timeline_edits.apply(clip.copy(), edit):
@@ -545,8 +551,13 @@ def _check_merge(
             # gestures. Every concurrent edit must commute, even on our account.
             if recover is not None:
                 _verify_receipt(db, project, row, prior, origin, history["project"]["clips"], parents, checked)
-            elif row["revision"] > base and row["revision"] not in own:
-                if original is not None and prior["clipId"] == edit["clipId"] and prior["kind"] in timeline_edits.TIMING:
+            elif row["revision"] in own:
+                if (queued_move is not None and prior["clipId"] == edit["clipId"]
+                        and not timeline_edits.apply(queued_move, prior)):
+                    raise StaleRevision
+            elif row["revision"] > base:
+                if ((original is not None or queued_move is not None) and prior["clipId"] == edit["clipId"]
+                        and prior["kind"] in timeline_edits.TIMING):
                     changes.append(prior["kind"])
                     if not timeline_edits.independent(edit, prior):
                         disputed = True
@@ -555,6 +566,10 @@ def _check_merge(
             _apply(history, prior)
             expected = story_format.encode(history)
             previous += 1
+            if previous == submitted and queued_move is not None:
+                original = timeline_edits.placement(queued_move)
+                if not timeline_edits.apply(queued_move, edit):
+                    raise StaleRevision
             if previous == recover:
                 if row["actor_id"] != actor or prior != edit or row["parent_etag"] != parent:
                     raise StaleRevision

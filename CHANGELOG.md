@@ -9,6 +9,11 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Projects lets you compare offline and saved positions when two people
+  move the same clip. Reopen the comparison later or retry a saved
+  decision after a lost reply. Other queued edits keep their original IDs.
+  A fresh read also checks recordings if WebKit briefly reports a missing
+  file just after sync.
 - Reopening Projects online syncs compatible offline timeline edits and
   private drafts separately. A live move and an offline end trim can
   both survive. Refresh retries unconfirmed changes with the same IDs.

@@ -183,3 +183,112 @@ it('checks abort before submitting and rejects any duplicate intent identity up 
   await expect(syncEdits(base, [trim, trim], signal)).rejects.toThrow();
   expect(send).not.toHaveBeenCalled();
 });
+
+const move = { ...trim, kind: 'move', before: 10, after: 15, editId: '5bffce45-11f0-4bad-9acd-b98f2e8c0aa4' } as const;
+const last = { ...move, before: 15, after: 18, editId: '5bffce45-11f0-4bad-9acd-b98f2e8c0aa5' };
+const queue = [move, gain, last, trim];
+const position = { editId: move.editId, clipId: clip.id, saved: 14, mine: 18, revision: 2, etag: tag(2) };
+const mine = { ...position, requestId: '5bffce45-11f0-4bad-9acd-b98f2e8c0aa6', use: 'mine' } as const;
+const saved = { ...mine, use: 'saved' } as const;
+const resolved = { ...move, editId: mine.requestId, baseRevision: 2, before: 14, after: 18 };
+
+function conflict(start = 14, revision = 2, edit: string = move.editId, from = 1, changes = {}) {
+  const headers = reply().headers;
+  headers.delete('X-Story-Edit-Revision');
+  headers.set('X-Story-Edit-Id', edit);
+  headers.set('X-Story-Base', tag(from));
+  headers.set('ETag', tag(revision));
+  headers.set('X-Story-Conflict', 'move');
+  headers.set('Cache-Control', 'no-store');
+  return Response.json(doc({ start, ...changes }), { status: 412, headers });
+}
+
+it('compares the final local position with the latest saved position at the first disputed move', async () => {
+  send.mockResolvedValueOnce(conflict(14, 2, move.editId, 1, { fadeIn: 2 }));
+  await expect(syncEdits(base, queue, signal)).rejects.toMatchObject({ move: { ...position, label: 'Line' } });
+  expect(sent(1)).toEqual([move]);
+});
+
+it('recovers the preceding gain receipt before comparing a stale move at that same revision', async () => {
+  send.mockResolvedValueOnce(reply(gain, 1, 3, { gain: .3, start: 14 }))
+    .mockResolvedValueOnce(conflict(14, 3, move.editId, 3, { gain: .3 }));
+  await expect(syncEdits(base, [gain, move, last], signal)).rejects.toMatchObject({
+    move: { ...position, revision: 3, etag: tag(3), label: 'Line' },
+  });
+  expect(sent(1, 3)).toEqual([gain, move]);
+});
+
+it('accepts an equal final position silently and preserves the other queued changes', async () => {
+  send.mockResolvedValueOnce(conflict(18))
+    .mockResolvedValueOnce(reply(gain, 1, 3, { start: 18, gain: .3 }))
+    .mockResolvedValueOnce(reply(trim, 3, 4, { start: 18, gain: .3, duration: 5 }));
+  expect(await syncEdits(base, queue, signal)).toBe(4);
+  expect(sent(1, 1, 3)).toEqual([move, gain, trim]);
+});
+
+it('retains the checked revision for a saved choice without writing a move', async () => {
+  expect(await syncEdits(base, [move, last], signal, [saved])).toBe(2);
+  expect(send).not.toHaveBeenCalled();
+});
+
+it.each([mine, saved])('applies $use while preserving the original base for later controls and cuts', async choice => {
+  const own = choice.use === 'mine';
+  const start = own ? 18 : 14;
+  const rev = own ? 4 : 3;
+  if (own) send.mockResolvedValueOnce(reply(resolved, 2, 3, { start }));
+  send.mockResolvedValueOnce(reply(gain, 1, rev, { start, gain: .3 }))
+    .mockResolvedValueOnce(reply(trim, rev, rev + 1, { start, gain: .3, duration: 5 }));
+  expect(await syncEdits(base, queue, signal, [choice])).toBe(rev + 1);
+  if (own) expect(sent(2, 1, rev)).toEqual([resolved, gain, trim]);
+  else expect(sent(1, rev)).toEqual([gain, trim]);
+});
+
+it('recovers the exact chosen request after a lost reply and a later remote move', async () => {
+  send.mockRejectedValueOnce(new TypeError('lost reply'));
+  await expect(syncEdits(base, queue, signal, [mine])).rejects.toThrow();
+  send.mockResolvedValueOnce(reply(resolved, 2, 3, { start: 20 }, 4))
+    .mockResolvedValueOnce(reply(gain, 1, 5, { start: 20, gain: .3 }))
+    .mockResolvedValueOnce(reply(trim, 5, 6, { start: 20, gain: .3, duration: 5 }));
+  expect(await syncEdits(base, queue, signal, [mine])).toBe(6);
+  expect(sent(2, 2, 1, 5)).toEqual([resolved, resolved, gain, trim]);
+});
+
+it('refreshes the original comparison if a third edit beats the chosen request', async () => {
+  send.mockResolvedValueOnce(conflict(21, 3, mine.requestId, 2));
+  await expect(syncEdits(base, queue, signal, [mine])).rejects.toMatchObject({
+    move: { ...position, saved: 21, revision: 3, etag: tag(3), label: 'Line' },
+  });
+  expect(sent(2)).toEqual([resolved]);
+});
+
+it('resolves only the identified clip and leaves a second clip move untouched', async () => {
+  const other = { ...move, editId: last.editId, clipId: 'two', after: 11 };
+  const project = { ...base.project, clips: [...base.project.clips, { ...base.project.clips[0], id: 'two' }] };
+  const body = doc({ start: 14 });
+  body.project.clips.push({ ...clip, id: 'two', start: 11 });
+  send.mockResolvedValueOnce(Response.json(body, { headers: reply(other, 1, 3).headers }));
+  expect(await syncEdits({ ...base, project }, [move, other], signal, [{ ...saved, mine: 15 }])).toBe(3);
+  expect(sent(1)).toEqual([other]);
+});
+
+it.each(['role','tag','base','edit','marker','commit','proof','range','unchanged','metadata','offset','left trim'])(
+  'offers no position choice for an unsafe comparison (%s)', async fault => {
+    const response = conflict(14, 2, move.editId, 1, fault === 'metadata' ? { audioId: 'b' } :
+      fault === 'unchanged' ? { start: 10 } : fault === 'offset' ? { offset: 1.5 } : {});
+    const headers = response.headers;
+    if (fault === 'role') headers.set('X-Story-Role', 'owner');
+    if (fault === 'tag') headers.set('ETag', tag(1));
+    if (fault === 'base') headers.set('X-Story-Base', tag(2));
+    if (fault === 'edit') headers.set('X-Story-Edit-Id', gain.editId);
+    if (fault === 'marker') headers.set('X-Story-Conflict', 'timing');
+    if (fault === 'commit') headers.set('X-Story-Edit-Revision', '2');
+    if (fault === 'proof') headers.set('X-Story-Committed-ETag', tag(2));
+    if (fault === 'range') headers.set('Content-Range', 'bytes 0-2/8');
+    const edits: TimelineEdit[] = fault === 'left trim'
+      ? [move, { ...trim, kind: 'trimStart', before: 1.25, after: 1.5 }] : queue;
+    send.mockResolvedValueOnce(response);
+    const pending = syncEdits(base, edits, signal);
+    await expect(pending).rejects.toThrow();
+    await expect(pending).rejects.not.toMatchObject({ move: expect.anything() });
+    expect(send).toHaveBeenCalledOnce();
+  });

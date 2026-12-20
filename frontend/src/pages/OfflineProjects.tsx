@@ -142,6 +142,9 @@ export default function OfflineProjects({ retry, local }: { retry: () => void; l
       const base = { accountId, ref: entry, project, drafts, etag };
       const restored = await readWork(base, signal);
       if (!current()) return;
+      if (restored.decisions?.length) {
+        throw new OfflineWorkError('Reconnect and open Projects to finish syncing your position choice.');
+      }
       const editable = access === 'held';
       const session = offlineSession(base, restored, signal, current, setProgress, editable ? lock : undefined);
       // An editable session releases the file after its last accepted write.

@@ -1,5 +1,5 @@
 import { newId } from '../lib/id';
-import { sealPackage, verifyPackage } from './packageIntegrity';
+import { RecordingIntegrityError, sealPackage, verifyPackage } from './packageIntegrity';
 import { packageState } from './packageStore';
 import { holdDownload } from './downloadLock';
 import { hasWork } from './offlineWork';
@@ -191,7 +191,18 @@ export async function inspectDownloads(items: LibraryProject[], cancel: AbortSig
     if (!state.attempt && state.current === undefined) continue;
     results.set(item.id, 'incomplete');
     if (state.attempt) continue;
-    const saved = await verifyPackage(state.current, accountId, item.id, signal).catch(() => null);
+    const saved = await verifyPackage(state.current, accountId, item.id, signal).catch(async error => {
+      // WebKit can expose a newly published row before its Blob files
+      // open. Retry once from disk and verify every byte of the same seal.
+      if (!(error instanceof RecordingIntegrityError) || !(error.cause instanceof DOMException) ||
+          error.cause.name !== 'NotFoundError') return null;
+      signal.throwIfAborted();
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      signal.throwIfAborted();
+      const retry = await packageState(accountId, item.id, signal).catch(() => null);
+      if (!retry?.current || retry.attempt || retry.current.integrity !== state.current?.integrity) return null;
+      return verifyPackage(retry.current, accountId, item.id, signal).catch(() => null);
+    });
     if (!saved || saved.role !== item.role || saved.revision !== item.revision ||
         saved.document.project.name !== item.title) continue;
     editor ??= await prepareEditor();

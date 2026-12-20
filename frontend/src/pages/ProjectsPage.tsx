@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type Keyboard
 import { Link, useNavigate } from 'react-router-dom';
 import { currentSession, projectLabels, type Session } from '../api/accounts';
 import { inspectionSignal } from '../api/accountScope';
-import { syncOffline, type SyncResult } from '../api/offlineSync';
+import { syncOffline, type OfflineChoice, type Selection, type SyncResult } from '../api/offlineSync';
 import { DownloadError, downloadProject, inspectDownloads } from '../api/downloads';
 import { hasPendingDrafts } from '../store/useDrafts';
 import EditorAvailability from '../components/EditorAvailability';
@@ -72,12 +72,38 @@ function eligible(row: LibraryProject, stopped?: string) {
   return row.id !== stopped && (row.role === 'owner' || (row.role === 'editor' && row.canDownload === true));
 }
 
+function PositionComparison({ choice, busy, select }: {
+  choice: OfflineChoice; busy: boolean; select: (click: Selection) => void;
+}) {
+  const id = 'move-' + choice.projectId;
+  return (
+    <fieldset className="projects-comparison" disabled={busy}>
+      <legend>Timeline conflict · {choice.label}</legend>
+      <div className="projects-positions">
+        <div>
+          <div id={id + '-mine'}>Your offline position <strong>{choice.mine} s</strong></div>
+          <button aria-describedby={id + '-mine'} onClick={() => select({ ...choice, use: 'mine' })}>
+            Use my position
+          </button>
+        </div>
+        <div>
+          <div id={id + '-saved'}>Saved position <strong>{choice.saved} s</strong></div>
+          <button aria-describedby={id + '-saved'} onClick={() => select({ ...choice, use: 'saved' })}>
+            Keep saved position
+          </button>
+        </div>
+      </div>
+      <div className="small muted">Only this clip’s start changes. You can close Projects and choose later.</div>
+    </fieldset>
+  );
+}
+
 function SyncNotice({ result }: { result?: SyncResult }) {
   if (!result) return null;
   const advice = {
     busy: 'Close other editors for this project and refresh to sync.',
     pending: 'Offline changes kept. Refresh to retry sync.',
-    conflict: 'Timeline conflict. Your changes are still on this device.',
+    conflict: result.choice ? '' : 'Timeline conflict. Your changes are still on this device.',
     refresh: 'Download again to update the offline copy.',
     unavailable: 'Could not check for offline changes. Allow browser storage and refresh.',
     synced: '',
@@ -163,10 +189,10 @@ function Library({ account }: { account: Account }) {
     setError(reason instanceof Error ? reason.message : 'Could not check projects. Please refresh.');
   }
 
-  const load = useCallback(async (items: LibraryProject[], signal: AbortSignal) => {
+  const load = useCallback(async (items: LibraryProject[], signal: AbortSignal, click?: Selection) => {
     if (signal.aborted) return;
     const results = await syncOffline(items, account.id, signal, id => editorBusy(account.id, id),
-      () => { if (!signal.aborted) setProgress('Syncing offline changes…'); });
+      () => { if (!signal.aborted) setProgress('Syncing offline changes…'); }, ...click ? [click] as const : []);
     if (signal.aborted) return;
     // Even a lost response may have changed the revision or our access.
     // Never re-publish the pre-sync library after an attempted write.
@@ -175,7 +201,18 @@ function Library({ account }: { account: Account }) {
       items = await listProjects(signal);
       if (signal.aborted) return;
     }
-    setReports(results);
+    if (click && results.get(click.projectId)?.choice) {
+      setNotice('The project changed. Review both positions again.');
+    }
+    setReports(previous => {
+      if (!click) return results;
+      // A choice rechecks just this story. Other comparisons remain
+      // available only while their role and revision still match.
+      const next = new Map(previous);
+      next.delete(click.projectId);
+      for (const [id, report] of results) next.set(id, report);
+      return next;
+    });
     setRows(items);
     checkDownloads(items);
   }, [account.id, checkDownloads]);
@@ -253,6 +290,15 @@ function Library({ account }: { account: Account }) {
     setRows(undefined);
     authorization.current = inspectionSignal();
     await load(await listProjects(signal), signal);
+  }
+
+  function selectPosition(click: Selection) {
+    void run(async signal => {
+      inspection.current?.abort();
+      setEditing(undefined);
+      authorization.current = inspectionSignal();
+      await load(await listProjects(signal), signal, click);
+    }, 'Checking the saved position…');
   }
 
   function download(row: LibraryProject) {
@@ -477,6 +523,8 @@ function Library({ account }: { account: Account }) {
                   const blocked = copyable && pending === row.id;
                   const allowed = eligible(row, stopped);
                   const result = allowed ? downloads?.get(row.id) : undefined;
+                  const report = allowed ? reports?.get(row.id) : undefined;
+                  const choice = report?.state === 'conflict' ? report.choice : undefined;
                   const status = result === 'incomplete' && !canReplace(row) ? undefined : statusOf(result);
                   const retry = status === 'incomplete';
                   return (
@@ -496,7 +544,11 @@ function Library({ account }: { account: Account }) {
                             </>
                           )}
                         </div>
-                        {allowed && <SyncNotice result={reports?.get(row.id)} />}
+                        <SyncNotice result={report} />
+                        {choice && (choice.accountId === account.id && choice.projectId === row.id &&
+                          choice.revision === row.revision
+                          ? <PositionComparison choice={choice} busy={busy} select={selectPosition} />
+                          : <div className="warn" role="status">Refresh to compare the latest positions.</div>)}
                         {blocked && <span id="copy-blocked" className="small warn">
                           Save the timeline in Editor before copying.
                         </span>}
@@ -504,7 +556,7 @@ function Library({ account }: { account: Account }) {
                       {row.role !== 'listener' && (
                         <div className="projects-actions">
                           {row.role === 'owner' && (
-                            <button disabled={busy} aria-label={'Rename ' + name}
+                            <button disabled={busy || !canReplace(row)} aria-label={'Rename ' + name}
                               onClick={() => edit({ action: 'rename', row })}>Rename</button>
                           )}
                           {copyable && (

@@ -13,7 +13,11 @@ export type OfflineWork = {
   edits: readonly TimelineEdit[];
   drafts: Partial<Record<DraftKind, Submission[]>>;
 };
-type Restored = { work: OfflineWork; generation?: string; project: Project };
+export type MoveDecision = {
+  editId: string; clipId: string; mine: number; saved: number; revision: number;
+  etag: string; use: 'mine' | 'saved'; requestId: string;
+};
+type Restored = { work: OfflineWork; generation?: string; project: Project; decisions?: readonly MoveDecision[] };
 
 export class OfflineWorkError extends Error {}
 
@@ -60,7 +64,7 @@ function replay(clip: Clip, edit: TimelineEdit) {
   return next;
 }
 
-function restore(base: WorkBase, work: OfflineWork): Project {
+function restore(base: WorkBase, work: OfflineWork, decisions?: readonly MoveDecision[]): Project {
   check(record(work, 2) && list(work.edits) && record(work.drafts));
   const ids = new Set<string>();
   const clips = new Map(base.project.clips.map(clip => [clip.id, clip]));
@@ -86,16 +90,41 @@ function restore(base: WorkBase, work: OfflineWork): Project {
       check(![value.text, value.settings.model, value.settings.voice].some(s => /[\uD800-\uDFFF]/u.test(s)));
     }
   }
+  if (decisions) {
+    // The disputed edit starts the comparison, but later offline drags
+    // on that same clip determine the position the user actually chose.
+    const moves = new Map<string, string>();
+    const targets = new Map<string, number>();
+    for (const edit of work.edits) {
+      if (edit.kind !== 'move') continue;
+      moves.set(edit.editId, edit.clipId);
+      targets.set(edit.clipId, edit.after);
+    }
+    for (const choice of decisions) {
+      check(record(choice, 8) && uuid(choice.requestId) && !ids.has(choice.requestId) &&
+        (choice.use === 'mine' || choice.use === 'saved') &&
+        moves.get(choice.editId) === choice.clipId && targets.get(choice.clipId) === choice.mine &&
+        Number.isFinite(choice.mine) && Number.isFinite(choice.saved) && choice.saved >= 0 && choice.mine !== choice.saved &&
+        Number.isSafeInteger(choice.revision) && choice.revision > base.ref.revision && typeof choice.etag === 'string' &&
+        /^"[1-9]\d*-[a-f0-9]{64}"$/.test(choice.etag) && choice.etag.startsWith('"' + choice.revision + '-'));
+      ids.add(choice.requestId);
+      targets.delete(choice.clipId);
+    }
+  }
   return { ...base.project, clips: [...clips.values()] };
 }
 
 function read(base: WorkBase, cursor: IDBCursorWithValue | null): Restored {
   if (!cursor) return { work: { edits: [], drafts: {} }, project: base.project };
   const row = cursor.value;
-  check(record(row, 8) && row.format === 1 && row.accountId === base.accountId && row.projectId === base.ref.id &&
+  // A new shape keeps older clients from silently dropping a choice.
+  const decided = row?.format === 2;
+  check(record(row, decided ? 9 : 8) && (decided ? list(row.decisions) && row.decisions.length : row.format === 1) &&
+    row.accountId === base.accountId && row.projectId === base.ref.id &&
     row.revision === base.ref.revision && row.integrity === base.ref.integrity && row.etag === base.etag &&
     uuid(row.generation));
-  return { work: row.work, generation: row.generation, project: restore(base, row.work) };
+  const project = restore(base, row.work, row.decisions);
+  return { work: row.work, generation: row.generation, project, ...(decided && { decisions: row.decisions }) };
 }
 
 let database: ReturnType<typeof createStore> | undefined;
@@ -183,12 +212,39 @@ export async function writeWork(
   catch { throw new OfflineWorkError('Could not save these changes. Check your edits and try again.'); }
   restore(base, snapshot);
   return transaction(key, signal, 'readwrite', (cursor, store) => {
-    if (read(base, cursor).generation !== expected) {
+    const current = read(base, cursor);
+    if (current.decisions) throw new OfflineWorkError('Reconnect to finish syncing the chosen position before editing.');
+    if (current.generation !== expected) {
       throw new OfflineWorkError('Another window changed this project. Reopen it before saving again.');
     }
     const generation = newId();
     store.put({ format: 1, accountId, projectId, revision, integrity, etag, generation, work: snapshot }, key);
     return generation;
+  });
+}
+
+export async function decideMove(
+  base: WorkBase, generation: string, decision: MoveDecision, signal: AbortSignal,
+): Promise<string> {
+  signal.throwIfAborted();
+  const key = [base.accountId, base.ref.id];
+  const choice = { ...decision };
+  return transaction(key, signal, 'readwrite', (cursor, store) => {
+    const current = read(base, cursor);
+    if (!cursor || current.generation !== generation) {
+      throw new OfflineWorkError('The saved work changed. Reopen Projects to compare the positions again.');
+    }
+    const decisions = [...(current.decisions ?? [])];
+    const index = decisions.findIndex(d => d.editId === choice.editId);
+    if (index < 0) decisions.push(choice);
+    else {
+      check(choice.revision > decisions[index].revision && choice.requestId !== decisions[index].requestId);
+      decisions[index] = choice;
+    }
+    restore(base, current.work, decisions);
+    const next = newId();
+    store.put({ ...cursor.value, format: 2, generation: next, decisions }, key);
+    return next;
   });
 }
 

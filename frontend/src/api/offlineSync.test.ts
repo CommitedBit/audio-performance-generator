@@ -9,10 +9,12 @@ import { syncOffline } from './offlineSync';
 
 const io = vi.hoisted(() => ({
   has: vi.fn(), lock: vi.fn(), read: vi.fn(), acknowledge: vi.fn(), package: vi.fn(),
-  edits: vi.fn(), refresh: vi.fn(), started: vi.fn(),
+  edits: vi.fn(), refresh: vi.fn(), started: vi.fn(), decide: vi.fn(),
 }));
 vi.mock('./downloadLock', () => ({ holdDownload: io.lock }));
-vi.mock('./offlineWork', () => ({ hasWork: io.has, readWork: io.read, acknowledgeWork: io.acknowledge }));
+vi.mock('./offlineWork', () => ({
+  hasWork: io.has, readWork: io.read, acknowledgeWork: io.acknowledge, decideMove: io.decide,
+}));
 vi.mock('./packageStore', () => ({ packageState: io.package }));
 vi.mock('./offlineEdits', () => ({ syncEdits: io.edits, OfflineConflict: class extends Error {} }));
 vi.mock('./downloads', () => ({ refreshSyncedDownload: io.refresh }));
@@ -67,7 +69,8 @@ beforeEach(async () => {
   io.package.mockImplementation(async (_actor, _id, _signal, change) => {
     if (change) {
       events.push('stage');
-      stored = { ...stored, ...change(stored) };
+      const next = change(stored);
+      stored = 'publish' in next ? { current: next.publish } : { ...stored, ...next };
     }
     return stored;
   });
@@ -104,6 +107,142 @@ it.each(['viewer', 'draft', 'edit'])('retires prior library permission immediate
   expect(offlineCheck(item, actor.id)).toBe(200);
   expect((await run()).get('sea')?.state).toBe('pending');
   expect(offlineCheck(item, actor.id)).toBeUndefined();
+  expect(io.acknowledge).not.toHaveBeenCalled();
+});
+
+const move = { clipId: 'c', label: 'Harbor bells', mine: 18, saved: 14, etag: etag(5), revision: 5, editId: 'move1' };
+const choice = { ...move, generation: 'gen', accountId: actor.id, projectId: row.id };
+const pending = { ...work, edits: [
+  { ...work.edits[0], editId: 'move1', kind: 'move', before: 0, after: 18 }, ...work.edits,
+] };
+
+function compare(latest = move, start = latest.saved) {
+  io.read.mockResolvedValue({ work: pending, generation: 'gen' });
+  io.edits.mockRejectedValueOnce(Object.assign(new OfflineConflict(), { move: latest }));
+  io.decide.mockImplementation(async () => { events.push('choice'); return 'next'; });
+  const project = { ...doc.project, clips: [{ id: 'c', label: 'Harbor bells', trackId: 't', audioId: 'a',
+    start, duration: 6, offset: 0, sourceDuration: 6, gain: 1, fadeIn: 0, fadeOut: 0 }] };
+  send.mockResolvedValueOnce(Response.json({ ...doc, project }, { headers: authorized().headers }));
+}
+function select(value = choice, use: 'mine' | 'saved' = 'mine') {
+  return syncOffline([item], actor.id, signal(), () => false, io.started, { ...value, use });
+}
+
+it('offers both positions without consuming anything while the decision is open', async () => {
+  compare();
+  expect((await run()).get('sea')).toEqual({ state: 'conflict', timeline: false, drafts: true, choice });
+  expect(io.decide).not.toHaveBeenCalled();
+  expect(io.acknowledge).not.toHaveBeenCalled();
+  expect(stored.attempt).toBeUndefined();
+});
+
+it.each(['mine', 'saved'] as const)('saves %s before submitting and retires only the new generation', async use => {
+  compare();
+  expect((await select(choice, use)).get('sea')).toEqual({ state: 'synced', timeline: true, drafts: true });
+  const decision = io.decide.mock.calls[0][2];
+  expect(decision).toEqual({ clipId: 'c', mine: 18, saved: 14, revision: 5, etag: etag(5), editId: 'move1',
+    use, requestId: expect.stringMatching(/^[0-9a-f-]{36}$/) });
+  const base = io.read.mock.calls[0][0];
+  expect(io.decide).toHaveBeenCalledWith(base, 'gen', decision, expect.any(AbortSignal));
+  expect(io.edits).toHaveBeenNthCalledWith(2, base, pending.edits, expect.any(AbortSignal), [decision]);
+  expect(io.acknowledge).toHaveBeenCalledWith(base, 'next', expect.any(AbortSignal));
+  expect(stored.attempt?.token).toBe('sync/next');
+  expect(events).toEqual(['draft', 'choice', 'trim', 'stage', 'ack', 'refresh']);
+});
+
+it.each(['accountId','projectId','clipId','editId','generation','mine','saved','revision','etag','label'] as const)(
+  'does not apply an older choice after a change to %s', async field => {
+    compare();
+    const changed = { ...choice, [field]: typeof choice[field] === 'number' ? 123 : 'changed' };
+    const results = await select(changed);
+    if (field === 'accountId' || field === 'projectId') expect(send).not.toHaveBeenCalled();
+    else expect(results.get('sea')?.choice).toEqual(choice);
+    expect(io.decide).not.toHaveBeenCalled();
+    expect(io.acknowledge).not.toHaveBeenCalled();
+  });
+
+it('replaces an out-of-date comparison without accepting a third position', async () => {
+  const next = { ...move, revision: 6, etag: etag(6), saved: 16 };
+  compare(next);
+  const result = (await select()).get('sea');
+  expect(result?.choice).toEqual({ ...choice, ...next });
+  expect(result?.state).toBe('conflict');
+  expect(io.decide).not.toHaveBeenCalled();
+});
+
+it.each(['etag','earlier','position'])('refuses an inconsistent %s in the saved comparison', async fault => {
+  const bad = fault === 'etag' ? { ...move, etag: '"5-' + 'b'.repeat(64) + '"' } :
+    fault === 'earlier' ? { ...move, etag: etag(4), revision: 4 } : move;
+  compare(bad, fault === 'position' ? 12 : 14);
+  const result = (await select({ ...choice, ...bad })).get('sea');
+  expect(result?.state).toBe('pending');
+  expect(result?.choice).toBeUndefined();
+  expect(io.decide).not.toHaveBeenCalled();
+});
+
+it('does not send a choice that failed to commit on this device', async () => {
+  compare();
+  io.decide.mockRejectedValueOnce(new Error('quota'));
+  expect((await select()).get('sea')?.state).toBe('pending');
+  expect(io.edits).toHaveBeenCalledTimes(1);
+  expect(io.acknowledge).not.toHaveBeenCalled();
+});
+
+it('resumes the exact persisted decision after a lost response and keeps the other edits', async () => {
+  compare();
+  io.edits.mockRejectedValueOnce(new Error('lost'));
+  expect((await select()).get('sea')?.state).toBe('pending');
+  expect(io.acknowledge).not.toHaveBeenCalled();
+  const decisions = [io.decide.mock.calls[0][2]];
+  io.read.mockResolvedValue({ work: pending, generation: 'next', decisions });
+  expect((await run()).get('sea')?.state).toBe('synced');
+  expect(io.decide).toHaveBeenCalledTimes(1);
+  expect(io.edits).toHaveBeenLastCalledWith(io.read.mock.calls[1][0], pending.edits, expect.any(AbortSignal), decisions);
+  expect(io.acknowledge).toHaveBeenCalledWith(io.read.mock.calls[1][0], 'next', expect.any(AbortSignal));
+});
+
+it.each(['older', 'different'])('retains a saved choice when the server snapshot is %s', async fault => {
+  const revision = fault === 'older' ? 6 : 5;
+  const decision = { ...move, revision, etag: etag(revision).replace('a', 'f'), use: 'saved', requestId: 'retry' };
+  io.read.mockResolvedValue({ work: pending, generation: 'next', decisions: [decision] });
+  expect((await run()).get('sea')?.state).toBe('pending');
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(io.edits).not.toHaveBeenCalled();
+  expect(io.acknowledge).not.toHaveBeenCalled();
+});
+
+it('reopens a choice after interrupted retirement, then resumes even if the reply is lost', async () => {
+  compare();
+  stored.attempt = { token: 'sync/gen' };
+  io.edits.mockRejectedValueOnce(new Error('lost'));
+  expect((await select()).get('sea')?.state).toBe('pending');
+  expect(io.decide).toHaveBeenCalledOnce();
+  expect(stored.attempt).toBeUndefined();
+  expect(events.indexOf('stage')).toBeLessThan(events.indexOf('choice'));
+  io.read.mockResolvedValue({ work: pending, generation: 'next', decisions: [io.decide.mock.calls[0][2]] });
+  expect((await run()).get('sea')?.state).toBe('synced');
+  expect(stored.attempt?.token).toBe('sync/next');
+});
+
+it.each(['token', 'package'])('preserves a replacement %s while reopening a decision', async fault => {
+  compare();
+  stored.attempt = { token: 'sync/gen' };
+  io.edits.mockReset().mockImplementationOnce(async () => {
+    if (fault === 'token') stored.attempt = { token: 'replacement' };
+    else stored.current = { ...stored.current, integrity: 'changed' };
+    throw Object.assign(new OfflineConflict(), { move });
+  });
+  expect((await select()).get('sea')?.state).toBe('pending');
+  expect(io.decide).not.toHaveBeenCalled();
+  expect(stored.attempt).toBeDefined();
+});
+
+it('keeps an intervening conflict on the new generation for a fresh decision', async () => {
+  compare();
+  const next = { ...move, revision: 6, etag: etag(6), saved: 16 };
+  io.edits.mockRejectedValueOnce(Object.assign(new OfflineConflict(), { move: next }));
+  const result = (await select()).get('sea');
+  expect(result?.choice).toEqual({ ...choice, ...next, generation: 'next' });
   expect(io.acknowledge).not.toHaveBeenCalled();
 });
 

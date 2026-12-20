@@ -9,8 +9,8 @@ export class RecordingIntegrityError extends Error {
   readonly audioId: string;
   readonly label: string;
 
-  constructor(audioId: string, label: string) {
-    super('Could not verify the recording.');
+  constructor(audioId: string, label: string, cause?: unknown) {
+    super('Could not verify the recording.', { cause });
     this.name = 'RecordingIntegrityError';
     this.audioId = audioId;
     this.label = label;
@@ -117,10 +117,10 @@ export async function verifyPackage(
     try {
       const bytes = await file.blob.arrayBuffer();
       if (bytes.byteLength !== file.bytes || await hash(bytes, signal) !== file.sha256) invalid();
-    } catch {
+    } catch (cause) {
       signal.throwIfAborted();
       const clip = snapshot.document.project.clips.find(c => c.audioId === file.audioId);
-      throw new RecordingIntegrityError(file.audioId, clip?.label ?? '');
+      throw new RecordingIntegrityError(file.audioId, clip?.label ?? '', cause);
     }
   }
   signal.throwIfAborted();

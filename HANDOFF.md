@@ -309,9 +309,15 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     arrive on the open timeline, only the writer sees the private
     text and repeated Refresh does not add revisions. Reopen offline
     to confirm the updated copy. Check a lost response, competing
-    windows and withdrawal during a sync. Offline conflict resolution,
-    syncing after loss of download permission alone and repair with
-    pending edits remain open.
+    windows and withdrawal during a sync.
+  - Move the same clip to different positions on the two devices.
+    Rejoin, close the comparison and move the live clip again. Reopen
+    Projects and check both positions against the latest revision.
+    Repeat with each choice. Check unrelated queued edits, a second
+    live change and a private draft. Interrupt the reply, then Refresh
+    and verify the chosen move commits at most once. Other conflicts,
+    loss of download permission and repair with pending edits need
+    separate coverage.
   - For full and guest Editors, check the displayed deadline, warning
     in the last 24 hours and access one millisecond before seven days.
     Require silence and a hidden timeline and drafts at expiry, including

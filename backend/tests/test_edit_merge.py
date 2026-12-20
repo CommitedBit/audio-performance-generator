@@ -119,6 +119,53 @@ def test_receipts_detect_aba_and_whole_document_gaps(studio):
     assert s.send("owner").headers["etag"] == whole.headers["etag"]
 
 
+@pytest.mark.parametrize("actor", ["owner", "editor"])
+@pytest.mark.parametrize("later_move", [False, True])
+def test_queued_move_compares_before_an_independent_merged_receipt(studio, actor, later_move):
+    s = studio
+    tag = s.create()["If-Match"]
+    send(s, tag, MOVE, actor)
+    parent = send(s, tag, gesture()).headers["etag"]
+    if later_move:
+        send(s, parent, gesture("move", 14, 16, baseRevision=3), actor)
+    current = s.send("editor")
+    edit = gesture("move", 0.25, 18)
+    before = s.path.read_bytes()
+    response = submit(s, {BASE: parent, "X-Story-Recover": "1"}, edit, "editor")
+    assert response.status_code == 412
+    assert response.headers.get("X-Story-Conflict") == "move"
+    assert response.headers[BASE] == parent
+    assert response.headers["X-Story-Edit-Id"] == edit["editId"]
+    assert response.headers["etag"] == current.headers["etag"]
+    assert response.content == current.content
+    assert response.json()["project"]["clips"][0]["start"] == (16 if later_move else 14)
+    assert s.path.read_bytes() == before
+    # A supplied value from the later snapshot is not the user's starting point.
+    send(s, parent, gesture("move", 14, 18), status=412)
+
+
+def test_queued_move_starts_after_own_moves_but_before_remote_moves(studio):
+    s = studio
+    tag = s.create()["If-Match"]
+    first = send(s, tag, MOVE).headers["etag"]
+    send(s, first, gesture("move", 14, 16, baseRevision=2), "owner")
+    parent = send(s, first, gesture()).headers["etag"]
+    response = submit(s, {BASE: parent}, gesture("move", 14, 18), "editor")
+    assert response.status_code == 412
+    assert response.headers.get("X-Story-Conflict") == "move"
+    assert response.json()["project"]["clips"][0]["start"] == 16
+    send(s, parent, gesture("move", 0.25, 18), status=412)
+
+
+def test_queued_move_rejects_an_intervening_round_trip(studio):
+    s = studio
+    tag = s.create()["If-Match"]
+    other = send(s, tag, MOVE, "owner")
+    send(s, other.headers["etag"], gesture("move", 14, 0.25, baseRevision=2), "owner")
+    parent = send(s, tag, gesture()).headers["etag"]
+    send(s, parent, gesture("move", 0.25, 18), status=412)
+
+
 def test_queued_after_acknowledgment_requires_own_receipt_and_compatible_prefix(studio):
     s = studio
     tag = s.create()["If-Match"]
