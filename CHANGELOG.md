@@ -9,11 +9,14 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners and Editors can adjust clip gain and fades. The editor saves
+  completed moves, trims and level changes automatically. Failed saves
+  stay visible. Retry checks for a lost reply before writing again.
+  Cancelled drags leave the timeline unchanged.
 - Signed-in users can find owned, shared and downloaded stories in
   Projects, search and sort them, and open the current timeline. Full
-  accounts can create private stories. Owners can rename them. Owners
-  and Editors can save timeline edits manually. Viewers have playback
-  controls only. The download installer and autosave are pending.
+  accounts can create private stories. Owners can rename them. Viewers
+  have playback controls only. The download installer is pending.
 - The account gateway keeps earlier story revisions and their recording
   references on every full save and saved track rename. Removing a clip
   ends access through that timeline when its last use ends. Other stories

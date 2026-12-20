@@ -34,6 +34,7 @@ function edited(row: LibraryProject) {
 function Library({ account, downloaded }: Downloads & { account: Account }) {
   const navigate = useNavigate();
   const server = useProjectStore(s => s.server);
+  const saving = useProjectStore(s => s.saving);
   const project = useProjectStore(s => s.project);
   const [rows, setRows] = useState<LibraryProject[]>();
   const [tab, setTab] = useState<Tab>(account.kind === 'full' ? 'Owned' : 'Shared');
@@ -137,8 +138,8 @@ function Library({ account, downloaded }: Downloads & { account: Account }) {
     const dirty = server.clean !== project;
     const newer = row.revision !== null && row.revision > server.revision;
     if (newer) return dirty ? 'Unsaved edits · Newer version on server' : 'Newer version on server';
-    if (dirty) return 'Unsaved edits';
-    return row.revision === server.revision ? 'Synced to server' : 'Sync unknown';
+    if (dirty) return saving ? 'Saving…' : 'Unsaved edits';
+    return row.revision === null ? 'Sync unknown' : 'Synced to server';
   }
 
   const label = projectLabels(rows ?? []);
