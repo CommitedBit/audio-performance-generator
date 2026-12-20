@@ -124,7 +124,11 @@ def _snapshot(document: dict, revision: int) -> tuple[bytes, str]:
     # Title-only projects have no document revision yet. Their existing
     # track names can change before the first full save.
     raw = story_format.encode(document)
-    return raw, f'"{revision}-{hashlib.sha256(raw).hexdigest()}"'
+    return raw, _etag(raw, revision)
+
+
+def _etag(raw: bytes, revision: int) -> str:
+    return f'"{revision}-{hashlib.sha256(raw).hexdigest()}"'
 
 
 def _current(db: sqlite3.Connection, project: str) -> tuple[dict, int]:
@@ -182,6 +186,33 @@ def rename_title(
 def open_story(db: sqlite3.Connection, actor: str, project: str) -> tuple[bytes, str]:
     roles.require(db, actor, project, "readTimeline")
     return _snapshot(*_current(db, project))
+
+
+def changed_story(db: sqlite3.Connection, project: str, since: str) -> tuple[bytes, str] | None:
+    """Caller already checked readTimeline in this snapshot."""
+    match = re.fullmatch(r'"(0|[1-9][0-9]*)-[0-9a-f]{64}"', since)
+    if not match:
+        raise ValueError("Invalid project cursor")
+    if len(match[1]) > 19 or int(match[1]) > 2**63 - 1:
+        raise StaleRevision
+    previous = int(match[1])
+    if previous:
+        # A restored catalog can reuse a revision with different bytes.
+        # Verify the digest without decoding a large unchanged timeline.
+        row = db.execute(
+            "SELECT body FROM story_documents WHERE project_id=? AND revision=?", (project, previous),
+        ).fetchone()
+        if row and _etag(row[0], previous) == since:
+            return None
+
+    document, revision = _current(db, project)
+    raw, tag = _snapshot(document, revision)
+    if tag == since:
+        return None
+    # Only a title-only project can change without advancing the revision.
+    if previous and previous >= revision:
+        raise StaleRevision
+    return raw, tag
 
 
 def _create_project(db: sqlite3.Connection, actor: str, data: dict) -> str:

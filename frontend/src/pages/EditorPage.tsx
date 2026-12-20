@@ -7,6 +7,7 @@ import GenerationPanel from '../components/GenerationPanel';
 import Timeline from '../components/Timeline';
 import PrivateDrafts from '../components/PrivateDrafts';
 import { hasPendingDrafts } from '../store/useDrafts';
+import { useLiveProject } from '../hooks/useLiveProject';
 
 export default function EditorPage() {
   const server = useProjectStore(s => s.server);
@@ -26,6 +27,7 @@ export default function EditorPage() {
 }
 
 function StoryEditor() {
+  const reconnecting = useLiveProject();
   const project = useProjectStore(s => s.project);
   const server = useProjectStore(s => s.server)!;
   const saving = useProjectStore(s => s.saving);
@@ -47,13 +49,20 @@ function StoryEditor() {
     useProjectStore.setState(useProjectStore.getInitialState(), true);
   }
 
+  if (server.liveStopped) {
+    const reason = server.liveStopped === 'denied' ? 'Project access changed.' : 'Project history changed.';
+    return <>
+      <p role="alert">{reason} Check <Link to="/projects">Projects</Link> before reopening.</p>
+      <button onClick={close}>Close project</button>
+    </>;
+  }
   return (
     <>
       <div className="story-heading">
         <div className="spacer">
           <h1>{project.name}</h1>
           <span className="small muted" role="status">
-            {role} · {sync}
+            {role} · {reconnecting ? 'Reconnecting to live updates…' : sync}
           </span>
         </div>
         {!viewer && failure && <button onClick={failure.retry}>Retry save</button>}

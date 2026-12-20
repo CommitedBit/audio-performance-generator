@@ -3,7 +3,7 @@ import { accountRequest, currentSession, type Project } from './accounts';
 import { accountSignal, pausePlayback } from './accountScope';
 import { newId } from '../lib/id';
 import { RecordingError } from '../engine/ClipAudioError';
-import store, { timelineLocked, type Placement } from '../store/useProjectStore';
+import store, { timelineLocked, type Placement, type ProjectState } from '../store/useProjectStore';
 import { applyEdit } from '../store/timelineEdits';
 import type { Take } from './privateTakes';
 import { draftEditNumber, hasPendingDrafts } from '../store/useDrafts';
@@ -174,6 +174,7 @@ export async function openProject(item: LibraryProject, signal: AbortSignal): Pr
   const { data, response, actor, scope } = await request(`projects/${item.id}`, 'GET', signal);
   const project = timeline(data, item.id);
   const server = { accountId: actor.id, id: item.id, clean: project, ...version(response),
+    liveVisit: response.headers.get('X-Story-Live') === '1' ? Symbol() : undefined,
     editReceipts: response.headers.get('X-Story-Edits') === '1' };
   scope.throwIfAborted();
   signal.throwIfAborted();
@@ -187,8 +188,26 @@ export async function openProject(item: LibraryProject, signal: AbortSignal): Pr
     current.server.accountId !== previous.server.accountId || current.server.role !== previous.server.role ||
     current.server.revision <= previous.server.revision)) return false;
   pausePlayback();
-  store.setState({ project, server, pendingEdits: [], playing: false, selectedClipId: undefined });
+  store.setState({ project, server, gesture: undefined, pendingEdits: [], playing: false, selectedClipId: undefined });
   return true;
+}
+
+export async function waitForProject(server: NonNullable<ProjectState['server']>, signal: AbortSignal) {
+  const response = await accountRequest(`projects/${server.id}/live`, 'GET', undefined, signal,
+    server.accountId, { projectId: server.id, since: server.etag });
+  if (response.status === 403) return 'denied';
+  if (response.status === 412) return 'diverged';
+  if (response.status !== 200 && response.status !== 204) invalid();
+  const role = response.headers.get('X-Story-Role');
+  if (role !== server.role) return 'denied';
+  if (response.status === 204) return 'idle';
+  const next = version(response);
+  // A title-only story can be renamed before the first clip creates
+  // revision one. Its digest changes while the revision stays at zero.
+  if (next.revision < server.revision || (next.revision === server.revision &&
+    (server.revision !== 0 || next.etag === server.etag))) invalid();
+  const project = timeline(await response.json(), server.id);
+  return { project, server: { ...server, ...next, clean: project } };
 }
 
 export async function renameProject(item: LibraryProject, name: string, signal: AbortSignal) {

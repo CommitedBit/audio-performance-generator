@@ -4,6 +4,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { requestSession } from '../api/accounts';
+import { openProject } from '../api/library';
 import * as audio from '../api/client';
 import { resetAccountScope } from '../api/accountScope';
 import App from '../App';
@@ -525,4 +526,213 @@ it('retains only later identities after confirming a lost reply and drains them 
   expect(write(2).project.clips[0]).toMatchObject({ start: 5, gain: 0.75 });
   await act(async () => second(saved(2, 3)));
   expect(store.getState().pendingEdits).toEqual([]);
+});
+
+function liveStory(revision: number, start = 0, role = 'editor', id = project.id) {
+  const { trackId, audioId, label, duration, offset, sourceDuration, gain, fadeIn, fadeOut } = project.clips[0];
+  return Response.json({ schemaVersion: 1, project: {
+    id, name: project.name, tracks: project.tracks.map(t => ({ ...t, name: t.name + revision })),
+    clips: [{ id: 'c', trackId, audioId, label, start, duration, offset, sourceDuration, gain, fadeIn, fadeOut }],
+  } }, { headers: { ETag: tag(revision), 'X-Story-Role': role, 'X-Story-Live': '1', 'X-Story-Edits': '1' } });
+}
+
+async function follow(role: 'editor' | 'viewer' = 'editor') {
+  request.mockResolvedValueOnce(liveStory(1, 0, role));
+  const resume = suspend();
+  const item = { id: project.id, title: project.name, role, revision: 1, updatedAt: 17 };
+  expect(await openProject(item, new AbortController().signal)).toBe(true);
+  await act(async () => root.render(<App />));
+  return resume;
+}
+
+function checkCursor(index: number, revision: number) {
+  const [path, options] = request.mock.calls[index];
+  expect(path).toBe('/api/v1/projects/river/live');
+  expect(options).toMatchObject({ credentials: 'same-origin', cache: 'no-store', method: 'GET', redirect: 'error' });
+  expect(options?.body).toBeUndefined();
+  const headers = new Headers(options?.headers);
+  expect(headers.get('X-Story-Account')).toBe(actor.id);
+  expect(headers.get('X-Story-Project')).toBe(project.id);
+  expect(headers.get('X-Story-Since')).toBe(tag(revision));
+  expect(headers.has('X-API-Key')).toBe(false);
+  return options!.signal!;
+}
+
+it('applies committed live changes without echoing them or resetting a private draft', async () => {
+  const first = await follow();
+  checkCursor(1, 1);
+  const draft = host.querySelector('textarea')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Only Ada sees this');
+    draft.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const later = suspend();
+  await act(async () => first(liveStory(3, 14)));
+  checkCursor(2, 3);
+  expect(store.getState().project.clips[0].start).toBe(14);
+  expect(store.getState().server?.clean).toBe(store.getState().project);
+  expect(host.querySelector('.track-label')?.textContent).toBe('Voice3');
+  expect(host.querySelector('textarea')?.value).toBe('Only Ada sees this');
+  expect(takes).toHaveBeenCalledTimes(1);
+  suspend();
+  await act(async () => later(liveStory(4, 18)));
+  const active = checkCursor(3, 4);
+  expect(request).toHaveBeenCalledTimes(4);
+  expect(store.getState().pendingEdits).toEqual([]);
+  vi.stubGlobal('confirm', () => true);
+  act(() => button('Close project').click());
+  expect(active.aborted).toBe(true);
+});
+
+it('keeps a Viewer read-only, resumes an idle wait and backs off after a lost live response', async () => {
+  vi.useFakeTimers();
+  try {
+    const first = await follow('viewer');
+    checkCursor(1, 1);
+    request.mockRejectedValueOnce(new Error('lost connection'));
+    await act(async () => first(new Response(null, { status: 204, headers: { 'X-Story-Role': 'viewer' } })));
+    await act(async () => vi.advanceTimersByTimeAsync(250));
+    checkCursor(2, 1);
+    expect(host.textContent).toContain('Reconnecting');
+    const retry = suspend();
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    checkCursor(3, 1);
+    suspend();
+    await act(async () => retry(liveStory(2, 6, 'viewer')));
+    checkCursor(4, 2);
+    expect(host.textContent).not.toContain('Reconnecting');
+    expect(host.querySelector('textarea, .right-handle')).toBeNull();
+    expect(store.getState().project.clips[0].start).toBe(6);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['stale', 'duplicate', 'wrong story', 'extra data'])('rejects %s on the live timeline', async fault => {
+  const receive = await follow();
+  checkCursor(1, 1);
+  const original = store.getState().project;
+  let reply = liveStory(fault === 'stale' ? 0 : fault === 'duplicate' ? 1 : 2, 4,
+    'editor', fault === 'wrong story' ? 'other' : project.id);
+  if (fault === 'extra data') reply = Response.json({ ...await reply.json(), draft: 'private-secret' }, { headers: reply.headers });
+  await act(async () => receive(reply));
+  expect(store.getState().project).toBe(original);
+  expect(store.getState().server?.etag).toBe(tag(1));
+  expect(host.textContent).not.toContain('private-secret');
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it.each(['denied', 'role'])('stops the live editor on %s and hides private data', async fault => {
+  const receive = await follow();
+  checkCursor(1, 1);
+  await act(async () => receive(fault === 'denied' ? new Response(null, { status: 403 })
+    : new Response(null, { status: 204, headers: { 'X-Story-Role': 'viewer' } })));
+  expect(host.textContent).toContain('Project access changed');
+  expect(host.querySelector('textarea, .clip')).toBeNull();
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it('discards a delayed update during a drag and resumes after pointer cancellation', async () => {
+  const receive = await follow();
+  const signal = checkCursor(1, 1);
+  const dispatch = (type: string, target: EventTarget) => act(() => {
+    target.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1, isPrimary: true, clientX: 100 }));
+  });
+  dispatch('pointerdown', host.querySelector('.clip')!);
+  expect(signal.aborted).toBe(true);
+  await act(async () => receive(liveStory(2, 5)));
+  expect(store.getState().server?.revision).toBe(1);
+  suspend();
+  dispatch('pointercancel', document);
+  checkCursor(2, 1);
+});
+
+it('keeps partial numbers during an incoming edit and resumes with the original tag on Escape', async () => {
+  const receive = await follow();
+  const signal = checkCursor(1, 1);
+  const field = host.querySelector<HTMLInputElement>('[aria-label="Gain"]')!;
+  act(() => {
+    field.focus();
+    field.value = '1.2';
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(signal.aborted).toBe(true);
+  await act(async () => receive(liveStory(2, 5)));
+  expect(field.value).toBe('1.2');
+  suspend();
+  act(() => field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+  checkCursor(2, 1);
+});
+
+it('does not apply a live response that finishes parsing after a local save starts', async () => {
+  const receive = await follow();
+  const read = checkCursor(1, 1);
+  const remote = liveStory(2, 5);
+  const json = await remote.clone().json();
+  let finish!: (body: unknown) => void;
+  vi.spyOn(remote, 'json').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  await act(async () => receive(remote));
+  suspend();
+  act(() => store.getState().moveClip('c', 14));
+  expect(read.aborted).toBe(true);
+  await act(async () => finish(json));
+  expect(store.getState().project.clips[0].start).toBe(14);
+  expect(store.getState().pendingEdits).toHaveLength(1);
+  expect(store.getState().server?.revision).toBe(1);
+  expect(request.mock.calls[2][1]?.method).toBe('POST');
+});
+
+it('stops on a restored catalog instead of reconnecting forever with the rejected tag', async () => {
+  const receive = await follow();
+  checkCursor(1, 1);
+  await act(async () => receive(new Response(null, { status: 412 })));
+  expect(host.textContent).toContain('Project history changed');
+  expect(host.textContent).not.toContain('Reconnecting');
+  expect(host.querySelector('.clip')).toBeNull();
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it('resumes at a new title digest before the first document revision', async () => {
+  const empty = (name: string, etag: string) => Response.json({
+    schemaVersion: 1, project: { name, id: project.id, tracks: project.tracks, clips: [] },
+  }, { headers: { ETag: etag, 'X-Story-Role': 'viewer', 'X-Story-Live': '1', 'X-Story-Edits': '1' } });
+  request.mockResolvedValueOnce(empty('River', tag(0)));
+  const receive = suspend();
+  await openProject({ id: project.id, title: 'River', role: 'viewer', revision: 0, updatedAt: 17 },
+    new AbortController().signal);
+  await act(async () => root.render(<App />));
+  checkCursor(1, 0);
+  suspend();
+  const changed = tag(0).replaceAll('b', 'a');
+  await act(async () => receive(empty('Riverbank', changed)));
+  expect(host.querySelector('h1')?.textContent).toBe('Riverbank');
+  expect(new Headers(request.mock.calls[2][1]?.headers).get('X-Story-Since')).toBe(changed);
+});
+
+it('ignores a response parsed after leaving the same story and opening it again', async () => {
+  const receive = await follow('viewer');
+  const read = checkCursor(1, 1);
+  const remote = liveStory(2, 5, 'viewer');
+  const json = await remote.clone().json();
+  let finish!: (body: unknown) => void;
+  vi.spyOn(remote, 'json').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  await act(async () => receive(remote));
+  act(() => button('Close project').click());
+  expect(read.aborted).toBe(true);
+  await follow('viewer');
+  const fresh = store.getState().server;
+  await act(async () => finish(json));
+  expect(store.getState().server).toBe(fresh);
+  expect(store.getState().project.clips[0].start).toBe(0);
+});
+
+it('holds the confirmed cursor and blocks new requests during uncertain placement', async () => {
+  const receive = await follow();
+  const signal = checkCursor(1, 1);
+  const take = { audioId: 'new', kind: 'speech' as const, duration: 0.25, finishedAt: 12 };
+  act(() => store.setState(state => ({ server: { ...state.server!, placement: { phase: 'retry', take } } })));
+  expect(signal.aborted).toBe(true);
+  await act(async () => receive(liveStory(2, 5)));
+  expect(store.getState().server?.revision).toBe(1);
+  expect(request).toHaveBeenCalledTimes(2);
 });

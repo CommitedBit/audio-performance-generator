@@ -303,15 +303,16 @@ def migrate(path: Path, target: int = len(_GROUPS)) -> None:
 
 
 @contextmanager
-def connect(path: Path) -> Iterator[sqlite3.Connection]:
+def connect(path: Path, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
     """Open only an active catalog. Commit together or roll back on error."""
-    uri = Path(path).resolve().as_uri() + "?mode=rw"
+    uri = Path(path).resolve().as_uri() + ("?mode=ro" if read_only else "?mode=rw")
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys = ON")
         # Reserve the writer before reading the schema. Two deferred readers
         # cannot both upgrade their locks when the same import is retried.
-        db.execute("BEGIN IMMEDIATE")
+        # A live reader needs a consistent snapshot, never a writer reservation.
+        db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
         if not _state(db)[0]:
             raise CatalogError("Project catalog is inactive")
         yield db

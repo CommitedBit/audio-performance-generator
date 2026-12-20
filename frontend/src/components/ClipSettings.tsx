@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react';
-import useProjectStore from '../store/useProjectStore';
+import useProjectStore, { holdUpdates } from '../store/useProjectStore';
 import type { Clip, Project } from '../types/timeline';
 import './ClipSettings.css';
 
@@ -61,8 +61,14 @@ function ClipField({ project, clip, field, label }: FieldProps) {
     // Keep the first keystroke's revision even if a prior save finishes
     // while the user is typing. A cancelled or unchanged edit ends it too.
     let started: number | undefined;
-    const begin = () => { started ??= useProjectStore.getState().server?.revision; };
+    let resume: ReturnType<typeof holdUpdates>;
+    const begin = () => {
+      started ??= useProjectStore.getState().server?.revision;
+      resume ??= holdUpdates();
+    };
     const commit = () => {
+      resume?.();
+      resume = undefined;
       const revision = started;
       started = undefined;
       const state = useProjectStore.getState();
@@ -87,6 +93,7 @@ function ClipField({ project, clip, field, label }: FieldProps) {
       input.removeEventListener('input', begin);
       input.removeEventListener('change', commit);
       input.removeEventListener('blur', commit);
+      resume?.();
     };
   }, [clip, field, project, value]);
 

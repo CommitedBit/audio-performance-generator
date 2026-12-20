@@ -238,6 +238,14 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     mostly means storing the document.
   - **Undo/redo.**
 - **Foundation gaps outside the plan:**
+  - Live timelines follow committed versions through the standard
+    same-origin proxy. The gateway checks the catalog every 300 ms while
+    idle and renews the request after eight seconds. Multiple saves can
+    arrive as one current snapshot. The client defers updates during
+    active gestures and unconfirmed writes. A role change or incompatible
+    history stops the editor and requires reopening. Cross-device previews,
+    conflict resolution and automatic reconciliation of pending edits
+    remain open. Exercise them with two separate browser profiles.
   - Catalog 16 records per-edit receipts in the same transaction as
     story history, audio links, activity and the current document. The
     receipt survives restart and contains no clip label or audio.
@@ -245,8 +253,8 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     a save can have an older base if all intervening revisions are
     receipted edits by the same account. That check does not identify
     individual devices. Keep the original tag for retries. Reconcile
-    newer revisions explicitly before adding live updates, merging
-    or offline recovery. Older catalogs still support snapshot saves.
+    newer revisions explicitly before merging or offline recovery.
+    Older catalogs still support snapshot saves.
   - The queue lives in memory. Project requests and completed takes survive
     in catalog 13 and later. Catalog 15 marks unfinished work as interrupted
     on model-service restart when the original worker no longer holds its

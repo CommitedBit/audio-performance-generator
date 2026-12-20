@@ -1,8 +1,10 @@
 """Catalog metadata and one-use invitations, accessible only through the gateway."""
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from pathlib import Path
+from time import monotonic
 
 from fastapi import APIRouter, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -34,6 +36,8 @@ _STORY = PROJECTS + "/{project_id}"
 _DRAFTS = _STORY + "/drafts/{kind}"
 _PLACE = _STORY + "/takes/{audio_id}/place"
 _EDITS = _STORY + "/edits"
+LIVE_WAIT = 8.0
+LIVE_INTERVAL = 0.3
 
 
 def handles(path: str) -> bool:
@@ -158,6 +162,8 @@ def _command(
                 raw, tag = story_documents.place_take(db, actor, project_id, resource, match)
             elif fields is None:
                 raw, tag = story_documents.open_story(db, actor, project_id)
+                if version >= 16:
+                    headers["X-Story-Live"] = "1"
             else:
                 if project_id is not None and not match:
                     return error(428, "Open the project before saving.")
@@ -258,6 +264,77 @@ def private_takes(request: Request, project_id: str) -> Response:
 @router.get(_STORY + "/takes/{audio_id}")
 def preview_take(request: Request, project_id: str, audio_id: str) -> Response:
     return _takes(request, project_id, audio_id)
+
+
+def _live_read(request: Request, project: str) -> Response:
+    # A subscription cannot outlive a login or a grant. Recheck both on
+    # every poll, in the very snapshot that supplies the new document.
+    try:
+        path = configuration(request)
+        if isinstance(path, Response):
+            return path
+        with catalog.connect(path, read_only=True) as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 16:
+                raise catalog.CatalogError("Live projects unavailable")
+            identity = sessions.current_in(db, request.cookies.get(COOKIE))
+            if not identity or request.headers.getlist("x-story-account") != [identity["id"]]:
+                return error(401, "Sign in required")
+            if request.headers.getlist("x-story-project") != [project]:
+                raise PermissionError
+            role = roles.require(db, identity["id"], project, "readTimeline")
+            values = request.headers.getlist("x-story-since")
+            if request.query_params or len(values) > 1:
+                raise ValueError
+            if not values:
+                return error(428, "Open the project before following changes.")
+            snapshot = story_documents.changed_story(db, project, values[0])
+            headers = {**NO_STORE, "X-Story-Role": role, "X-Story-Live": "1"}
+            if snapshot is None:
+                return Response(status_code=204, headers=headers)
+            raw, tag = snapshot
+            return Response(raw, media_type="application/json",
+                            headers={**headers, "X-Story-Edits": "1", "ETag": tag})
+    except PermissionError:
+        return error(403, "Action unavailable")
+    except story_documents.StaleRevision:
+        return error(412, "Project changed. Reopen before following changes.")
+    except ValueError:
+        return error(400, "Invalid request")
+    except (sqlite3.Error, catalog.CatalogError, OSError):
+        return error(503, "Project catalog unavailable")
+
+
+async def _disconnected(request: Request, delay: float) -> bool:
+    # An instantaneous Request.is_disconnected() check can cancel the
+    # gateway middleware before it delivers a queued disconnect. Listen
+    # during the idle interval instead. GET has no body to keep.
+    async def listen():
+        while True:
+            message = await request.receive()
+            if message["type"] == "http.disconnect":
+                return
+
+    try:
+        await asyncio.wait_for(listen(), delay)
+    except asyncio.TimeoutError:
+        return False
+    return True
+
+
+@router.get(_STORY + "/live")
+async def project_live(request: Request, project_id: str) -> Response:
+    deadline = monotonic() + LIVE_WAIT
+    role = None
+    while True:
+        reply = await run_in_threadpool(_live_read, request, project_id)
+        remaining = deadline - monotonic()
+        current = reply.headers.get("X-Story-Role")
+        if reply.status_code != 204 or remaining <= 0 or (role and current != role):
+            return reply
+        role = current
+        # Neither the SQLite transaction nor a worker thread spans this wait.
+        if await _disconnected(request, min(remaining, LIVE_INTERVAL)):
+            return reply
 
 
 @router.post(_EDITS)

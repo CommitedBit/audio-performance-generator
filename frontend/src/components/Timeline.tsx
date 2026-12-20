@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError } from '../api/client';
-import useProjectStore, { orderedClips, timelineLocked } from '../store/useProjectStore';
+import useProjectStore, { holdUpdates, orderedClips, timelineLocked } from '../store/useProjectStore';
 import type { Clip, Track, TrackType } from '../types/timeline';
 import { accountSignal, onAccessPaused, onAccountChange } from '../api/accountScope';
 import { currentSession } from '../api/accounts';
@@ -135,6 +135,8 @@ export default function Timeline() {
     const { pointerId, clientX } = e;
     const controller = new window.AbortController();
     activeEdit.current = controller;
+    const resume = holdUpdates();
+    if (resume) controller.signal.addEventListener('abort', resume, { once: true });
     const options = { signal: controller.signal };
     let moved = false;
     const patchAt = (x: number) => {

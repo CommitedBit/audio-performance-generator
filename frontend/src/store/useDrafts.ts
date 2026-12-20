@@ -70,15 +70,17 @@ function reset(denied = false) {
 
 onAccountChange(() => reset());
 projects.subscribe((now, before) => {
-  // Reopening even the same story replaces its tracks. Clip moves, title
-  // changes and shared save acknowledgments retain that array.
-  if (now.project.tracks !== before.project.tracks || now.server?.id !== before.server?.id ||
+  // A live update can rename a track without ending the draft author's
+  // visit. Legacy opens still use their fresh tracks array as the boundary.
+  const visit = now.server?.liveVisit ?? now.project.tracks;
+  if (visit !== (before.server?.liveVisit ?? before.project.tracks) || now.server?.id !== before.server?.id ||
       now.server?.accountId !== before.server?.accountId || now.server?.role !== before.server?.role) reset();
+  else if (now.server?.liveStopped && !before.server?.liveStopped) reset(true);
 });
 
 function author() {
   const { project, server } = projects.getState();
-  return server && server.role !== 'viewer' && server.id === project.id &&
+  return server && !server.liveStopped && server.role !== 'viewer' && server.id === project.id &&
     typeof currentSession === 'object' && currentSession.id === server.accountId ? server : undefined;
 }
 
