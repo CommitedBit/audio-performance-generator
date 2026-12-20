@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners and Editors can choose approved voices for private dialogue.
+  Local Chatterbox checks the specific reference before synthesis, even
+  after a queue wait. Revoking approval leaves previous recordings playable.
+  Cloned voices no longer carry over to the next built-in line.
 - Owners and Editors can add their own completed take to its original
   timeline once, even after a lost response or simultaneous clicks on
   two devices. The clip shares the recording and original prompt. Track

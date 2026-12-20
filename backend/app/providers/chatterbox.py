@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import threading
+from contextlib import contextmanager
 
 from .. import storage
 from ..config import get_settings
@@ -36,6 +38,17 @@ class ChatterboxProvider(Provider):
     license = "MIT (code and weights)"
     requires_gpu = False          # runs on CPU, just slowly
     description = "Expressive English TTS with zero-shot voice cloning from a short reference sample."
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._voice_lock = threading.RLock()
+
+    @contextmanager
+    def in_use(self):
+        # Wait before the worker's final permission check. The idle sweep
+        # never takes this lock.
+        with self._voice_lock, super().in_use():
+            yield self
 
     def available(self) -> bool:
         return importlib.util.find_spec("chatterbox") is not None
@@ -69,6 +82,10 @@ class ChatterboxProvider(Provider):
         ]
 
     def generate(self, req: GenerateRequest) -> AudioResult:
+        with self._voice_lock:
+            return self._generate(req)
+
+    def _generate(self, req: GenerateRequest) -> AudioResult:
         model = self.load()
 
         kwargs: dict = {}
@@ -98,7 +115,14 @@ class ChatterboxProvider(Provider):
             # last sample. Seeds CPU and every CUDA device.
             torch.manual_seed(int(req.seed))
 
-        wav = model.generate(text, **kwargs)
+        # Chatterbox 0.1.7 replaces self.conds when given a reference, then
+        # reuses it for the next built-in request, even across accounts.
+        original = getattr(model, "conds", None)
+        try:
+            wav = model.generate(text, **kwargs)
+        finally:
+            if "audio_prompt_path" in kwargs:
+                model.conds = original
         sr = int(getattr(model, "sr", 24000))
 
         # Chatterbox returns a torch tensor shaped (1, n).

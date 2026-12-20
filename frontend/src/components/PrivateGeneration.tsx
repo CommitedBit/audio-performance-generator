@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import type { GenerateOptions, ModelsResponse } from '../api/client';
 import { cancelTake, startTake, type ProjectJob } from '../api/projectJobs';
 import { allFor, useModels } from '../hooks/useModels';
+import useApprovedVoices from '../hooks/useApprovedVoices';
 import type useDrafts from '../store/useDrafts';
 import type { DraftKind, DraftValue } from '../store/useDrafts';
 
@@ -22,7 +23,9 @@ type Notice = {
   error?: boolean;
 };
 
-function choice(models: ModelsResponse, kind: DraftKind, value: DraftValue): GenerateOptions | string {
+function choice(
+  models: ModelsResponse, kind: DraftKind, value: DraftValue, approved: ReturnType<typeof useApprovedVoices>,
+): GenerateOptions | string {
   const { model, voice, seconds } = value.settings;
   const local = allFor(models, kind).filter(p => p.available && p.remote === false);
   const wanted = model.trim();
@@ -35,6 +38,13 @@ function choice(models: ModelsResponse, kind: DraftKind, value: DraftValue): Gen
   if (kind === 'voice') {
     const voices = provider.voices.filter(v => !v.cloned);
     const name = voice.trim();
+    if (name.startsWith('clone:')) {
+      if (provider.id !== 'chatterbox') return 'Choose local Chatterbox to use an approved voice.';
+      if (approved.loading) return 'Checking voice approval…';
+      if (!approved.voices) return 'Could not check approved voices.';
+      if (!approved.voices.includes(name)) return 'This voice is no longer approved for this story.';
+      return { ...options, voiceId: name };
+    }
     const match = name ? voices.find(v => v.id === name) ?? voices.find(v => v.name === name) : voices[0];
     if (name && !match) return 'Choose a built-in voice or clear Voice preference.';
     if (match) options.voiceId = match.id;
@@ -51,6 +61,11 @@ function choice(models: ModelsResponse, kind: DraftKind, value: DraftValue): Gen
 export default function PrivateGeneration({ project, author, kind, label, draft, onReady }: Props) {
   const { models, account, expired, error, refresh } = useModels();
   const { signal: visit } = draft;
+  const { settings, text } = draft.value;
+  const selected = settings.voice.trim().startsWith('clone:') ? settings.voice.trim() : '';
+  const dialogue = kind === 'voice' && !!models && allFor(models, 'voice')
+    .some(p => p.id === 'chatterbox' && p.available && p.remote === false);
+  const approved = useApprovedVoices(project, author, visit, account, dialogue, !!selected);
   const active = useRef<AbortController | null>(null);
   const [last, setLast] = useState<Notice>();
   const notice = last?.visit === visit ? last : undefined;
@@ -63,7 +78,7 @@ export default function PrivateGeneration({ project, author, kind, label, draft,
   }, [visit]);
 
   if (expired || visit.aborted) return null;
-  const options = models && choice(models, kind, draft.value);
+  const options = models && choice(models, kind, draft.value, approved);
   const saved = draft.status === 'saved' && !!draft.value.text.trim();
 
   async function submit() {
@@ -108,7 +123,13 @@ export default function PrivateGeneration({ project, author, kind, label, draft,
         onReady();
       } else if (result.status === 'cancelled') finish('Queued generation cancelled.');
       else finish('Generation failed. Your draft is unchanged.', true);
-    } catch {
+    } catch (cause) {
+      if (!signal.aborted && options.voiceId?.startsWith('clone:') && cause instanceof Error &&
+          cause.message === 'Check your access to this project.') {
+        approved.refresh();
+        finish('Check your project and voice permissions. Your draft is unchanged.', true);
+        return;
+      }
       finish('Generation unconfirmed. Check the original project before starting another take.', true);
     }
   }
@@ -116,6 +137,25 @@ export default function PrivateGeneration({ project, author, kind, label, draft,
   const reason = typeof options === 'string' ? options : undefined;
   return (
     <div className="private-generation">
+      {dialogue && !['loading', 'load-error'].includes(draft.status) && <div className="row">
+        <button type="button" onClick={approved.refresh} disabled={approved.loading}>
+          {approved.wanted ? 'Refresh approved voices' : 'Load approved voices'}
+        </button>
+        {approved.voices && <select aria-label="Approved voice" value={selected}
+          onChange={e => {
+            const voice = e.currentTarget.value;
+            if (voice && !approved.voices?.includes(voice)) return;
+            draft.update({ text, settings: { ...settings, model: 'chatterbox', voice } });
+          }}>
+          <option value="">{selected ? 'Use Chatterbox default' : 'Choose an approved voice'}</option>
+          {selected && !approved.voices.includes(selected) && <option disabled value={selected}>Unavailable voice</option>}
+          {approved.voices.map(token => <option value={token} key={token}>Voice {token.slice(6)}</option>)}
+        </select>}
+        {approved.wanted && !selected && <span className="muted" role="status">
+          {approved.loading ? 'Checking voice approval…' : !approved.voices ? 'Could not check approved voices.'
+            : !approved.voices.length ? 'No voices approved for this story.' : ''}
+        </span>}
+      </div>}
       <div className="row">
         {!notice?.busy && <button type="button" disabled={!saved || !options || !!reason} onClick={submit}>
           Generate private take

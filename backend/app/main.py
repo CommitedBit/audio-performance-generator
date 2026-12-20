@@ -20,6 +20,8 @@ import json
 import logging
 import math
 import time
+from collections.abc import Callable
+from dataclasses import replace
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -166,7 +168,16 @@ def list_models():
     })
 
 
-def _run_generation(provider, req: GenerateRequest, kind: str):
+def _authorize(actor: media_access.Actor, provider, req: GenerateRequest) -> media_access.VoiceBinding | None:
+    return media_access.authorize_generation(
+        actor, req.voice_id, provider.id,
+        local_speech=req.capability is Capability.VOICE and not provider.remote,
+    )
+
+
+def _run_generation(
+    provider, req: GenerateRequest, kind: str, voice: media_access.VoiceBinding | None, digest: str | None,
+):
     """Build the thread-side callable the job queue will execute."""
     submitted_prompt = req.prompt
 
@@ -189,11 +200,22 @@ def _run_generation(provider, req: GenerateRequest, kind: str):
                 if not provider.remote and not provider.loaded:
                     job.message, job.progress = f"loading {provider.id}", PROGRESS["loading"]
                     provider.load()
-                # Either the queue or model loading can outlast a voice grant.
-                if job._actor is not None:
-                    media_access.authorize_generation(job._actor, req.voice_id, provider.id)
-                job.message, job.progress = f"generating with {provider.id}", PROGRESS["generating"]
-                result = provider.generate(req)
+                # Queueing, model loading and copying the checked reference
+                # can all outlast the grant. Recheck only after those waits.
+                try:
+                    sample = (storage.verified_voice_reference(voice.source_id, digest)
+                              if voice else contextlib.nullcontext())
+                    with sample:
+                        current = _authorize(job._actor, provider, req) if job._actor else None
+                        if current != voice:
+                            raise PermissionError
+                        job.message, job.progress = f"generating with {provider.id}", PROGRESS["generating"]
+                        result = provider.generate(replace(req, voice_id=voice.source_id) if voice else req)
+                except Exception:
+                    if not voice:
+                        raise
+                    # Sample paths and decoding errors must stay out of the queue log.
+                    raise RuntimeError("Voice generation failed") from None
         job.message, job.progress = "saving", PROGRESS["saving"]
 
         # Fail loudly on silent/degenerate output rather than storing a clip of
@@ -307,7 +329,9 @@ def _live(record: Job) -> Job:
     return record
 
 
-async def _reserve(actor: media_access.Actor, provider, req: GenerateRequest, kind: str) -> Job:
+async def _reserve(
+    actor: media_access.Actor, provider, req: GenerateRequest, kind: str, work: Callable[[Job], dict],
+) -> Job:
     service, key = media_access.job_scope()
     if key is None:
         raise HTTPException(400, "Missing project request ID")
@@ -327,8 +351,7 @@ async def _reserve(actor: media_access.Actor, provider, req: GenerateRequest, ki
     if not new:
         return _live(job)
     try:
-        return queue.submit(kind, _run_generation(provider, req, req.capability.value),
-                            remote=provider.remote, actor=actor, reserved=job)
+        return queue.submit(kind, work, remote=provider.remote, actor=actor, reserved=job)
     except Exception:
         await asyncio.to_thread(generation_records.fail, job, time.time())
         raise HTTPException(503, "Job submission failed") from None
@@ -336,16 +359,23 @@ async def _reserve(actor: media_access.Actor, provider, req: GenerateRequest, ki
 
 async def _submit(provider, req: GenerateRequest, kind: str) -> Job:
     actor = media_access.current()
-    if actor is not None:
-        await asyncio.to_thread(media_access.authorize_generation, actor, req.voice_id, provider.id)
-        if actor.project_id is not None:
-            # Losing the HTTP waiter between the SQLite commit and submit
-            # must not strand an accepted request without a worker.
-            return await asyncio.shield(_reserve(actor, provider, req, kind))
-    return queue.submit(
-        kind, _run_generation(provider, req, req.capability.value),
-        meta={"provider": provider.id}, remote=provider.remote, actor=actor,
-    )
+    voice = await asyncio.to_thread(_authorize, actor, provider, req) if actor else None
+    try:
+        # Hash outside the catalog transaction. The original token, not the
+        # resolved storage ID, still identifies a retried generation.
+        digest = await asyncio.to_thread(storage.voice_reference_digest, voice.source_id) if voice else None
+    except (OSError, ValueError):
+        raise PermissionError from None
+    work = _run_generation(provider, req, req.capability.value, voice, digest)
+    if actor and actor.project_id is not None:
+        # Losing the HTTP waiter between the SQLite commit and submit
+        # must not strand an accepted request without a worker.
+        return await asyncio.shield(_reserve(actor, provider, req, kind, work))
+    return queue.submit(kind, work, meta={"provider": provider.id}, remote=provider.remote, actor=actor)
+
+
+def _has_clone_token(body: GenerateBody) -> bool:
+    return any((value or "").startswith("clone:") for value in (body.voice, body.voice_id))
 
 
 @app.post("/v1/audio/speech")
@@ -354,13 +384,24 @@ async def generate_speech(body: SpeechBody, wait: bool = Query(True)):
     if not prompt or not prompt.strip():
         raise HTTPException(422, "prompt/input is empty")
 
+    actor = media_access.current()
+    if actor and actor.project_id is not None:
+        try:
+            voice_id = body.project_voice()
+        except ValueError:
+            raise HTTPException(403, "Access denied") from None
+    else:
+        if _has_clone_token(body):
+            raise HTTPException(403, "Access denied")
+        voice_id = body.resolved_voice()
+
     provider = _resolve(Capability.VOICE, body.provider)
     params = dict(body.params)
     seconds = _validated_seconds(provider, body.seconds, params)
     req = GenerateRequest(
         prompt=prompt,
         capability=Capability.VOICE,
-        voice_id=body.resolved_voice(),
+        voice_id=voice_id,
         seconds=seconds,
         seed=body.seed,
         params=params,
@@ -378,6 +419,8 @@ async def generate_speech(body: SpeechBody, wait: bool = Query(True)):
 
 
 async def _enqueue(capability: Capability, body: GenerateBody, kind: str):
+    if _has_clone_token(body) or (body.voice and body.voice != "default" and media_access.current()):
+        raise HTTPException(403, "Access denied")
     provider = _resolve(capability, body.provider)
     params = dict(body.params)
     seconds = _validated_seconds(provider, body.seconds, params)

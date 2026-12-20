@@ -4,10 +4,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
+from . import legacy_inventory
 from .config import get_settings
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -80,13 +85,40 @@ def save_voice_reference(data: bytes, name: str, *, suffix: str = ".wav") -> dic
     return record
 
 
+_reference: ContextVar[tuple[str, Path] | None] = ContextVar("voice_reference", default=None)
+
+
+def voice_reference_digest(voice_id: str) -> str:
+    return legacy_inventory.read_voice(get_settings().voices_dir, voice_id).sha256
+
+
+@contextmanager
+def verified_voice_reference(voice_id: str, expected: str) -> Iterator[None]:
+    # Chatterbox opens a pathname, potentially more than once. Give this job
+    # the exact bytes we checked even if the upload is replaced while decoding.
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "reference"
+        with path.open("xb") as stream:
+            item = legacy_inventory.read_voice(get_settings().voices_dir, voice_id, stream)
+        if item.sha256 != expected:
+            raise ValueError("changed voice")
+        token = _reference.set((voice_id, path.rename(path.with_suffix(item.suffix))))
+        try:
+            yield
+        finally:
+            _reference.reset(token)
+
+
 def voice_reference_path(voice_id: str) -> Path | None:
-    s = get_settings()
-    voice_id = _safe(voice_id)
-    for p in s.voices_dir.glob(f"{voice_id}.*"):
-        if p.suffix != ".json":
-            return p
-    return None
+    _safe(voice_id)
+    if bound := _reference.get():
+        return bound[1] if bound[0] == voice_id else None
+    directory = get_settings().voices_dir
+    try:
+        item = legacy_inventory.read_voice(directory, voice_id)
+    except ValueError:
+        return None
+    return directory / (voice_id + item.suffix)
 
 
 def list_voice_references() -> list[dict]:
@@ -94,8 +126,19 @@ def list_voice_references() -> list[dict]:
     out = []
     for p in sorted(s.voices_dir.glob("*.json")):
         try:
-            out.append(json.loads(p.read_text()))
-        except (OSError, json.JSONDecodeError):
+            # Discovery builds the provider list before filtering out clones.
+            # A bad sidecar must not disable everyone's built-in voices.
+            if p.is_symlink() or not p.is_file() or not _ID_RE.fullmatch(p.stem) or p.stem == "default":
+                continue
+            record = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(record, dict) or record.get("id") != p.stem:
+                continue
+            name = record.get("name", p.stem)
+            if not isinstance(name, str):
+                continue
+            name.encode("utf-8")
+            out.append(record)
+        except (OSError, ValueError, RecursionError):
             continue
     return out
 

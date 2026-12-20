@@ -800,6 +800,13 @@ preferences blank to use the displayed defaults or enter the exact model
 and voice names or IDs. Unsupported choices block generation. This control
 uses local models only. Project generation requires catalog 13 or later.
 
+For dialogue with local Chatterbox, choose **Load approved voices** and
+select a voice by its catalog ID. Wait for the private draft to save.
+Opening it again checks the current approvals. **Refresh approved voices**
+updates the list. After withdrawal, choose another approved voice or
+explicitly select **Use Chatterbox default**. A missing approval blocks the
+saved choice and leaves the draft intact.
+
 Keep writing, change draft types or leave the editor. Once accepted, the
 take continues privately in the original project. Completion leaves the
 timeline and newer text alone. To inspect earlier jobs, use the scoped
@@ -1048,8 +1055,8 @@ The project Owner can use their own samples. Editors require a grant even
 for a sample they own. A demotion or removal ends every individual grant
 received on that story. Rejoining or returning to Editor starts with none.
 
-The mix, offline download and voice picker workflows still need
-integration. Existing samples require separate registration.
+Mix approval and offline download still need integration. Existing samples
+require separate registration.
 
 The gateway serves `GET` and `POST` at `/v1/projects/{project_id}/permissions`
 and `/v1/voice-permissions`. Each write sets one permission explicitly.
@@ -1089,9 +1096,16 @@ older catalog blocks private media access.
   global storage reports and recording or sample deletion in account mode.
 - Full accounts can upload voice samples. Their names appear only in
   the uploader's library. Provider discovery omits clone and remote voice
-  lists. The service checks local sample use against ownership or an
-  individual project grant before synthesis. Keep this rehearsal local
-  until the project voice picker and queued grant checks are connected.
+  lists. For project speech, send `voice_id` as `clone:` followed by the
+  32-character lowercase catalog ID from the current permissions response,
+  with `provider` set to `chatterbox`. Older clients can still request an
+  authorized source ID. Supply a single voice choice. The model service
+  checks ownership or the individual project grant on submission and
+  again immediately before synthesis. A changed or missing reference
+  fails the job. Withdrawal stops future synthesis, including queued lines.
+  It leaves work already in synthesis and existing recordings alone.
+  Keep the media volume private and protect it from other writers. A
+  digest taken when the request arrives cannot detect earlier replacement.
 
 ### Retrying project generation through the API
 

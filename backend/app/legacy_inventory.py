@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import BinaryIO, Literal
 
 Kind = Literal["audio", "voice"]
 _SUFFIXES = {"audio": {".wav", ".mp3"}, "voice": {".wav", ".mp3", ".flac", ".m4a", ".ogg"}}
@@ -123,7 +123,7 @@ def _metadata(fd: int, kind: Kind, source: str, suffix: str, size: int) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _item(folder: int, kind: Kind, source: str, suffixes: set[str]) -> Item:
+def _item(folder: int, kind: Kind, source: str, suffixes: set[str], snapshot: BinaryIO | None = None) -> Item:
     if kind == "voice" and source == "default":
         # Chatterbox interprets this ID as its built-in voice.
         raise _Invalid("invalid_id")
@@ -154,8 +154,22 @@ def _item(folder: int, kind: Kind, source: str, suffixes: set[str]) -> Item:
             if not chunk:
                 raise _Invalid("changed")
             digest.update(chunk)
+            if snapshot is not None:
+                snapshot.write(chunk)
             remaining -= len(chunk)
     return Item(kind, source, suffix, size, digest.hexdigest(), metadata)
+
+
+def read_voice(directory: Path, source: str, snapshot: BinaryIO | None = None) -> Item:
+    """Use the same checks at synthesis as at import. Copy from the hashed descriptor."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", source):
+        raise ValueError("invalid voice")
+    try:
+        with _open(directory) as folder:
+            suffixes = {name[len(source):] for name in os.listdir(folder) if name.startswith(source + ".")}
+            return _item(folder, "voice", source, suffixes, snapshot)
+    except (_Invalid, OSError):
+        raise ValueError("unavailable voice") from None
 
 
 def _issue(kind: str, source: str, exc: Exception) -> Issue:

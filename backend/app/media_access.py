@@ -86,21 +86,47 @@ def _generate(db: sqlite3.Connection, actor: Actor) -> None:
         roles.require(db, actor.account_id, actor.project_id, "generate")
 
 
-def authorize_generation(actor: Actor, voice_id: str | None, provider_id: str) -> None:
+@dataclass(frozen=True)
+class VoiceBinding:
+    actor: Actor
+    media_id: str
+    owner_id: str
+    source_id: str
+
+
+def authorize_generation(
+    actor: Actor, voice_id: str | None, provider_id: str, *, local_speech: bool = False,
+) -> VoiceBinding | None:
     with catalog.connect(actor.path) as db:
         _require_schema(db)
         _generate(db, actor)
         if not voice_id or voice_id == "default" or (
             provider_id == "stub-voice" and voice_id in ("stub-a", "stub-b")
         ):
-            return
-        row = db.execute("SELECT id, owner_id FROM media WHERE kind='voice' AND source_id=?", (voice_id,)).fetchone()
-        if not row:
+            return None
+        if not local_speech or provider_id != "chatterbox":
+            raise PermissionError
+
+        # New project clients name catalog IDs. Older clients name the file's
+        # storage ID. Never try the other namespace if the requested one fails.
+        if voice_id.startswith("clone:"):
+            key = voice_id.removeprefix("clone:")
+            if actor.project_id is None or not re.fullmatch(r"[0-9a-f]{32}", key):
+                raise PermissionError
+            column = "id"
+        else:
+            column, key = "source_id", voice_id
+        row = db.execute(
+            f"SELECT id, owner_id, source_id FROM media WHERE kind='voice' AND {column}=?", (key,)
+        ).fetchone()
+        # Chatterbox treats a missing ID and 'default' as its built-in voice.
+        if not row or not row["source_id"] or row["source_id"] == "default":
             raise PermissionError
         if actor.project_id is not None:
             grants.require(db, actor.account_id, actor.project_id, "voice", voice_id=row["id"])
         elif row["owner_id"] != actor.account_id:
             raise PermissionError
+        return VoiceBinding(actor, row["id"], row["owner_id"], row["source_id"])
 
 
 def record_audio(actor: Actor, source_id: str) -> None:

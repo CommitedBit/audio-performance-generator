@@ -47,6 +47,12 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   history in one transaction. A retry must never recreate a removed clip.
   Preserve the tracks array in the client on acknowledgment because
   replacing it would retire any private draft being typed.
+- Project speech accepts `clone:<catalog ID>` only on local Chatterbox.
+  Preserve the original token for job retries. Bind the requester, story,
+  media ID, owner, source and audio digest at admission. Recheck authority
+  inside the provider lock after model load and copying the verified bytes.
+  Chatterbox 0.1.7 replaces `conds` during cloning. Restore it even when
+  decoding fails or the next account's built-in request can use that clone.
 
 ## Invariants: don't break these, and know why they exist
 

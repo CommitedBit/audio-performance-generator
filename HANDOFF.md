@@ -248,6 +248,12 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     The gateway checks current permissions and records the new clip and
     its receipt in one transaction. Older takes without a saved prompt
     use a type label. Shared edits after placement can require reopening.
+  - Dialogue drafts can store an approved catalog voice. Only local
+    Chatterbox serves these references. The worker checks permission again
+    after waiting for the model and fails on a changed sample. Withdrawal
+    does not recall previous takes or interrupt a line already in synthesis.
+    Verify real speaker isolation and quality on the owner's GPU. Local
+    checks use synthetic samples and a stateful model double.
   - No retention or cleanup for generated audio.
   - No Python lockfile. It should cover the base and dev dependencies only:
     the model extras' pins conflict, and a plain `uv lock` would try to
