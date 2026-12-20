@@ -23,6 +23,25 @@ function reply(status: number, body?: unknown) {
   request.mockResolvedValueOnce(new Response(JSON.stringify(body), { status }));
 }
 
+it('sends the project request UUID on submission only and scopes subsequent job calls', async () => {
+  const { accountRequest, requestSession } = await import('./accounts');
+  reply(200, account);
+  await requestSession('GET');
+  const requestId = 'af9a281e-8c89-4289-b4ae-2a70754f8d54';
+  request.mockImplementation(async () => new Response('{}'));
+  await accountRequest('audio/music', 'POST', '{}', undefined, account.id, { projectId: 's', requestId });
+  for (const method of ['GET', 'DELETE'] as const) {
+    await accountRequest('jobs/models:one', method, undefined, undefined, account.id, { projectId: 's' });
+  }
+  const headers = request.mock.calls.slice(1).map(([, options]) => new Headers(options?.headers));
+  expect(headers.map(h => h.get('X-Story-Request'))).toEqual([requestId, null, null]);
+  for (const h of headers) {
+    expect(h.get('X-Story-Project')).toBe('s');
+    expect(h.get('X-Story-Account')).toBe(account.id);
+  }
+  expect(keyRead).not.toHaveBeenCalled();
+});
+
 it('uses a shared key and configured model host only after the session probe returns 404', async () => {
   const { requestSession } = await import('./accounts');
   const { fetchModels } = await import('./client');

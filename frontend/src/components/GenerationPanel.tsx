@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiError,
   type Capability,
   type JobInfo,
   type ProviderInfo,
+  cancelJob,
   generateAudio,
 } from '../api/client';
 import { allFor, useModels } from '../hooks/useModels';
@@ -48,6 +49,7 @@ export default function GenerationPanel() {
     return () => clearInterval(timer);
   }, [busy, expired]);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   const providers = useMemo(() => allFor(models, capability), [models, capability]);
@@ -100,11 +102,53 @@ export default function GenerationPanel() {
     }
   }
 
-  useEffect(() => () => abortRef.current?.abort(), []);
+  // Opening a new copy can reuse all the IDs. Ordinary clip edits keep the
+  // tracks, and the store can change before React retires the old handlers.
+  const sameVisit = () => {
+    const current = useProjectStore.getState().project;
+    return !account.aborted && current.id === project.id && current.tracks === project.tracks;
+  };
+
+  useLayoutEffect(() => () => {
+    // Leaving stops observation. Only an explicit Cancel asks the server to stop.
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setJob(null);
+    setBusy(false);
+    setNotice(null);
+    setError(null);
+  }, [project.id, project.tracks]);
+
+  const handleCancel = async () => {
+    const ac = abortRef.current;
+    if (!job || !ac || ac.signal.aborted || !sameVisit()) return;
+    // Stop local placement immediately, even if DELETE loses a race with generation.
+    ac.abort();
+    setJob(null);
+    setBusy(false);
+    setNotice('Cancellation requested. Generation may continue.');
+    const tooLate = 'Cannot cancel. Generation is already running or finished.';
+    let message = 'Cancellation unconfirmed. Generation may continue.';
+    try {
+      const reply = await cancelJob(job.id);
+      if (reply.id === job.id) {
+        if (reply.status === 'cancelled') message = 'Queued generation cancelled.';
+        if (reply.status === 'running' || reply.status === 'done') message = tooLate;
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) message = tooLate;
+    }
+    if (abortRef.current === ac && sameVisit()) {
+      abortRef.current = null;
+      setNotice(message);
+    }
+  };
 
   const handleGenerate = async () => {
     const prompt = text.trim();
-    if (account.aborted || !prompt || !provider) return;
+    if (!sameVisit() || !prompt || !provider) return;
+    // Two clicks can arrive before React disables Generate. Keep one job to cancel.
+    if (abortRef.current && !abortRef.current.signal.aborted) return;
 
     if (secondsSpec && !(Number.isFinite(seconds) && seconds >= minSeconds && seconds <= maxSeconds)) {
       // Checked here rather than left to the server so an out-of-range value
@@ -122,6 +166,8 @@ export default function GenerationPanel() {
     const ac = new AbortController();
     abortRef.current = ac;
     const signal = AbortSignal.any([ac.signal, account]);
+    const isCurrent = () => !signal.aborted && sameVisit();
+    setNotice(null);
     setStartedAt(Date.now());
     setNow(Date.now());
     setBusy(true);
@@ -129,8 +175,6 @@ export default function GenerationPanel() {
     setJob(null);
 
     try {
-      // An abort (the panel unmounting) abandons the result, and generateAudio
-      // cancels the server job with it rather than leave it to hold the GPU.
       const { job: finished, blob } = await generateAudio(
         capability,
         {
@@ -140,22 +184,23 @@ export default function GenerationPanel() {
           seconds: secondsSpec ? seconds : undefined,
         },
         signal,
-        update => { if (!signal.aborted) setJob(update); }
+        update => { if (isCurrent()) setJob(update); }
       );
-      if (signal.aborted) return;
-      // Best effort when the server kept the audio: see saveBlob.
+      if (!isCurrent()) return;
+      // Neither IndexedDB nor decoding can be aborted once started.
       const blobId = await saveBlob(blob, finished.audio_id);
-      if (signal.aborted) return;
+      if (!isCurrent()) return;
 
       // Trust the server's measured duration; fall back to decoding only if it
       // is missing, since decoding costs a full pass over the audio.
       let duration = Number(finished.meta?.duration ?? 0);
       if (!duration || Number.isNaN(duration)) {
         const bytes = await blob.arrayBuffer();
-        if (signal.aborted) return;
+        if (!isCurrent()) return;
         const ctx = new AudioContext();
         try {
           const buf = await ctx.decodeAudioData(bytes);
+          if (!isCurrent()) return;
           duration = buf.duration;
         } finally {
           void ctx.close();
@@ -163,21 +208,23 @@ export default function GenerationPanel() {
       }
 
       // Cache and decode can finish after leaving the editor and switching accounts.
-      if (signal.aborted) return;
+      if (!isCurrent()) return;
 
       // audio_id is what the clip's audio is fetched back by once the browser
       // has dropped its cached copy.
       addClip(trackId, blobId, duration, { audioId: finished.audio_id ?? undefined, label: prompt });
       setText('');
-      setJob(null);
     } catch (err: unknown) {
-      if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
+      if (!isCurrent() || (err instanceof DOMException && err.name === 'AbortError')) return;
       // The old panel swallowed this into console.error, leaving a dead button
       // and no explanation. Put it on screen.
       setError(err instanceof ApiError ? `${err.message} (HTTP ${err.status})` : String(err));
     } finally {
-      if (!signal.aborted) setBusy(false);
-      abortRef.current = null;
+      if (isCurrent() && abortRef.current === ac) {
+        abortRef.current = null;
+        setBusy(false);
+        setJob(null);
+      }
     }
   };
 
@@ -272,6 +319,9 @@ export default function GenerationPanel() {
         <button onClick={handleGenerate} disabled={blocked}>
           {busy ? 'Generating…' : `Generate ${active.label}`}
         </button>
+        {busy && (job?.status === 'queued' || job?.status === 'running') && (
+          <button type="button" onClick={handleCancel}>Cancel</button>
+        )}
       </div>
 
       {onlyCloud && providerId === '' && (
@@ -302,6 +352,7 @@ export default function GenerationPanel() {
         </p>
       )}
 
+      {notice && <p role="status" className="muted">{notice}</p>}
       {error && <p className="error">{error}</p>}
     </div>
   );

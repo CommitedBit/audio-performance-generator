@@ -241,6 +241,9 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
   - The queue lives in memory. Project requests and results survive a
     restart in catalog version 13. Interrupted work still needs recovery.
     Personal and service-key jobs lose their history on restart.
+  - A saved story can now generate a private take. Leaving ends observation.
+    Explicit cancellation can stop queued work. Returning to earlier takes
+    across devices and adding one to the timeline still need editor controls.
   - No retention or cleanup for generated audio.
   - No Python lockfile. It should cover the base and dev dependencies only:
     the model extras' pins conflict, and a plain `uv lock` would try to
