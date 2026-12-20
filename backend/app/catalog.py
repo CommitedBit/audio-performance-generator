@@ -171,9 +171,14 @@ _PLACEMENTS = {
     "take_placements": """media_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}media"(id) ON DELETE CASCADE,
         prompt TEXT, clip_id TEXT""",
 }
+_INTERRUPTIONS = {
+    # Keep the existing error status readable while this group is parked.
+    "generation_interruptions": """job_id TEXT PRIMARY KEY NOT NULL
+        REFERENCES "{generation}generation_jobs"(id) ON DELETE CASCADE""",
+}
 _GROUPS = (
     _TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY, _ACTIVITY, _RECORDINGS,
-    _DRAFTS, _GENERATION, _PLACEMENTS,
+    _DRAFTS, _GENERATION, _PLACEMENTS, _INTERRUPTIONS,
 )
 
 
@@ -211,6 +216,7 @@ def _schema(version: int, installed: int) -> dict[str, str]:
             columns = definition.format(
                 prefix=_prefix(1, version), auth=_prefix(2, version), sharing=_prefix(3, version),
                 history=_prefix(9, version), drafts=_prefix(12, version),
+                generation=_prefix(13, version),
             )
             tables[table] = f'CREATE TABLE "{table}" ({columns})'
     return tables

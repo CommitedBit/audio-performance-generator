@@ -21,6 +21,14 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   before dispatch. Only the first claimant submits work. Commit the private
   take and completion together. Read history without repopulating the queue
   or counting old work in process health.
+- Catalog 15 protects each new project reservation with a per-job flock
+  beside the catalog. Acquire it before the claim commits. Retain it
+  through synchronous synthesis even if an HTTP waiter leaves. Only a
+  successful terminal commit releases the lock during normal operation.
+  Model-service startup reconciles abandoned jobs before accepting work
+  and follows up on live jobs seen at startup to cover overlapping restarts.
+  The gateway never classifies jobs. Keep all workers on the same local
+  directory with reliable flock semantics. Stop older workers before upgrade.
 - `backend/app/gateway.py`: merges every upstream's `/v1/models` (cached for
   `MODELS_CACHE_SECONDS`) and routes each request to the owning service. It
   prefixes job ids `service:id` and serves audio straight off the shared volume.

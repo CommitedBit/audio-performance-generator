@@ -259,3 +259,23 @@ it('does not start a confirmation read after a late DELETE response in the next 
   await expect(result).rejects.toMatchObject({ name: 'AbortError' });
   expect(request).toHaveBeenCalledTimes(2);
 });
+
+it.each(['running', 'queued'] as const)('identifies interrupted %s work without retrying the POST', async status => {
+  const error = 'Generation interrupted by a service restart.';
+  request.mockImplementationOnce(async () => json(job(status), 202))
+    .mockResolvedValueOnce(json({}, 502))
+    .mockImplementationOnce(async () => json(job('error', { error })));
+  const result = begin();
+  await vi.advanceTimersByTimeAsync(1500);
+  expect(await result).toMatchObject({ status: 'error', error, audio_id: null, audio_url: null });
+  expect(updates.map(item => item.status)).toEqual([status, 'error']);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(request.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET', 'GET']);
+});
+
+it('never forwards free text that resembles an interruption', async () => {
+  request.mockImplementationOnce(async () => json(job('error', {
+    error: 'Generation interrupted by a service restart. /private/catalog',
+  })));
+  expect((await begin()).error).toBe('Generation failed.');
+});

@@ -496,6 +496,21 @@ placement. Previously shared clips stay on the timeline. Reinstall
 fourteen to recover the receipts. Use a separate restore of the matching
 pre-upgrade backup to return to older binaries.
 
+Version fifteen records interrupted project requests. Stop submissions,
+drain work and stop **all** old workers before upgrading. Older workers
+have no job locks. Back up the catalog and media together. Run
+`catalog.migrate(path)` and update the gateway and workers together.
+Each worker needs the same writable local catalog directory, including
+hidden files, with working cross-process `flock`. A bind mount of only
+the database file is insufficient. Leave `.story-job-*.lock` files alone.
+Use the model service's normal ASGI startup and stable service names.
+
+With this code, `catalog.migrate(path, target=14)` parks the interruption
+reasons and disables restart recovery. Existing interruptions appear as
+generic failures. Reapply fifteen to recover the reasons. Stop writers
+and take a matching backup before either change. For older binaries,
+restore the matching pre-upgrade backup separately.
+
 Downgrading to eight parks the history. The current gateway can still
 open documents but refuses full saves and track renames on saved stories
 until version nine is active again. Downgrading to seven also parks
@@ -1127,9 +1142,23 @@ intentional new attempt, including after failure or cancellation.
 The catalog keeps an input digest, the job outcome and, from version 14,
 the submitted prompt for a completed project take. Protect the whole
 data directory and its backups. Audio metadata files may contain
-prompt text. A restart preserves the records but loses workers and progress.
-Interrupted jobs can still appear queued or running. A retry does not
-resume them. Health counters describe the current process only.
+prompt text. Health counters describe the current process only.
+
+Restarting just the gateway leaves generation running. On a model-service
+restart with catalog 15, a job whose worker has exited returns `error`
+and **Generation interrupted by a service restart.** It retains its request
+ID, has no recording and cannot restart itself. When the old worker is
+still active during startup, the replacement rechecks those live jobs
+every ten seconds until they finish or the lock is released. An active job
+has no age limit. A fresh generation requires an explicit new request.
+Earlier catalog versions can leave interrupted requests queued or running.
+
+Reopen the original project and check **Private takes** for completed work.
+Use the scoped jobs API to confirm a request after a long disconnection.
+A recording becomes a take only when its catalog transaction commits.
+Crashes before that point can leave unregistered audio or an empty lock
+file on disk. The service neither publishes those bytes nor deletes them
+automatically.
 
 ## Status
 

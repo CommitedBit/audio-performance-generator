@@ -17,7 +17,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 if TYPE_CHECKING:
     from .media_access import Actor
@@ -55,6 +55,9 @@ class Job:
     _request_id: str | None = field(default=None, repr=False)
     _service: str = field(default="", repr=False)
     _record_failed: bool = field(default=False, repr=False)
+    # The synchronous provider still owns this reference if its asyncio
+    # waiter is cancelled. A replay of the durable job never owns the lock.
+    _lease: BinaryIO | None = field(default=None, repr=False, compare=False)
     # A queued DELETE and the worker can be awaiting different SQLite threads.
     _transition: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 

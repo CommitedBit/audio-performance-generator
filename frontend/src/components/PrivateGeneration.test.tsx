@@ -318,3 +318,18 @@ it('checks approvals again after a denied clone request without resubmitting', a
   expect(button(generate)?.disabled).toBe(true);
   expect(host.textContent).toContain('This voice is no longer approved for this story.');
 });
+
+it('reports a restart without automatically resubmitting or changing the timeline or draft', async () => {
+  await mount();
+  await click(generate);
+  update(running);
+  const value = host.querySelector('textarea')!.value;
+  const interrupted = { ...queued, status: 'error', error: 'Generation interrupted by a service restart.' };
+  await act(async () => resolve(interrupted));
+  expect(host.textContent).toContain('Generation interrupted by a service restart. Your draft is unchanged.');
+  expect(start).toHaveBeenCalledTimes(1);
+  expect(cancel).not.toHaveBeenCalled();
+  expect(button(generate)?.disabled).toBe(false);
+  expect(host.querySelector('textarea')!.value).toBe(value);
+  expect(projects.getState().project.clips).toEqual([]);
+});

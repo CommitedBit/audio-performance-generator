@@ -122,7 +122,8 @@ export default function PrivateGeneration({ project, author, kind, label, draft,
         finish('Private take ready.');
         onReady();
       } else if (result.status === 'cancelled') finish('Queued generation cancelled.');
-      else finish('Generation failed. Your draft is unchanged.', true);
+      // The job API admits only fixed, displayable error messages.
+      else finish((result.error || 'Generation failed.') + ' Your draft is unchanged.', true);
     } catch (cause) {
       if (!signal.aborted && options.voiceId?.startsWith('clone:') && cause instanceof Error &&
           cause.message === 'Check your access to this project.') {
