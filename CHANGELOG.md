@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Administrators can manually create an encrypted backup on separate
+  storage and check the last attempt and last successful copy. Backups
+  capture one catalog revision and its files while editing continues.
 - Owners can permanently delete a project from Trash after confirming
   its name. Independent copies keep playing. Late generation results
   and reconnecting devices cannot bring the project back.

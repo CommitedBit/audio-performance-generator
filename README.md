@@ -556,6 +556,9 @@ stop until you reapply nineteen. Older binaries reject this parked catalog.
 To use older binaries, restore a matching backup in isolation and
 reconcile suspensions, edits and permissions before enabling access.
 
+Version twenty adds support for the [manual administrator backup](#manual-administrator-backup).
+Use the existing offline procedure for earlier catalog versions.
+
 Version twenty adds permanent deletion. Stop writers, back up the
 catalog and media together and test `catalog.migrate(path)` on a copy
 before updating the gateway, workers and editor together. To disable
@@ -1118,6 +1121,74 @@ or `restore` and the listed counter in `stateVersion`. A 200 reply
 contains `id`, `state` and the next numeric `stateVersion`. A stale
 counter or incompatible transition returns 409. This counter advances
 independently of timeline edits, even when returning to the active list.
+
+### Manual administrator backup
+
+A backup captures server data at one point in time. **Only the
+administrator can start it.** There is no schedule or automatic retry.
+Unsynced offline edits and work after the last surviving copy can be lost.
+
+1. On a separate recovery machine, generate an age X25519 identity with
+   `age-keygen`. Keep the private identity there in protected storage.
+   Record its public recipient beginning with `age1`. Verify that recipient
+   before using it. The server cannot check who holds the matching key.
+2. On the server, use a trusted local administrator terminal. From
+   `backend/`, install the backup extra in a dedicated Python environment
+   with `python -m pip install -e '.[backup]'`. Use absolute, direct paths
+   for the existing version 20 catalog, its media and an existing backup
+   directory. Keep the catalog in a private local directory outside
+   `DATA_DIR`. Use the same paths the services use, adjusted for host
+   mounts. Keep space beside the catalog for the private staged files, a
+   temporary tar and SQLite working space.
+3. Mount independent storage. The backup directory must belong to the
+   command's OS user, have mode 0700, and be outside both source trees.
+   Use a separate filesystem supporting POSIX hard links and directory
+   sync. The command checks device IDs to catch missing mounts. Verify
+   independently that the storage can survive losing the server.
+4. Set the paths and public recipient. Replace the example values and
+   login. Enter the administrator password only at the hidden prompt.
+
+```sh
+export STORY_CATALOG=/srv/story/private/catalog.sqlite3
+export DATA_DIR=/srv/story/data
+export STORY_BACKUP_DIR=/mnt/recovery/story
+export STORY_BACKUP_RECIPIENT='age1…'
+python -m app.backup alice
+python -m app.backup alice --create
+```
+
+The first command shows status. The second requests one backup.
+`lastAttempt` and `lastSuccess` show UTC milliseconds since the Unix
+epoch. A successful attempt reports the archive name, byte count and
+SHA-256. Keep that receipt separately. Status is stored next to the
+catalog and remains available when the backup drive is disconnected.
+A status lookup does not revalidate the drive. A second concurrent
+creation is refused.
+
+A failed creation exits with a nonzero status. For `storage`, check
+the mount and permissions. For `recipient`, check the public recipient
+and backup extra. For `snapshot`, check the catalog version, required
+recordings, metadata and free local space. For `publish`, check the
+destination, available space and filesystem capabilities. An
+`interrupted` attempt has no confirmed result. Check the last success
+and start a new backup manually. A hard interruption can leave private
+staging files beside the catalog or a partial or unconfirmed archive
+on the destination. Keep them protected.
+
+The command checks authorization again at the snapshot, then releases
+the live catalog reader before collecting media. A concurrent edit can
+finish while files are copied. The encrypted `story-*.tar.age` includes
+a catalog, a manifest with the cutoff and per-file hashes, voice samples,
+audio and matching sidecars. It preserves accounts and password verifiers,
+permissions, approvals, retained history, synced drafts, finished takes,
+Archive, Trash and deletion markers. Copies retain shared recordings.
+Unreferenced retired takes, loose files, sessions, invitations, temporary
+previews and relay tokens stay out. Incomplete jobs are marked interrupted
+in the copy. Reinstall models and configure provider credentials separately.
+
+Verify recovery in isolation, including the saved receipt and private
+key, before relying on a backup. Keep shared access disabled until
+later deletions, grant changes and withdrawn mixes have been reconciled.
 
 ### Delete a project permanently
 

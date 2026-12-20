@@ -270,6 +270,14 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     The history scan holds the writer while reconstructing revisions.
     Check long gaps across expiry. A missing comparison must stop a merge.
     Older catalogs still support snapshot saves.
+  - Use a disposable catalog and a separate private volume to rehearse
+    `python -m app.backup alice --create` from backend. Verify that
+    omitting the flag only shows status. During collection, save another
+    edit. Check the encrypted inventory against the earlier revision
+    and verify a second backup captures the new one. Deny other accounts.
+    Remove a required test recording and check that failure preserves
+    the previous success. Keep the recovery identity off the server.
+    Test independent recovery before relying on the backup.
   - In a disposable catalog at version 20, copy a mix with a placed
     take. Move the original to Trash, cancel permanent deletion, then
     restore and trash it again. The earlier confirmation must fail.

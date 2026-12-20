@@ -7,6 +7,8 @@ import re
 import secrets
 import sqlite3
 import time
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import TypedDict
 
@@ -82,25 +84,50 @@ def _digest(token: str | None) -> bytes | None:
 
 def _lookup(db: sqlite3.Connection, login: str) -> sqlite3.Row | None:
     return db.execute(
-        "SELECT a.id, a.name, a.kind, c.admin, c.salt, c.verifier "
+        "SELECT a.id, a.name, a.kind, c.login, c.admin, c.salt, c.verifier "
         "FROM credentials c JOIN accounts a ON a.id = c.account_id WHERE c.login = ?", (login,)
     ).fetchone()
 
 
-def sign_in(
-    path: Path, login: str, password: str, previous: str | None = None,
-) -> tuple[str, Identity]:
+def _authenticate(path: Path, login: str, password: str) -> sqlite3.Row:
     try:
         login, secret = _validate(login, password)
     except ValueError:
         raise PermissionError(_DENIED) from None
 
-    with connect(path) as db:
+    with connect(path, read_only=True) as db:
         row = _lookup(db, login)
     # Unknown logins still pay for a full derivation and comparison.
     salt, verifier = (row["salt"], row["verifier"]) if row else (bytes(16), bytes(32))
     if not hmac.compare_digest(_derive(secret, salt), verifier) or row is None:
         raise PermissionError(_DENIED)
+    return row
+
+
+def administrator(
+    path: Path, login: str, password: str,
+) -> Callable[[], AbstractContextManager[tuple[sqlite3.Connection, int]]]:
+    """Recheck the administrator at each cutoff without issuing a browser session."""
+    row = _authenticate(path, login, password)
+    if not row["admin"] or row["kind"] != "full":
+        raise PermissionError(_DENIED)
+
+    @contextmanager
+    def snapshot() -> Iterator[tuple[sqlite3.Connection, int]]:
+        cutoff = time.time_ns() // 1_000_000
+        with connect(path, read_only=True) as db:
+            if _lookup(db, row["login"]) != row:
+                raise PermissionError(_DENIED)
+            yield db, cutoff
+
+    return snapshot
+
+
+def sign_in(
+    path: Path, login: str, password: str, previous: str | None = None,
+) -> tuple[str, Identity]:
+    row = _authenticate(path, login, password)
+    login = row["login"]
 
     token = secrets.token_urlsafe(32)
     with connect(path) as db:
