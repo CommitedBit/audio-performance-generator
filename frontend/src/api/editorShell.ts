@@ -2,6 +2,14 @@ const path = '/story-worker.js';
 const timeout = 15_000;
 type Status = 'ready' | 'failed' | 'unsupported';
 let pending: Promise<Status> | undefined;
+const listeners = new Set<(status: Status) => void>();
+
+// Downloads recheck the active worker after Projects has mounted.
+// A later repair or failure must also update the original banner.
+export function watchEditorStatus(listener: (status: Status) => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
 
 function ours(worker: ServiceWorker) {
   return worker.scriptURL === location.origin + path;
@@ -90,5 +98,8 @@ async function install(): Promise<Status> {
 
 // Never block sign-in or editing on permission to use browser storage.
 export function prepareEditor() {
-  return pending ??= install().catch(() => 'failed' as const).finally(() => { pending = undefined; });
+  return pending ??= install().catch(() => 'failed' as const).then(status => {
+    for (const listener of listeners) listener(status);
+    return status;
+  }).finally(() => { pending = undefined; });
 }

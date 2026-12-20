@@ -1,4 +1,6 @@
-import { createStore, promisifyRequest } from 'idb-keyval';
+import { newId } from '../lib/id';
+import { sealPackage, verifyPackage } from './packageIntegrity';
+import { packageState } from './packageStore';
 import { accountSignal } from './accountScope';
 import { accountRequest, currentSession } from './accounts';
 import { validVariants, type DraftKind, type Variant } from './drafts';
@@ -10,11 +12,18 @@ type Manifest = {
   accountId: string; role: 'owner' | 'editor'; checkedAt: number; revision: number; etag: string;
   document: ReturnType<typeof documentFor>; drafts: Record<DraftKind, Variant[]>; audio: Recording[];
 };
-type Package = Omit<Manifest, 'audio'> & {
+export type Package = Omit<Manifest, 'audio'> & {
   format: 1; projectId: string; audio: (Recording & { blob: Blob })[];
 };
 
-class DownloadError extends Error {}
+export class DownloadError extends Error {
+  readonly retryable: boolean;
+
+  constructor(message: string, retryable = true) {
+    super(message);
+    this.retryable = retryable;
+  }
+}
 const changed = 'The project changed. Refresh Projects and download it again.';
 const denied = 'Check your permission to download this project.';
 const invalid = 'Could not verify the project files. Refresh Projects and try again.';
@@ -32,8 +41,8 @@ function privateDrafts(value: unknown): value is Manifest['drafts'] {
 }
 
 function check(response: Response) {
-  if (response.status === 401 || response.status === 403) throw new DownloadError(denied);
-  if (response.status === 412 || response.status === 409) throw new DownloadError(changed);
+  if (response.status === 401 || response.status === 403) throw new DownloadError(denied, false);
+  if (response.status === 412 || response.status === 409) throw new DownloadError(changed, false);
   if (response.status !== 200 || response.headers.has('Content-Range') ||
       !response.headers.get('Cache-Control')?.split(',').some(s => s.trim().toLowerCase() === 'no-store')) {
     throw new DownloadError(invalid);
@@ -48,15 +57,15 @@ async function manifest(item: LibraryProject, accountId: string, signal: AbortSi
   const { etag, revision, role } = version(response);
   const data: unknown = await response.json();
   signal.throwIfAborted();
-  if (role !== item.role || role === 'viewer') throw new DownloadError(denied);
-  if (revision !== item.revision) throw new DownloadError(changed);
+  if (role !== item.role || role === 'viewer') throw new DownloadError(denied, false);
+  if (revision !== item.revision) throw new DownloadError(changed, false);
   if (!record(data, 8) || data.accountId !== accountId || data.etag !== etag || data.revision !== revision ||
       data.role !== role || typeof data.checkedAt !== 'number' || !Number.isSafeInteger(data.checkedAt) ||
       data.checkedAt <= 0 || data.checkedAt > 8640000000000000 ||
       !privateDrafts(data.drafts) || !Array.isArray(data.audio)) throw new DownloadError(invalid);
 
   const project = timeline(data.document, item.id);
-  if (project.name !== item.title) throw new DownloadError(changed);
+  if (project.name !== item.title) throw new DownloadError(changed, false);
   // Several trims may share one recording. Only accept the distinct full
   // sources referenced by this timeline, never an unrelated private take.
   const required = new Map(project.clips.map(c => [c.audioId, c.sourceDuration]));
@@ -88,53 +97,100 @@ async function recording(source: Recording, projectId: string, snapshot: Manifes
   return { ...source, blob };
 }
 
-let packages: ReturnType<typeof createStore> | undefined;
-async function save(value: Package, signal: AbortSignal) {
-  // A single transaction replaces this account's snapshot only after the
-  // final permission check. Keep the previous package if any write fails.
-  packages ??= createStore('story-offline-projects', 'packages');
-  await packages('readwrite', async store => {
+const interrupted = 'Another download started. Refresh Projects and check your downloads.';
+const storage = 'Could not save the download. Check available space and browser storage, then retry.';
+
+async function save(value: Package, token: string, signal: AbortSignal) {
+  const { accountId, projectId } = value;
+  const candidate = await sealPackage(value, signal);
+  await packageState(accountId, projectId, signal, ({ attempt }) => {
+    if (attempt?.token !== token) throw new DownloadError(interrupted);
+    return { attempt: { token, candidate } };
+  });
+
+  // Check the bytes the browser kept after commit, before touching the
+  // previous package. The server comparison alone checks only the transfer.
+  const { attempt, current } = await packageState(accountId, projectId, signal);
+  if (attempt?.token !== token) throw new DownloadError(interrupted);
+  const verified = await verifyPackage(attempt.candidate, accountId, projectId, signal);
+  if (verified.integrity !== candidate.integrity) throw new DownloadError(invalid);
+  // A damaged timestamp or revision must not prevent a repair forever.
+  // Only a verified newer package can veto the current server snapshot.
+  if (current && (current.revision > value.revision || current.checkedAt > value.checkedAt)) {
+    const newer = await verifyPackage(current, accountId, projectId, signal).catch(() => null);
     signal.throwIfAborted();
-    const key = [value.accountId, value.projectId];
-    const transaction = store.transaction;
-    const committed = promisifyRequest(transaction);
-    const abort = () => {
-      try { transaction.abort(); } catch { /* Already committed or aborted. */ }
-    };
-    signal.addEventListener('abort', abort, { once: true });
-    let superseded = false;
-    try {
-      const read = store.get(key);
-      read.onsuccess = () => {
-        if (signal.aborted) return;
-        const previous: Package | undefined = read.result;
-        if (previous && (previous.revision > value.revision || previous.checkedAt > value.checkedAt)) {
-          superseded = true;
-          abort();
-          return;
-        }
-        try { store.put(value, key); } catch { abort(); }
-      };
-      await committed;
-    } catch {
-      if (superseded) throw new DownloadError(changed);
-      throw new DownloadError('Could not store this project. Check browser storage and try again.');
-    } finally {
-      signal.removeEventListener('abort', abort);
+    if (newer) throw new DownloadError(changed, false);
+  }
+  if (await prepareEditor() !== 'ready') throw new DownloadError('Check the offline editor setup and try again.');
+  await packageState(accountId, projectId, signal, state => {
+    if (state.attempt?.token !== token || state.attempt.candidate?.integrity !== candidate.integrity) {
+      throw new DownloadError(interrupted);
     }
+    return { publish: verified };
   });
 }
 
-export async function downloadProject(item: LibraryProject, cancel: AbortSignal) {
-  if (typeof currentSession !== 'object' || !/^[A-Za-z0-9_-]{1,64}$/.test(item.id) ||
-      !(item.role === 'owner' || (item.role === 'editor' && item.canDownload === true))) {
-    throw new DownloadError(denied);
-  }
+function eligible(item: LibraryProject) {
+  return /^[A-Za-z0-9_-]{1,64}$/.test(item.id) &&
+    (item.role === 'owner' || (item.role === 'editor' && item.canDownload === true));
+}
+
+type Status = 'verified' | 'incomplete' | 'unavailable';
+
+export async function inspectDownloads(items: LibraryProject[], cancel: AbortSignal) {
+  const results = new Map<string, Status>();
+  if (typeof currentSession !== 'object') return results;
   const accountId = currentSession.id;
   const signal = AbortSignal.any([cancel, accountSignal()]);
+  let editor: Awaited<ReturnType<typeof prepareEditor>> | undefined;
+  let unavailable = false;
+  // A receipt flag can outlive its files. Rebuild readiness from this
+  // account's eligible rows, processing one project's recordings at a time.
+  for (const item of items) {
+    if (!eligible(item)) continue;
+    signal.throwIfAborted();
+    const state = unavailable ? null : await packageState(accountId, item.id, signal).catch(() => null);
+    if (!state) {
+      // All rows use one store. Avoid waiting for a blocked connection
+      // once per project before the user can see the failure and retry.
+      unavailable = true;
+      results.set(item.id, 'unavailable');
+      continue;
+    }
+    if (!state.attempt && state.current === undefined) continue;
+    results.set(item.id, 'incomplete');
+    if (state.attempt) continue;
+    const saved = await verifyPackage(state.current, accountId, item.id, signal).catch(() => null);
+    if (!saved || saved.role !== item.role || saved.revision !== item.revision ||
+        saved.document.project.name !== item.title) continue;
+    editor ??= await prepareEditor();
+    if (editor !== 'ready') {
+      results.set(item.id, 'unavailable');
+      continue;
+    }
+    // Another tab may have started a replacement while we hashed the files.
+    const latest = await packageState(accountId, item.id, signal).catch(() => null);
+    if (!latest) {
+      unavailable = true;
+      results.set(item.id, 'unavailable');
+    } else if (!latest.attempt && latest.current?.integrity === saved.integrity) results.set(item.id, 'verified');
+  }
+  signal.throwIfAborted();
+  return results;
+}
+
+export async function downloadProject(item: LibraryProject, cancel: AbortSignal) {
+  if (typeof currentSession !== 'object' || !eligible(item)) throw new DownloadError(denied, false);
+  const accountId = currentSession.id;
+  const signal = AbortSignal.any([cancel, accountSignal()]);
+  const token = newId();
+  let staging = false;
   try {
     signal.throwIfAborted();
     if (await prepareEditor() !== 'ready') throw new DownloadError('Prepare the offline editor before downloading.');
+    // Claim the attempt before the network wait. Otherwise a delayed
+    // first response could hide a newer tab's already verified download.
+    await packageState(accountId, item.id, signal, () => ({ attempt: { token } }));
     const first = await manifest(item, accountId, signal);
     const audio = [];
     // Hash one complete recording at a time to limit peak memory.
@@ -145,13 +201,23 @@ export async function downloadProject(item: LibraryProject, cancel: AbortSignal)
     const last = await manifest(item, accountId, signal);
     if (last.etag !== first.etag || last.checkedAt < first.checkedAt ||
         JSON.stringify(first.document) !== JSON.stringify(last.document) ||
-        JSON.stringify(first.audio) !== JSON.stringify(last.audio)) throw new DownloadError(changed);
-    await save({ ...last, format: 1, projectId: item.id, audio }, signal);
+        JSON.stringify(first.audio) !== JSON.stringify(last.audio)) throw new DownloadError(changed, false);
+    staging = true;
+    await save({ ...last, format: 1, projectId: item.id, audio }, token, signal);
     signal.throwIfAborted();
     return { revision: last.revision, recordings: audio.length };
   } catch (error) {
-    if (signal.aborted) throw new DownloadError('Download stopped.');
+    if (signal.aborted) throw new DownloadError('Download stopped.', false);
+    // Release a failed candidate, but leave the retry marker. A newer
+    // attempt or an account change must never be disturbed by cleanup.
+    if (staging) await packageState(accountId, item.id, signal, ({ attempt }) => {
+      if (attempt?.token !== token) throw new DownloadError(interrupted);
+      return { attempt: { token } };
+    }).catch(() => {});
+    if (error instanceof DOMException && error.name === 'QuotaExceededError') {
+      throw new DownloadError('Not enough browser storage. Free space and retry the download.');
+    }
     if (error instanceof DownloadError) throw error;
-    throw new DownloadError('Download failed. Check your connection and browser storage, then try again.');
+    throw new DownloadError(staging ? storage : 'Download failed. Check your connection and browser storage, then try again.');
   }
 }

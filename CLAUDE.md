@@ -52,9 +52,13 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   full audio GET binds it to that timeline ETag. Check the grant again
   before delivery. Ordinary playback keeps its existing permissions.
   `frontend/src/api/downloads.ts` rechecks the manifest after transfer
-  and writes one IndexedDB record keyed by account and project. Keep
-  the private package separate from the editor cache and the readiness
-  receipts. Never publish readiness based on a successful write alone.
+  and stages the private snapshot in IndexedDB. Keep it separate from
+  the editor cache. `packageStore.ts` claims a per-attempt token before
+  the network wait. Verify the committed candidate in a new transaction
+  before replacing the previous snapshot and removing the marker together.
+  `packageIntegrity.ts` checks the exact source set, metadata checksum
+  and every full Blob. Checksums detect corruption, not authorship.
+  Reinspect actual storage and current access before listing a download.
 - `frontend/src/api/projectJobs.ts` watches a single account's project
   request. Abort retires the watcher. Only the explicit cancel action can
   send DELETE. An uncertain POST or DELETE must never trigger an automatic

@@ -3,7 +3,7 @@ import { BrowserRouter, NavLink, Route, Routes, useLocation } from 'react-router
 import { currentSession } from './api/accounts';
 import { startAutosave } from './api/autosave';
 import { useLiveProject } from './hooks/useLiveProject';
-import { hasLocalEdits, verifiedDownloads } from './api/library';
+import { hasLocalEdits } from './api/library';
 import ProjectsPage from './pages/ProjectsPage';
 import AccountPage from './pages/AccountPage';
 import EditorPage from './pages/EditorPage';
@@ -37,17 +37,6 @@ export default function App() {
   );
 }
 
-function ProjectsRoute() {
-  const [downloaded, setDownloaded] = useState<ReadonlySet<string>>();
-  useEffect(() => {
-    if (typeof currentSession !== 'object') return;
-    let active = true;
-    void verifiedDownloads(currentSession.id).then(ids => { if (active) setDownloaded(ids); });
-    return () => { active = false; };
-  }, []);
-  return <ProjectsPage downloaded={downloaded} />;
-}
-
 function PageRoutes() {
   const location = useLocation();
   const [changing, setChanging] = useState(false);
@@ -59,7 +48,7 @@ function PageRoutes() {
       <Route path="/account" element={<AccountPage onChanging={setChanging} />} />
       <Route path="/invitations" element={<InvitationsPage />} />
       <Route path="/settings" element={<SettingsPage />} />
-      <Route path="/projects" element={<ProjectsRoute />} />
+      <Route path="/projects" element={<ProjectsPage />} />
       <Route path="/" element={<EditorPage reconnecting={reconnecting} />} />
     </Routes>
   );

@@ -126,6 +126,22 @@ it('checks the active worker before advertising the editor, separately from proj
   expect(host().textContent).toContain('No downloaded projects');
 });
 
+it('updates the banner when download checks lose and recover the editor', async () => {
+  request.mockResolvedValueOnce(Response.json({ name: 'Alice', kind: 'full', admin: false, id: 'a' }))
+    .mockImplementation(() => Promise.resolve(Response.json({ projects: [] })));
+  await launch();
+  const { prepareEditor } = await import('./api/editorShell');
+  await act(async () => { await prepareEditor(); });
+  expect(host().textContent).toContain('Editor available offline');
+  register.mockRejectedValueOnce(new Error('storage unavailable'));
+  await act(async () => { await prepareEditor(); });
+  expect(host().textContent).not.toContain('Editor available offline');
+  expect(button('Retry offline setup')).toBeTruthy();
+  await act(async () => { await prepareEditor(); });
+  expect(host().textContent).toContain('Editor available offline');
+  expect(button('Retry offline setup')).toBeUndefined();
+});
+
 it('lets the online library open and retry when installation fails', async () => {
   register.mockRejectedValueOnce(new Error('cache refused'));
   request.mockResolvedValueOnce(new Response(null, { status: 401 }));
