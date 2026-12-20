@@ -24,8 +24,12 @@ class FakeNode {
 }
 
 class FakeParam {
+  // A source can start one frame before the first scheduled gain takes effect.
+  value = 1;
+  beforeFirstEvent?: number;
   events: [string, number, number][] = [];
   setValueAtTime(value: number, time: number) {
+    if (!this.events.length) this.beforeFirstEvent = this.value;
     this.events.push(['set', value, time]);
   }
   linearRampToValueAtTime(value: number, time: number) {
@@ -236,6 +240,28 @@ describe('play', () => {
     engine.stop();
   });
 
+  it.each([
+    ['muted', { gain: 0 }, 0],
+    ['fading in', { gain: 0.875, fadeIn: 0.05, fadeOut: 0.125 }, 0],
+    ['steady', { gain: 0.375 }, 0.375],
+    ['fading out', { gain: 0.625, fadeOut: 0.075 }, 0.625],
+    ['default', {}, 1],
+  ] as const)('initializes the %s trim before the first gain event on play and replay', async (_, levels, expected) => {
+    const engine = new AudioEngine(tenSeconds);
+    const trimmed = clip({ start: 0.45, offset: 0.1, duration: 0.5, ...levels });
+    for (let i = 0; i < 2; i++) {
+      const done = engine.play([trimmed]);
+      await settle();
+      const source = ctx().sources[i];
+      expect(source.started).toMatchObject({ when: 0.55, offset: 0.1, duration: 0.5 });
+      const { gain } = source.outputs[0] as FakeGain;
+      expect(gain.beforeFirstEvent).toBe(expected);
+      expect(gain.events[0]).toEqual(['set', expected, 0.55]);
+      finishAll();
+      await done;
+    }
+  });
+
   it("sends each clip through its own GainNode carrying the clip's gain and fades", async () => {
     const faded = clip({ start: 1, duration: 4, gain: 0.5, fadeIn: 0.5, fadeOut: 1 });
     const engine = new AudioEngine(tenSeconds);
@@ -253,6 +279,27 @@ describe('play', () => {
     expect(gain.gain.events).toEqual(plan.gain.map(p => [p.kind, p.value, p.time]));
     expect(gain.gain.events.at(-1)).toEqual(['ramp', 0, a.started!.when + 4]);
     engine.stop();
+  });
+
+  it('keeps the longer clip playing when the short source fires ended twice', async () => {
+    const engine = new AudioEngine(tenSeconds);
+    const clips = [clip({ duration: 1 }), clip({ id: 'c2', blobId: 'b2', duration: 5 })];
+    let settled = false;
+    const done = engine.play(clips).then(() => (settled = true));
+    await settle();
+    const [short, long] = ctx().sources;
+
+    short.finish();
+    await settle();
+    // Chromium can deliver a second ended event that the fake's finish() filters out.
+    short.onended?.();
+    await settle();
+    expect(long.stopped).toBe(false);
+    expect(settled).toBe(false);
+
+    long.finish();
+    await done;
+    expect(settled).toBe(true);
   });
 
   // The playing flag follows this promise, so it must not settle while

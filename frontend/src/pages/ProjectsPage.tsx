@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { currentSession, projectLabels, type Session } from '../api/accounts';
+import { inspectionSignal } from '../api/accountScope';
 import { DownloadError, downloadProject, inspectDownloads } from '../api/downloads';
 import { hasPendingDrafts } from '../store/useDrafts';
 import EditorAvailability from '../components/EditorAvailability';
@@ -81,6 +82,7 @@ function Library({ account }: { account: Account }) {
   const scope = useRef<AbortController>(null);
   const running = useRef(false);
   const inspection = useRef<AbortController>(null);
+  const authorization = useRef<AbortSignal>(null);
   const [downloads, setDownloads] = useState<Checks>();
   const [receipt, setReceipt] = useState<{ id: string; message: string }>();
   const stopped = server?.liveStopped ? server.id : undefined;
@@ -94,6 +96,12 @@ function Library({ account }: { account: Account }) {
     setDownloads(undefined);
     const open = useProjectStore.getState().server;
     const allowed = items.filter(row => eligible(row, open?.liveStopped ? open.id : undefined));
+    // Another window can learn about a withdrawn grant after this list
+    // arrived. Selecting Downloaded again must not restore that access.
+    if (authorization.current?.aborted) {
+      setDownloads(new Map(allowed.map(row => [row.id, 'unavailable'])));
+      return;
+    }
     void inspectDownloads(allowed, controller.signal)
       .catch((): Checks => new Map(allowed.map(row => [row.id, 'unavailable'])))
       .then(results => {
@@ -125,6 +133,7 @@ function Library({ account }: { account: Account }) {
     const controller = new AbortController();
     scope.current = controller;
     const { signal } = controller;
+    authorization.current = inspectionSignal();
     listProjects(signal)
       .then(result => {
         if (signal.aborted) return;
@@ -162,6 +171,7 @@ function Library({ account }: { account: Account }) {
     setEditing(undefined);
     inspection.current?.abort();
     setRows(undefined);
+    authorization.current = inspectionSignal();
     const result = await listProjects(signal);
     if (signal.aborted) return;
     setRows(result);
@@ -369,7 +379,7 @@ function Library({ account }: { account: Account }) {
                   : query ? 'No matching projects' : tab === 'Downloaded' ? 'No downloaded projects'
                   : tab === 'Shared' ? 'No projects shared with you' : 'No projects of your own'}
                 {tab === 'Downloaded' && !query && (
-                  <p className="muted">Only complete downloads for this account appear here. Opening a project still requires a connection.</p>
+                  <p className="muted">Only complete downloads for this account appear here. Stay signed in to reopen them offline on this device.</p>
                 )}
               </div>
             ) : (

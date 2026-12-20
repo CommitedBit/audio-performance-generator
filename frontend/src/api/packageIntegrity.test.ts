@@ -100,9 +100,9 @@ it('requires a one-to-one match with complete recordings for every trim', async 
 it('rejects equal-size corruption in the last recording, and unreadable bytes', async () => {
   const value = await sealPackage(sample(), signal);
   value.audio[1].blob = blob('bad');
-  await expect(read(value)).rejects.toThrow();
+  await expect(read(value)).rejects.toMatchObject({ name: 'RecordingIntegrityError', audioId: 'b', label: 'Waves' });
   vi.spyOn(value.audio[1].blob, 'arrayBuffer').mockRejectedValue(new Error('unavailable'));
-  await expect(read(value)).rejects.toThrow();
+  await expect(read(value)).rejects.toMatchObject({ name: 'RecordingIntegrityError', audioId: 'b', label: 'Waves' });
 });
 
 it('rejects short reads before passing partial bytes to the digest', async () => {

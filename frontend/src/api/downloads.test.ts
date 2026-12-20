@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { accountSignal, resetAccountScope } from './accountScope';
+import { accountSignal, lockDownloads, resetAccountScope } from './accountScope';
 import { accountRequest, requestSession } from './accounts';
 import { prepareEditor } from './editorShell';
+import { rememberDownloads } from './offlineLibrary';
 import { sealPackage } from './packageIntegrity';
 import type { LibraryProject } from './library';
 import { downloadProject, inspectDownloads } from './downloads';
 
 vi.mock('./editorShell', () => ({ prepareEditor: vi.fn() }));
+vi.mock('./offlineLibrary', () => ({ rememberDownloads: vi.fn(async () => {}), editorWindow: 7 * 86400000 }));
 const disk = vi.hoisted(() => ({
   open: vi.fn(), get: vi.fn(), put: vi.fn(), abort: vi.fn(), commit: vi.fn(),
 }));
@@ -60,6 +62,7 @@ beforeEach(async () => {
   await requestSession('GET');
   send.mockClear();
   vi.mocked(prepareEditor).mockResolvedValue('ready');
+  vi.mocked(rememberDownloads).mockClear();
   old = pending = undefined;
   onRead = onWrite = () => {};
   inspect = value => value;
@@ -346,6 +349,42 @@ it('does not list a package replaced during inspection', async () => {
     seen = true;
   };
   expect((await status()).get(row.id)).toBe('incomplete');
+});
+
+it('publishes the verified inventory only after readback, and retires withdrawn grants', async () => {
+  const copy = await complete();
+  expect(rememberDownloads).not.toHaveBeenCalled();
+  await status();
+  expect(rememberDownloads).toHaveBeenCalledWith(user.id, [{
+    id: row.id, title: row.title, revision: row.revision, role: row.role,
+    integrity: copy.integrity, checkedAt: copy.checkedAt,
+    sources: [{ audioId: 'a', label: 'Sea' }, { audioId: 'b', label: 'Sea' }],
+  }], expect.any(AbortSignal));
+  await status([{ ...row, role: 'editor', canDownload: false }]);
+  expect(rememberDownloads).toHaveBeenLastCalledWith(user.id, [], expect.any(AbortSignal));
+});
+
+it('withholds readiness if the browser cannot publish its offline library', async () => {
+  await complete();
+  vi.mocked(rememberDownloads).mockRejectedValueOnce(new Error('storage'));
+  expect((await status()).get(row.id)).toBe('unavailable');
+});
+
+it('cannot republish an inspection after learning the project grant was withdrawn', async () => {
+  await complete();
+  onRead = () => lockDownloads();
+  await expect(status()).rejects.toThrow();
+  expect(rememberDownloads).not.toHaveBeenCalled();
+});
+
+it('withholds verified status at the seven-day Editor deadline', async () => {
+  const editor = { ...row, role: 'editor', canDownload: true } as const;
+  queue(reply({}, 'editor'), recording(), recording(), reply({}, 'editor'));
+  await download(editor);
+  const time = vi.spyOn(Date, 'now').mockReturnValue(150 + 7 * 86400000 - 1);
+  expect((await status([editor])).get(row.id)).toBe('verified');
+  time.mockReturnValue(150 + 7 * 86400000);
+  expect((await status([editor])).get(row.id)).toBe('incomplete');
 });
 
 it('ignores self-declared completion flags', async () => {

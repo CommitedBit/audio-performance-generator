@@ -1,10 +1,11 @@
 import { newId } from '../lib/id';
 import { sealPackage, verifyPackage } from './packageIntegrity';
 import { packageState } from './packageStore';
-import { accountSignal } from './accountScope';
+import { accountSignal, inspectionSignal } from './accountScope';
 import { accountRequest, currentSession } from './accounts';
 import { validVariants, type DraftKind, type Variant } from './drafts';
 import { prepareEditor } from './editorShell';
+import { editorWindow, rememberDownloads, type Entry } from './offlineLibrary';
 import { documentFor, timeline, version, type LibraryProject } from './library';
 
 type Recording = { audioId: string; bytes: number; duration: number; sha256: string };
@@ -139,9 +140,10 @@ type Status = 'verified' | 'incomplete' | 'unavailable';
 
 export async function inspectDownloads(items: LibraryProject[], cancel: AbortSignal) {
   const results = new Map<string, Status>();
+  const projects: Entry[] = [];
   if (typeof currentSession !== 'object') return results;
   const accountId = currentSession.id;
-  const signal = AbortSignal.any([cancel, accountSignal()]);
+  const signal = AbortSignal.any([cancel, accountSignal(), inspectionSignal()]);
   let editor: Awaited<ReturnType<typeof prepareEditor>> | undefined;
   let unavailable = false;
   // A receipt flag can outlive its files. Rebuild readiness from this
@@ -163,6 +165,7 @@ export async function inspectDownloads(items: LibraryProject[], cancel: AbortSig
     const saved = await verifyPackage(state.current, accountId, item.id, signal).catch(() => null);
     if (!saved || saved.role !== item.role || saved.revision !== item.revision ||
         saved.document.project.name !== item.title) continue;
+    if (saved.role === 'editor' && (saved.checkedAt > Date.now() || Date.now() >= saved.checkedAt + editorWindow)) continue;
     editor ??= await prepareEditor();
     if (editor !== 'ready') {
       results.set(item.id, 'unavailable');
@@ -173,9 +176,24 @@ export async function inspectDownloads(items: LibraryProject[], cancel: AbortSig
     if (!latest) {
       unavailable = true;
       results.set(item.id, 'unavailable');
-    } else if (!latest.attempt && latest.current?.integrity === saved.integrity) results.set(item.id, 'verified');
+    } else if (!latest.attempt && latest.current?.integrity === saved.integrity) {
+      const sources = new Map<string, string>();
+      for (const clip of saved.document.project.clips) {
+        if (clip.audioId && !sources.has(clip.audioId)) sources.set(clip.audioId, clip.label ?? '');
+      }
+      projects.push({ id: item.id, title: item.title, role: saved.role, revision: saved.revision,
+        integrity: saved.integrity, checkedAt: saved.checkedAt,
+        sources: Array.from(sources, ([audioId, label]) => ({ audioId, label })) });
+      results.set(item.id, 'verified');
+    }
   }
   signal.throwIfAborted();
+  try {
+    await rememberDownloads(accountId, projects, signal);
+  } catch {
+    signal.throwIfAborted();
+    for (const item of projects) results.set(item.id, 'unavailable');
+  }
   return results;
 }
 

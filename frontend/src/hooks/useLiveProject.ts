@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { accountSignal, pausePlayback } from '../api/accountScope';
+import { accountSignal, lockDownloads, pausePlayback } from '../api/accountScope';
 import { currentSession } from '../api/accounts';
 import { waitForProject } from '../api/library';
 import store, { type ProjectState } from '../store/useProjectStore';
@@ -53,6 +53,7 @@ export function useLiveProject(inEditor: boolean) {
       pausePlayback();
       if (!current()) return;
       if (update === 'denied' || update === 'diverged') {
+        if (update === 'denied') lockDownloads();
         store.setState({ server: { ...server, liveStopped: update }, playing: false, gesture: undefined });
         return;
       }

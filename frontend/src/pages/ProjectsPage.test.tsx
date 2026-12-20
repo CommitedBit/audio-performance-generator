@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Session } from '../api/accounts';
+import { invalidateInspection } from '../api/accountScope';
 import { DownloadError, downloadProject, inspectDownloads } from '../api/downloads';
 import { hasPendingDrafts } from '../store/useDrafts';
 import { CopyUnconfirmed, copyProject, createProject, listProjects, openProject, renameProject, type LibraryProject } from '../api/library';
@@ -116,6 +117,20 @@ it('limits verified downloads to the current role and offline grant on every ref
   await click('Refresh projects');
   expect(titles()).toEqual([]);
   expect(host.textContent).toContain('No downloaded projects');
+});
+
+it('cannot republish a cached Editor grant after a different window withdraws offline access', async () => {
+  const allowed = { ...editor, canDownload: true };
+  vi.mocked(inspectDownloads).mockResolvedValue(verified(allowed.id));
+  await mount([allowed]);
+  invalidateInspection();
+  await click('Downloaded');
+  expect(inspectDownloads).toHaveBeenCalledTimes(1);
+  expect(titles()).toEqual([]);
+  expect(host.textContent).toContain('Refresh');
+  vi.mocked(listProjects).mockResolvedValueOnce([allowed]);
+  await click('Refresh projects');
+  expect(titles()).toEqual(['Noon']);
 });
 
 it('starts guests on Shared and keeps Listener activity, rename controls and timelines private', async () => {

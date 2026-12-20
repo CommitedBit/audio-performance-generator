@@ -6,12 +6,14 @@ import App from './App';
 import { currentSession, requestSession } from './api/accounts';
 import { watchSession } from './api/sessionWatch';
 import { offlineLaunch, prepareEditor } from './api/editorShell';
-import Timeline from './components/Timeline';
+import OfflineProjects from './pages/OfflineProjects';
+import { watchOfflineAccess } from './api/offlineLibrary';
 import useProjectStore from './store/useProjectStore';
 
 const host = document.getElementById('root')!;
 const root = createRoot(host);
 let visit = 0;
+watchOfflineAccess();
 
 function mount() {
   root.render(<StrictMode><App key={visit} /></StrictMode>);
@@ -23,21 +25,12 @@ async function start() {
   root.render(<main role="status">Checking server access…</main>);
   try {
     await requestSession('GET');
-  } catch {
+  } catch (error) {
+    // An HTTP refusal or malformed session is never permission to use
+    // the previous identity. Only a transport outage can open local data.
     if (offlineLaunch()) {
-      root.render(<>
-        <header className="appbar"><strong>Audio Performance Generator</strong></header>
-        <main>
-          <section className="story-heading">
-            <div className="spacer">
-              <h1>Offline editor</h1>
-              <span className="muted" role="status">Server unavailable. Reconnect to open a project.</span>
-            </div>
-            <button onClick={start}>Retry</button>
-          </section>
-          <Timeline />
-        </main>
-      </>);
+      const local = error instanceof TypeError || (error instanceof DOMException && error.name === 'TimeoutError');
+      root.render(<OfflineProjects retry={start} local={local} />);
       return;
     }
     root.render(

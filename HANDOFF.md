@@ -276,8 +276,8 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     Reopen as Viewer to play the shared story, then downgrade to Listener
     and remove access. Check full and range reads, including role changes
     during verification. The library now filters verified files by
-    role and current offline permission. Offline reopening, renewal
-    and Listener mixes remain pending.
+    role and current offline permission. Automatic renewal, offline
+    editing and Listener mixes remain pending.
   - Download a saved story in Projects as Owner and as individually
     granted full and guest Editors. Check the manifest at
     `GET /v1/projects/{project_id}/download` with both account and
@@ -291,12 +291,20 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     **Downloaded** omits incomplete stories and **Retry download** in
     **Owned** or **Shared** replaces the files and clears the marker.
     Confirm the revision and distinct recording count after readback.
-    Reopening the saved project offline still needs implementation.
+    With a verified download and active account, stop the server and
+    restart the browser. Choose **Open offline**. Compare the title,
+    revision, overlaps, fades, trims and Stop against the online story.
+    Remove one recording in a disposable profile and require a named
+    error and silence. Reconnect and use **Retry**, then **Retry
+    download**. Relaunch offline and confirm the complete mix plays.
+    Verify **Lock downloads** and signing out in a second window both
+    hide the private timeline. Repeat as an individually granted guest.
   - In a persistent browser profile on a dedicated secure origin, load
     the production build with accounts. Wait for **Editor available
     offline** in Projects. Close all windows and stop the test server.
-    Reopen `/`, `/index.html` or `/projects` without a query. Expect an
-    empty timeline with Retry. Restore the server and retry the session.
+    Reopen `/`, `/index.html` or `/projects` without a query. Without a
+    download expect an empty timeline with Retry. Restore the server
+    and retry the session.
     Verify the four public files, a failed install, cache loss, a pending
     upgrade with an open tab and a server HTTP error. The launch checks
     covered Chromium and WebKit locally. Check target browsers on physical

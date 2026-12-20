@@ -87,6 +87,9 @@ export class AudioEngine {
         if (!plan) return;
         // A GainNode per clip carries its level and fades.
         const gain = ctx.createGain();
+        // At fractional frame boundaries the source can sound one sample
+        // before the first gain event. Even a muted trim would play at unity.
+        gain.gain.value = plan.gain[0].value;
         for (const p of plan.gain) {
           if (p.kind === 'set') gain.gain.setValueAtTime(p.value, p.time);
           else gain.gain.linearRampToValueAtTime(p.value, p.time);
@@ -95,6 +98,9 @@ export class AudioEngine {
         source.buffer = buffers[i];
         source.connect(gain).connect(ctx.destination);
         source.onended = () => {
+          // Chromium can fire ended twice. Counting one source twice cuts
+          // off the other clips when play() reaches its cleanup.
+          source.onended = null;
           if (--remaining === 0) end();
         };
         source.start(plan.when, plan.offset, plan.duration);

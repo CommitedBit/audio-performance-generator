@@ -16,7 +16,7 @@ export default function EditorAvailability() {
       {!status && 'Preparing the editor for offline use…'}
       {status === 'ready' && <>
         <strong>Editor available offline</strong>
-        <span>Opening a project still requires a connection.</span>
+        <span>Reopen verified downloads here when the server is unreachable.</span>
       </>}
       {status === 'unsupported' && 'Offline setup needs a supported browser and a secure connection.'}
       {status === 'failed' && <>
