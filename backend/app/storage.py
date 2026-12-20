@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import uuid
@@ -49,8 +50,12 @@ def audio_meta(audio_id: str) -> dict | None:
 
 
 def delete_audio(audio_id: str) -> bool:
-    s = get_settings()
     audio_id = _safe(audio_id)
+    # This legacy unlink has no account identity or transaction. Keep it
+    # unavailable even on a partially configured gateway or worker.
+    if "STORY_CATALOG" in os.environ or "STORY_ORIGIN" in os.environ:
+        return False
+    s = get_settings()
     found = False
     for p in s.audio_dir.glob(f"{audio_id}.*"):
         p.unlink(missing_ok=True)

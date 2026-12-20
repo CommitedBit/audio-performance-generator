@@ -448,10 +448,18 @@ and sessions. Version three adds invitations and project memberships.
 Version four adds shared track names. Version five adds individual Editor
 permissions. Version six adds private takes, project audio references and
 one-use worker tickets. Version seven adds a private import receipt.
-Version eight adds the current story document and revision. Downgrading
-to seven parks the document and disables full saves and opens. The
-existing audio links and membership rules remain active. Reapply eight
-before editing the timeline again.
+Version eight adds the current story document and revision. Version nine
+keeps superseded documents and references to their recordings. Stop all
+writers, preserve a private copy of the catalog and media, and run
+`catalog.migrate(path)` before enabling story edits. An upgrade preserves
+the current document. It cannot recover older edits discarded before the
+upgrade.
+
+Downgrading to eight parks the history. The current gateway can still
+open documents but refuses full saves and track renames on saved stories
+until version nine is active again. Downgrading to seven also parks
+the current document and disables full opens. Existing audio links and
+membership rules remain active at seven and eight.
 A downgrade to five parks the audio references,
 discards tickets and disables account media requests until re-upgrade.
 **Downgrading below five revokes all individual grants.**
@@ -696,8 +704,25 @@ caller has a one-second personal recording registered as `take_1`.
 
 The gateway commits the title, current document and recording links together.
 If a stored timeline is unavailable, the Owner can still remove a member.
-This API stores the current revision. History, the Projects library and
-editor autosave are separate work.
+
+### Keeping recordings across edits
+
+Each full save or track rename on a saved timeline preserves the previous
+document, its revision number, the time it was replaced and one link per
+distinct recording. Three clips from the same take need only one link
+in that revision. The database prevents removal of a recording used by
+any current or retained revision, even when history is parked.
+
+The API exposes only the current timeline. Removing the last clip from
+one story ends playback through that story for a Viewer. A second story
+using the same recording can still play it. A historical link grants no
+access to the file. Account services reject recording deletion, including
+requests from the creator. Keep legacy services on separate storage.
+
+These revisions accumulate in the catalog, including the full document
+for each edit. Monitor available disk space. Automatic expiry, naming,
+preview and restore are pending, as are the Projects library and editor
+autosave.
 
 ### Project roles
 
