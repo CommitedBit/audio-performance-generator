@@ -737,8 +737,8 @@ stays in place. The editor checks the changes you made while waiting
 and sends compatible ones in order. Keep this tab open until they sync.
 Missing history or conflicting changes can still leave edits waiting
 for review. That includes another tab on your account changing a value
-and then restoring it while you had an edit waiting. Offline recovery
-is still in development.
+and then restoring it while you had an edit waiting. For downloaded
+stories, see **Sync after reconnecting** below.
 
 ### Live project updates
 
@@ -943,7 +943,21 @@ to continue offline.
 with the same account. Sign in again if asked. If Projects is already
 open, choose **Refresh**. Keep this page open while it checks your access
 and syncs saved changes. Close any other window editing that download.
-Owners and Editors with a current download grant can sync here.
+Owners and Editors, including guests, can finish syncing here.
+
+- **Offline access ended.** You can still edit online. Projects checks
+  the current role, syncs the timeline and your private drafts, and
+  presents any competing moves for review. The old download stays
+  locked. If the Owner grants offline access again, download the
+  updated story before going offline.
+- **Editing access ended.** Changes stay on this device. The current
+  role determines what you can open online. If the Owner removes you
+  entirely, the story disappears from the list. Keep this browser's
+  data. After the Owner restores editing, sign in to the original
+  account and refresh Projects to retry.
+- Switching accounts leaves the original work with its author.
+  Recovery always targets the original story. Creating an independent
+  copy requires its own permission and uses the server's saved story.
 
 Look for **Timeline synced to server** and **Private drafts synced to
 server** beside the story in Owned or Shared. Each appears only for the
@@ -964,7 +978,7 @@ Finish syncing that choice before editing offline again. If a conflict
 has no position buttons, keep this browser's data. Changes such as a
 competing left trim may need further work to resolve safely.
 
-After a successful sync, wait for **Download verified** before
+If you still have offline access, wait for **Download verified** before
 disconnecting. If the recordings have changed, you may need to
 download the story again.
 

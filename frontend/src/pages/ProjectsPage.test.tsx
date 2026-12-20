@@ -159,6 +159,115 @@ it.each(['denied', 'newer', 'other-account', 'other-project'])(
     if (fault === 'newer') expect(host.textContent).toContain('Refresh to compare');
   });
 
+it.each(['synced', 'refresh', 'pending', 'busy', 'unavailable'] as const)(
+  'reports %s for an online-only Editor without offering a download or a copy', async state => {
+    const confirmed = state === 'synced' || state === 'refresh';
+    vi.mocked(syncOffline).mockResolvedValueOnce(new Map([[editor.id, {
+      state, timeline: confirmed, drafts: confirmed,
+    }]]));
+    auth.session = { ...account, kind: 'guest' };
+    await mount([editor]);
+    if (state !== 'unavailable') expect(host.textContent).toContain('Offline access ended.');
+    expect(host.textContent?.includes('Timeline synced to server.')).toBe(confirmed);
+    expect(host.textContent?.includes('Private drafts synced to server.')).toBe(confirmed);
+    expect(host.textContent).not.toContain('Download again');
+    expect(host.textContent).not.toContain('Download verified');
+    expect(button('Download project Noon')).toBeUndefined();
+    expect(button('Copy project Noon')).toBeUndefined();
+    expect(button('Open Noon')).toBeDefined();
+    expect(inspectDownloads).toHaveBeenLastCalledWith([], expect.any(AbortSignal));
+    expect(copyProject).not.toHaveBeenCalled();
+    expect(downloadProject).not.toHaveBeenCalled();
+    if (state === 'pending') expect(host.textContent).toContain('Refresh to retry sync');
+    if (state === 'busy') expect(host.textContent).toContain('Close other editors');
+    if (state === 'unavailable') expect(host.textContent).toContain('check for offline changes');
+  });
+
+it.each([viewer, listener])('shows only a held-work message after downgrade to $role', async row => {
+  vi.mocked(syncOffline).mockResolvedValueOnce(new Map([[row.id, { state: 'held', timeline: false, drafts: false }]]));
+  await mount([row]);
+  await click('Shared');
+  expect(host.textContent).toContain('Editing access ended.');
+  expect(host.textContent).not.toContain('synced to server');
+  expect(host.textContent).not.toContain('Footsteps');
+  expect(button('Use my position')).toBeUndefined();
+  expect(listProjects).toHaveBeenCalledOnce();
+  expect(copyProject).not.toHaveBeenCalled();
+});
+
+it('rechecks a competing position online after the download grant ends and hides it after downgrade', async () => {
+  const row = { ...harbor, role: 'editor' as const };
+  auth.session = { ...account, kind: 'guest' };
+  vi.mocked(syncOffline).mockResolvedValueOnce(positions()).mockResolvedValueOnce(positions());
+  await mount([row]);
+  expect(host.textContent).toContain('Footsteps');
+  expect(host.textContent).toContain('Offline access ended.');
+  expect(button('Download project Harbor')).toBeUndefined();
+  vi.mocked(listProjects).mockResolvedValueOnce([row]).mockResolvedValueOnce([{ ...row, role: 'viewer' }]);
+  await click('Use my position');
+  expect(vi.mocked(syncOffline).mock.calls[1][5]).toEqual({ ...initialChoice, use: 'mine' });
+  expect(host.textContent).not.toContain('Footsteps');
+  expect(host.textContent).not.toContain('Review both positions again');
+  expect(host.textContent).toContain('Editing access ended.');
+  expect(host.textContent).not.toContain('Private drafts synced');
+  expect(button('Use my position')).toBeUndefined();
+  expect(copyProject).not.toHaveBeenCalled();
+});
+
+it.each(['pending', 'busy', 'unavailable', 'synced', 'refresh'] as const)(
+  'uses the latest role to hide %s details when a second list downgrades the Editor', async state => {
+    const changed = { ...editor, role: 'viewer' as const };
+    vi.mocked(syncOffline).mockResolvedValueOnce(new Map([
+      [editor.id, { state, timeline: false, drafts: true }],
+      [harbor.id, { state: 'synced' as const, timeline: true, drafts: false }],
+    ]));
+    vi.mocked(listProjects).mockResolvedValueOnce([editor, harbor]).mockResolvedValueOnce([changed, harbor]);
+    await mount([changed, harbor]);
+    await click('Shared');
+    expect(host.textContent?.includes('Editing access ended.')).toBe(state === 'pending' || state === 'busy');
+    expect(host.textContent).not.toContain('Private drafts synced');
+    expect(host.textContent).not.toContain('Offline access ended.');
+    expect(host.textContent).not.toContain('Download again');
+  });
+
+it('suggests a fresh sync when editing returns after the first permission check', async () => {
+  const wasViewer = { ...editor, role: 'viewer' as const };
+  vi.mocked(syncOffline).mockResolvedValueOnce(new Map([
+    [editor.id, { state: 'held' as const, timeline: false, drafts: false }],
+    [harbor.id, { state: 'synced' as const, timeline: true, drafts: false }],
+  ]));
+  vi.mocked(listProjects).mockResolvedValueOnce([wasViewer, harbor]).mockResolvedValueOnce([editor, harbor]);
+  await mount([editor, harbor]);
+  await click('Shared');
+  expect(host.textContent).not.toContain('Editing access ended.');
+  expect(host.textContent).toContain('Refresh to retry sync');
+});
+
+it.each(['held', 'pending', 'busy', 'conflict', 'unavailable'] as const)(
+  'distinguishes a clean open document from %s work on this device', async state => {
+    const role = state === 'held' ? 'viewer' as const : 'editor' as const;
+    const clean = { ...useProjectStore.getState().project, id: editor.id };
+    const server = { accountId: account.id, id: editor.id, role, revision: 3, etag: 'tag', clean };
+    useProjectStore.setState({ project: clean, server });
+    vi.mocked(syncOffline).mockResolvedValueOnce(new Map([[editor.id, { state, timeline: false, drafts: false }]]));
+    await mount([{ ...editor, role }]);
+    await click('Shared');
+    if (state === 'unavailable') {
+      expect(host.textContent).toContain('Online edits · Synced to server');
+      expect(host.textContent).toContain('Could not check for offline changes');
+    } else {
+      expect(host.textContent).not.toContain('Synced to server');
+      expect(host.textContent).toContain('On server');
+    }
+  });
+
+it('does not suggest offline work exists to an Editor who never downloaded the story', async () => {
+  await mount([editor]);
+  await click('Shared');
+  expect(host.textContent).not.toContain('Offline access ended.');
+  expect(host.textContent).not.toContain('Editing access ended.');
+});
+
 it('syncs before showing Projects, refreshes the changed story and keeps local checks read only', async () => {
   const after = { ...harbor, revision: 8 };
   const report = new Map([[harbor.id, { state: 'synced' as const, timeline: true, drafts: true }]]);

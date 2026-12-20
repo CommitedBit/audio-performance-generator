@@ -265,10 +265,102 @@ it('checks access before either upload, saves drafts separately and retires only
   expect(report.get('sea')).toEqual({ state: 'synced', timeline: true, drafts: true });
 });
 
-it.each(['ungranted','viewer','listener','busy','unavailable','active','no work','offline','expired scope',
+it.each([false, undefined])('syncs after offline permission becomes %s without renewing the download',
+  async canDownload => {
+    item = await list({ ...row, canDownload });
+    send.mockClear();
+    const original = stored.current;
+    expect(offlineCheck(item, actor.id)).toBeUndefined();
+    const report = await run();
+    expect(report.get('sea')).toEqual({ state: 'synced', timeline: true, drafts: true });
+    expect(events).toEqual(['permission', 'draft', 'trim', 'stage', 'ack']);
+    expect(send.mock.calls.map(([url]) => url)).toEqual(['/api/v1/projects/sea', '/api/v1/projects/sea/drafts/voice']);
+    for (const [, init] of send.mock.calls) {
+      expect(new Headers(init?.headers).get('X-Story-Account')).toBe(actor.id);
+    }
+    expect(io.has).toHaveBeenCalledWith(actor.id, row.id, expect.any(AbortSignal));
+    expect(io.lock).toHaveBeenCalledWith(actor.id, row.id, 'exclusive', expect.any(AbortSignal));
+    expect(io.edits.mock.calls[0][1]).toEqual(work.edits);
+    expect(io.acknowledge).toHaveBeenCalledWith(io.read.mock.calls[0][0], 'gen', expect.any(AbortSignal));
+    expect(stored).toEqual({ current: original, attempt: { token: 'sync/gen' } });
+    expect(io.refresh).not.toHaveBeenCalled();
+  });
+
+it.each(['viewer', 'listener'] as const)('holds edits and drafts for a %s without opening any package', async role => {
+  item = await list({ ...row, role, ...(role === 'listener' && { revision: null, updatedAt: null }) });
+  send.mockClear();
+  expect((await run()).get('sea')).toEqual({ state: 'held', timeline: false, drafts: false });
+  expect(io.has).toHaveBeenCalledWith(actor.id, row.id, expect.any(AbortSignal));
+  expect(io.package).not.toHaveBeenCalled();
+  expect(io.started).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+  expect(io.acknowledge).not.toHaveBeenCalled();
+  io.has.mockResolvedValue(false);
+  expect((await run()).size).toBe(0);
+});
+
+it('does not inspect another account or an absent membership', async () => {
+  expect((await syncOffline([], actor.id, signal(), () => false, io.started)).size).toBe(0);
+  send.mockResolvedValueOnce(Response.json({ ...actor, id: 'bob' }));
+  await requestSession('GET');
+  send.mockClear();
+  expect((await run()).size).toBe(0);
+  expect(io.has).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+  expect(io.package).not.toHaveBeenCalled();
+  expect(io.edits).not.toHaveBeenCalled();
+});
+
+it.each(['denied', 'changed role', 'inspection', 'cancelled', 'wrong login', 'changed grant', 'missing proof'])(
+  'keeps both queues on %s before online-only recovery', async fault => {
+    item = await list({ ...row, canDownload: undefined });
+    if (fault === 'missing proof') item = { ...item };
+    const visit = new AbortController();
+    send.mockClear();
+    send.mockImplementationOnce(async () => {
+      if (fault === 'denied') return new Response(null, { status: 403 });
+      if (fault === 'changed role') return authorized('viewer');
+      if (fault === 'inspection') invalidateInspection();
+      if (fault === 'cancelled') visit.abort();
+      if (fault === 'wrong login') resetAccountScope();
+      if (fault === 'changed grant') item.canDownload = true;
+      return authorized();
+    });
+    const response = run(visit.signal);
+    if (fault === 'cancelled' || fault === 'wrong login') await expect(response).rejects.toThrow();
+    else expect((await response).get(row.id)?.state).toBe('pending');
+    expect(send).toHaveBeenCalledTimes(fault === 'missing proof' ? 0 : 1);
+    expect(io.edits).not.toHaveBeenCalled();
+    expect(io.acknowledge).not.toHaveBeenCalled();
+    expect(io.refresh).not.toHaveBeenCalled();
+    expect(stored.attempt).toBeUndefined();
+  });
+
+it('preserves an interrupted online-only retirement until the same receipts are replayed', async () => {
+  item = await list({ ...row, canDownload: false });
+  io.acknowledge.mockRejectedValueOnce(new Error('aborted'));
+  expect((await run()).get(row.id)?.state).toBe('pending');
+  expect(stored.attempt?.token).toBe('sync/gen');
+  expect((await run()).get(row.id)?.state).toBe('synced');
+  const uploads = send.mock.calls.filter(([, init]) => init?.method === 'PUT');
+  expect(uploads[0][1]?.body).toEqual(uploads[1][1]?.body);
+  expect(io.edits.mock.calls[0][1]).toEqual(io.edits.mock.calls[1][1]);
+  expect(io.refresh).not.toHaveBeenCalled();
+});
+
+it.each(['mine', 'saved'] as const)('can choose %s after an offline-only withdrawal', async use => {
+  item = await list({ ...row, canDownload: undefined });
+  compare();
+  expect((await select(choice, use)).get(row.id)?.state).toBe('synced');
+  expect(io.decide.mock.calls[0][2].use).toBe(use);
+  expect(stored.attempt?.token).toBe('sync/next');
+  expect(io.refresh).not.toHaveBeenCalled();
+});
+
+it.each(['viewer','listener','busy','unavailable','active','no work','offline','expired scope',
   'package','role','account','revision','attempt','moved','missing','altered'])(
   'never uploads from an ineligible or unverified local state (%s)', async fault => {
-    if (fault === 'ungranted') item = await list({ ...row, canDownload: false });
+    // Editors without a download grant can still sync online.
     if (fault === 'viewer') item = await list({ ...row, role: 'viewer' });
     if (fault === 'listener') item = await list({ ...row, role: 'listener', revision: null, updatedAt: null });
     if (fault === 'busy' || fault === 'unavailable') io.lock.mockResolvedValue(fault);

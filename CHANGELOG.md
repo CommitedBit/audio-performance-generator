@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Editors can finish syncing changes online after losing offline access.
+  A downgrade holds edits and private drafts on the device. A delayed
+  Projects response in another tab can no longer reopen a withdrawn
+  download after signing out and back in.
 - Projects lets you compare offline and saved positions when two people
   move the same clip. Reopen the comparison later or retry a saved
   decision after a lost reply. Other queued edits keep their original IDs.
