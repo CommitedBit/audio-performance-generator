@@ -7,13 +7,17 @@ import io
 import math
 import os
 import sqlite3
+import struct
+import subprocess
+import tempfile
 import wave
 from dataclasses import dataclass
+from pathlib import Path
 from typing import BinaryIO
 
-from . import catalog, legacy_inventory, story_format
+from . import catalog, legacy_inventory, pcm, story_format
 from .config import get_settings
-from .providers.base import mp3_duration
+from .providers.base import AudioResult, SilentOutputError, check_audio_sane, mp3_duration
 
 # Per recording, independent of the number of clips in the story. PCM data
 # can be hundreds of MB. Its header and physical length suffice for timing.
@@ -32,6 +36,61 @@ def _wav_duration(header: bytes, size: int) -> float:
                 or start + payload > size or int.from_bytes(header[4:8], "little") + 8 != size):
             raise ValueError
         return frames / rate
+
+
+def _check_wav_chunks(data: bytes) -> None:
+    # wave stops at the first data chunk and ignores byte rate and block
+    # alignment. Other decoders may instead follow those fields or a later
+    # data chunk. Require a single, consistent stream before publishing it.
+    pos = 12
+    seen = set()
+    while pos < len(data):
+        if len(data) - pos < 8:
+            raise ValueError("incomplete WAV chunk header")
+        tag, length = struct.unpack_from("<4sI", data, pos)
+        pos += 8
+        if pos + length > len(data):
+            raise ValueError("incomplete WAV chunk")
+        if tag in (b"fmt ", b"data"):
+            if tag in seen:
+                raise ValueError("duplicate WAV chunk")
+            seen.add(tag)
+        if tag == b"fmt ":
+            if length < 16:
+                raise ValueError("incomplete WAV format")
+            channels, rate, byte_rate, alignment, bits = struct.unpack_from("<HIIHH", data, pos + 2)
+            if bits not in (8, 16, 24, 32) or alignment != channels * bits // 8 or byte_rate != rate * alignment:
+                raise ValueError("inconsistent PCM format")
+        # Some encoders, including Python's wave, omit padding at EOF.
+        pos += length + (length & 1)
+
+
+def generated_duration(result: AudioResult) -> float:
+    """Only publish bytes that pass both story timing and signal checks."""
+    data = result.audio
+    try:
+        if result.mime == "audio/wav":
+            duration = _wav_duration(data[:_WAV_HEADER], len(data))
+            _check_wav_chunks(data)
+            check_audio_sane(data)
+            return duration
+        if result.mime != "audio/mpeg":
+            raise SilentOutputError("invalid recording type")
+        if len(data) > _MAX_MP3:
+            raise SilentOutputError("MP3 recording too large")
+        duration = mp3_duration(data, strict=True, check_totals=True)
+        # Headers cannot tell silence from speech. Use the same bounded
+        # decode as the mix, without ever writing a public audio ID.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "take.mp3"
+            path.write_bytes(data)
+            with pcm.decode_mp3(path).open("rb") as stream:
+                check_audio_sane(stream, expected_duration=duration)
+        return duration
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SilentOutputError("could not decode MP3 locally with FFmpeg") from exc
+    except (EOFError, ValueError, wave.Error) as exc:
+        raise SilentOutputError("incomplete or invalid recording") from exc
 
 
 @dataclass(frozen=True)
