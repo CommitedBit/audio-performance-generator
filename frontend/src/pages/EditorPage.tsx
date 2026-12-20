@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom';
 import { currentSession } from '../api/accounts';
 import { pausePlayback } from '../api/accountScope';
+import { choosePosition } from '../api/library';
 import ClipSettings from '../components/ClipSettings';
 import useProjectStore, { timelineLocked } from '../store/useProjectStore';
 import GenerationPanel from '../components/GenerationPanel';
@@ -35,8 +36,10 @@ function StoryEditor() {
   const dirty = server.clean !== project;
   const viewer = server.role === 'viewer';
   const phase = server.placement?.phase;
+  const choice = server.position;
   const sync = phase === 'pending' ? 'Adding to timeline…' : phase === 'retry' ? 'Placement unconfirmed' :
     phase === 'changed' || phase === 'denied' ? 'Reopen project' :
+    choice ? (choice.checking ? 'Checking saved position…' : 'Choose a clip position') :
     saving ? 'Saving…' : dirty ? 'Unsaved edits' : 'Synced to server';
   const role = { owner: 'Owner', editor: 'Editor', viewer: 'Viewer' }[server.role];
 
@@ -69,6 +72,23 @@ function StoryEditor() {
         <button disabled={saving} onClick={close}>Close project</button>
       </div>
       {failure && <p className="error" role="alert">{failure.message}</p>}
+      {choice && (
+        <div className="panel position-choice" role="group" aria-label="Choose a clip position">
+          <div className="spacer">
+            <strong>{choice.label}</strong>
+            <div className="muted">This clip moved twice. Choose where it should start for everyone.</div>
+          </div>
+          <div className="row">
+            <button disabled={choice.checking} onClick={() => void choosePosition(choice, 'saved')}>
+              Keep saved · {choice.saved} s
+            </button>
+            <button disabled={choice.checking} onClick={() => void choosePosition(choice, 'mine')}>
+              Use mine · {choice.mine} s
+            </button>
+          </div>
+          {choice.error && <div className="error" role="alert">{choice.error}</div>}
+        </div>
+      )}
       <Timeline />
       {!timelineLocked(server) && <ClipSettings />}
       {!viewer && <PrivateDrafts key={server.id} />}

@@ -49,6 +49,18 @@ main { padding: 16px; }
 .story-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 16px; }
 .story-heading h1 { margin: 0; font-size: 1.4rem; overflow-wrap: anywhere; }
 .story-heading .small { display: block; margin-top: 4px; }
+.panel.position-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  border-inline-start: 3px solid var(--warn);
+  overflow-wrap: anywhere;
+}
+.position-choice .spacer { flex: 1 1 18rem; }
+.position-choice .row { margin: 0; }
+.position-choice button { font-variant-numeric: tabular-nums; }
+.position-choice .error { flex-basis: 100%; }
 .timeline[data-readonly='true'] .clip { cursor: default; }
 
 .panel {

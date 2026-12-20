@@ -92,6 +92,12 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   A merged reply replaces the clean baseline and replays later local
   edits together. Wait for a held gesture and preserve the entire queue
   on an incompatible reply.
+- A move comparison is a 412 with `X-Story-Conflict: move`. Only offer it
+  after checking the entire history. Never report it as a committed edit.
+  Pause timeline writes until the choice. Verify the compared version
+  again. A fresh move gets a new ID. Keeping the saved start creates no
+  receipt, so retain the original tag for the first queued edit. Otherwise
+  the writer can miss a conflicting value that changed and changed back.
 - On `X-Story-Live: 1`, the open editor follows `/v1/projects/{id}/live`
   through the same proxy. The cursor is the last confirmed story ETag.
   The gateway checks current access and reads in one read-only snapshot

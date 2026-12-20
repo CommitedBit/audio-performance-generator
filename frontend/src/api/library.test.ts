@@ -5,7 +5,7 @@ import { loadClipAudio } from '../hooks/useIndexedAudio';
 import store from '../store/useProjectStore';
 import {
   copyProject, CopyUnconfirmed, createProject, listProjects, openProject, renameProject, saveProject, downloadedIds,
-  placeTake,
+  choosePosition, placeTake,
 } from './library';
 
 const actor = { id: 'owner', name: 'Rae', kind: 'full', admin: false };
@@ -1122,5 +1122,179 @@ it('rejects an unsolicited merge when the gateway advertised strict edits only',
   const headers = new Headers(send.mock.calls[1][1]?.headers);
   expect(headers.has('X-Story-Base')).toBe(false);
   expect(headers.get('If-Match')).toBe(tag(1));
+  expect(store.getState()).toBe(state);
+});
+
+function conflict(start = 14, revision = 3, clip: Fields = {}, other: Fields = {}) {
+  const reply = merged({ duration: 5, start, ...clip }, other, revision);
+  reply.headers.delete('X-Story-Edit-Revision');
+  reply.headers.set('X-Story-Conflict', 'move');
+  return new Response(reply.body, { status: 412, headers: reply.headers });
+}
+
+async function compete() {
+  await merging();
+  store.getState().moveClip('c', 18);
+  store.setState({ playing: true, selectedClipId: 'c' });
+}
+
+it.each(['mine', 'saved'] as const)('chooses the %s position and preserves unrelated queued work', async choice => {
+  await compete();
+  store.getState().updateClip('other', { gain: .6 });
+  const [original, gain] = store.getState().pendingEdits;
+  const second = { start: 28 };
+  send.mockResolvedValueOnce(conflict(14, 3, {}, second));
+  await saveProject(signal());
+  const state = store.getState();
+  const comparison = state.server!.position!;
+  expect(comparison).toMatchObject({ saved: 14, mine: 18, label: 'Call' });
+  expect(state.playing).toBe(false);
+  expect(state.pendingEdits).toEqual([original, gain]);
+  state.moveClip('c', 51);
+  state.updateClip('c', { gain: .1 });
+  expect(store.getState()).toBe(state);
+  send.mockResolvedValueOnce(mergedStory(3, { start: 14, duration: 5 }, second));
+  await choosePosition(comparison, choice);
+  expect(send.mock.calls[2][1]?.method).toBe('GET');
+  const next = store.getState();
+  expect(next.server?.position).toBeUndefined();
+  expect(next.selectedClipId).toBe('c');
+  expect(next.server?.clean.clips[0].start).toBe(14);
+  const start = choice === 'mine' ? 18 : 14;
+  expect(next.project.clips[0]).toMatchObject({ start, duration: 5, offset: 1.25 });
+  expect(next.project.clips[1]).toMatchObject({ gain: .6, ...second });
+  expect(next.pendingEdits.at(-1)).toBe(gain);
+  if (choice === 'mine') {
+    expect(next.pendingEdits[0]).toMatchObject({ before: 14, after: 18, baseRevision: 3 });
+    expect(next.pendingEdits[0].editId).not.toBe(original.editId);
+    send.mockResolvedValueOnce(merged({ start: 18, duration: 5 }, second, 4));
+    await saveProject(signal());
+    expect(checkSubmission(3, 3)).toEqual(next.pendingEdits[0]);
+  }
+  expect(store.getState().pendingEdits).toHaveLength(1);
+  const accepted = merged({ start, duration: 5 }, { ...second, gain: .6 }, choice === 'mine' ? 5 : 4);
+  if (choice === 'saved') accepted.headers.set('X-Story-Base', tag(1));
+  send.mockResolvedValueOnce(accepted);
+  await saveProject(signal());
+  expect(checkSubmission(choice === 'mine' ? 4 : 3, choice === 'mine' ? 4 : 1)).toEqual(gain);
+  expect(store.getState().project).toBe(store.getState().server?.clean);
+  expect(store.getState().pendingEdits).toEqual([]);
+  await choosePosition(comparison, choice);
+  expect(send).toHaveBeenCalledTimes(choice === 'mine' ? 5 : 4);
+});
+
+it('adopts an identical competing position without asking or writing twice', async () => {
+  await compete();
+  send.mockResolvedValueOnce(conflict(18));
+  await saveProject(signal());
+  const state = store.getState();
+  expect(state.server?.position).toBeUndefined();
+  expect(state.project.clips[0]).toMatchObject({ start: 18, duration: 5 });
+  expect(state.project).toBe(state.server?.clean);
+  expect(state.pendingEdits).toHaveLength(0);
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
+it.each(['base', 'id', 'receipt', 'marker', 'role', 'revision', 'offset', 'audio', 'origin', 'left', 'gain', 'other', 'untracked'])(
+  'refuses an unsafe position comparison for %s', async fault => {
+    await compete();
+    if (fault === 'left') store.getState().updateClip('c', { offset: 2 });
+    if (fault === 'gain') store.getState().updateClip('c', { gain: .6 });
+    if (fault === 'other') store.getState().moveClip('other', 54);
+    if (fault === 'untracked') store.getState().addClip('t', 'b', 5);
+    const reply = conflict(fault === 'origin' ? 10 : 14, fault === 'revision' ? 1 : 3,
+      fault === 'offset' ? { offset: 2 } : fault === 'audio' ? { audioId: 'different' } :
+      fault === 'gain' ? { gain: .25 } : fault === 'left' ? { duration: 6 } : {},
+      fault === 'other' ? { start: 31 } : {});
+    if (fault === 'role') reply.headers.set('X-Story-Role', 'viewer');
+    if (fault === 'base') reply.headers.set('X-Story-Base', tag(2));
+    if (fault === 'id') reply.headers.delete('X-Story-Edit-Id');
+    if (fault === 'marker') reply.headers.delete('X-Story-Conflict');
+    if (fault === 'receipt') reply.headers.set('X-Story-Edit-Revision', '3');
+    send.mockResolvedValueOnce(reply);
+    const state = store.getState();
+    await expect(saveProject(signal())).rejects.toThrow();
+    expect(store.getState()).toBe(state);
+  });
+
+it('compares the latest local position after a gesture and keeps a queued gain', async () => {
+  await compete();
+  store.setState({ gesture: Symbol() });
+  send.mockResolvedValueOnce(conflict());
+  const pending = saveProject(signal()).then(() => true, () => false);
+  await new Promise<void>(resolve => setTimeout(resolve, 5));
+  expect(store.getState().server?.position).toBeUndefined();
+  store.getState().moveClip('c', 22);
+  store.getState().updateClip('c', { gain: .5 });
+  store.setState({ gesture: undefined });
+  expect(await pending).toBe(true);
+  const comparison = store.getState().server!.position!;
+  expect(comparison).toMatchObject({ mine: 22, saved: 14 });
+  send.mockResolvedValueOnce(mergedStory(3, { start: 14, duration: 5 }));
+  await choosePosition(comparison, 'saved');
+  expect(store.getState().pendingEdits.map(e => e.kind)).toEqual(['gain']);
+  expect(store.getState().project.clips[0]).toMatchObject({ gain: .5, start: 14, duration: 5 });
+});
+
+it.each(['revoked', 'role', 'changed bytes', 'older', 'digest', 'reopen', 'logout'])(
+  'protects a pending position choice on %s', async fault => {
+    await compete();
+    send.mockResolvedValueOnce(conflict());
+    await saveProject(signal());
+    const { project, pendingEdits, server } = store.getState();
+    const reply = mergedStory(fault === 'older' ? 2 : fault === 'reopen' ? 4 : 3,
+      { start: fault === 'changed bytes' ? 17 : 14, duration: 5 });
+    if (fault === 'digest') reply.headers.set('ETag', tag(3).replaceAll('a', 'b'));
+    if (fault === 'role') reply.headers.set('X-Story-Role', 'viewer');
+    send.mockResolvedValueOnce(fault === 'revoked' ? new Response('', { status: 403 }) : reply);
+    const pending = choosePosition(server!.position!, 'mine');
+    if (fault === 'reopen') store.setState({ server: { ...server!, position: undefined } });
+    if (fault === 'logout') resetAccountScope();
+    const moved = store.getState();
+    await pending;
+    if (fault === 'reopen' || fault === 'logout') expect(store.getState()).toBe(moved);
+    else expect(store.getState().server?.position?.error).toBeTruthy();
+    expect(store.getState().pendingEdits).toBe(pendingEdits);
+    expect(store.getState().project).toBe(project);
+    expect(send).toHaveBeenCalledTimes(3);
+  });
+
+it('retains the first queued edit’s history on a lost reply after adopting a saved position', async () => {
+  await compete();
+  store.getState().updateClip('c', { gain: .7 });
+  const gain = store.getState().pendingEdits[1];
+  send.mockResolvedValueOnce(conflict());
+  await saveProject(signal());
+  send.mockResolvedValueOnce(mergedStory(3, { start: 14, duration: 5 }));
+  await choosePosition(store.getState().server!.position!, 'saved');
+  const state = store.getState();
+  send.mockRejectedValueOnce(new Error('lost'));
+  await expect(saveProject(signal())).rejects.toThrow();
+  expect(checkSubmission(3, 1)).toEqual(gain);
+  // A stale acknowledgement cannot substitute the newer comparison tag.
+  send.mockResolvedValueOnce(merged({ start: 14, duration: 5, gain: .7 }, {}, 4));
+  await expect(saveProject(signal(), { sent: state.project })).rejects.toThrow();
+  expect(checkSubmission(4, 1)).toEqual(gain);
+  expect(store.getState()).toBe(state);
+});
+
+it('keeps the position comparison while a rename or an extra save is attempted', async () => {
+  await compete();
+  send.mockResolvedValueOnce(conflict(14, 2, { duration: 6 }));
+  await saveProject(signal());
+  const state = store.getState();
+  expect(state.server?.position).toMatchObject({ saved: 14, mine: 18 });
+  await expect(renameProject(row, 'Different', signal())).rejects.toThrow(/position/);
+  await saveProject(signal());
+  expect(store.getState()).toBe(state);
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
+it('rejects a position comparison for a different kind of edit', async () => {
+  await merging();
+  store.getState().updateClip('c', { gain: .8 });
+  const state = store.getState();
+  send.mockResolvedValueOnce(conflict());
+  await expect(saveProject(signal())).rejects.toThrow();
   expect(store.getState()).toBe(state);
 });

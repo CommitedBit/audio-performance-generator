@@ -265,6 +265,12 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     The history scan holds the writer while reconstructing revisions.
     Measure long gaps and check history expiry before enabling pruning.
     Older catalogs still support snapshot saves.
+  - When competing moves reach different starts, the second Editor
+    compares the saved start with their latest local one. The comparison
+    and private drafts stay separate. The editor rechecks the version on
+    either choice. Only choosing the local start adds a move. Verify both
+    choices, a third move and a lost reply. The comparison lives in the
+    current tab. Coupled trims and offline resumption remain open.
   - The queue lives in memory. Project requests and completed takes survive
     in catalog 13 and later. Catalog 15 marks unfinished work as interrupted
     on model-service restart when the original worker no longer holds its

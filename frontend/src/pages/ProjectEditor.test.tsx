@@ -1041,3 +1041,84 @@ it('keeps the merge capability after receiving another live revision', async () 
   expect(JSON.parse(String(options.body))).toMatchObject({ kind: 'trimEnd', baseRevision: 2 });
   expect(new Headers(options.headers).get('X-Story-Base')).toBe(tag(2));
 });
+
+async function positionReply(start: number, revision: number, type: 'conflict' | 'read' | 'save') {
+  const doc = await liveStory(1, start).json();
+  doc.project.clips[0].gain = .5;
+  const headers = new Headers({ ETag: tag(revision), 'X-Story-Role': 'editor' });
+  if (type !== 'read') {
+    headers.set('X-Story-Edit-Id', store.getState().pendingEdits[0].editId);
+    headers.set('X-Story-Base', store.getState().server!.etag);
+    if (type === 'conflict') headers.set('X-Story-Conflict', 'move');
+    else headers.set('X-Story-Edit-Revision', String(revision));
+  }
+  return Response.json(doc, { status: type === 'conflict' ? 412 : 200, headers });
+}
+
+async function conflictPanel() {
+  await openForMerge();
+  const reject = suspend();
+  act(() => store.getState().moveClip('c', 18));
+  await act(async () => reject(await positionReply(14, 3, 'conflict')));
+  const panel = host.querySelector('[role="group"][aria-label="Choose a clip position"]');
+  expect(panel?.textContent).toContain('Wave');
+  expect(button('Keep saved · 14 s')).toBeTruthy();
+  expect(button('Use mine · 18 s')).toBeTruthy();
+  expect(button('Retry save')).toBeUndefined();
+  expect(host.querySelector('.left-handle')).toBeNull();
+  expect(request).toHaveBeenCalledTimes(3);
+  expect(store.getState().saving).toBe(false);
+}
+
+it.each(['mine', 'saved'])('rechecks the %s position once and restores live updates after the choice', async choice => {
+  await conflictPanel();
+  const read = suspend();
+  const accept = button(choice === 'mine' ? 'Use mine · 18 s' : 'Keep saved · 14 s');
+  act(() => { accept.click(); accept.click(); });
+  expect(request).toHaveBeenCalledTimes(4);
+  expect(request.mock.calls[3][1]?.method).toBe('GET');
+  expect(accept.disabled).toBe(true);
+  const finish = suspend();
+  await act(async () => read(await positionReply(14, 3, 'read')));
+  if (choice === 'mine') {
+    const first = JSON.parse(String(request.mock.calls[2][1]?.body));
+    const move = JSON.parse(String(request.mock.calls[4][1]?.body));
+    expect(move).toMatchObject({ kind: 'move', before: 14, after: 18, baseRevision: 3 });
+    expect(move.editId).not.toBe(first.editId);
+    suspend();
+    await act(async () => finish(await positionReply(18, 4, 'save')));
+  }
+  expect(host.textContent).toContain('Synced to server');
+  expect(host.textContent).not.toContain('Keep saved');
+  expect(store.getState().project.clips[0]).toMatchObject({ gain: .5, start: choice === 'mine' ? 18 : 14 });
+  expect(request).toHaveBeenCalledTimes(choice === 'mine' ? 6 : 5);
+  checkCursor(choice === 'mine' ? 5 : 4, choice === 'mine' ? 4 : 3);
+});
+
+it('refreshes the position comparison when a third move arrives during the decision', async () => {
+  await conflictPanel();
+  const read = suspend();
+  act(() => button('Keep saved · 14 s').click());
+  const repeat = suspend();
+  await act(async () => read(await positionReply(23, 4, 'read')));
+  expect(request.mock.calls[4][1]?.body).toBe(request.mock.calls[2][1]?.body);
+  await act(async () => repeat(await positionReply(23, 4, 'conflict')));
+  expect(button('Keep saved · 23 s')).toBeTruthy();
+  expect(button('Use mine · 18 s')).toBeTruthy();
+  expect(request).toHaveBeenCalledTimes(5);
+});
+
+it('retries a lost position choice receipt with the exact same edit', async () => {
+  await conflictPanel();
+  request.mockResolvedValueOnce(await positionReply(14, 3, 'read')).mockRejectedValueOnce(new Error('offline'));
+  await act(async () => button('Use mine · 18 s').click());
+  expect(host.textContent).toContain('Retry save');
+  const retry = suspend();
+  act(() => button('Retry save').click());
+  expect(request.mock.calls[5][1]?.body).toBe(request.mock.calls[4][1]?.body);
+  suspend();
+  await act(async () => retry(await positionReply(18, 4, 'save')));
+  expect(host.textContent).toContain('Synced to server');
+  expect(store.getState().project.clips[0].start).toBe(18);
+  checkCursor(6, 4);
+});

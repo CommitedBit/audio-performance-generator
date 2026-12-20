@@ -723,9 +723,9 @@ The editor saves automatically, even if you visit Projects while a save
 is running. New edits made during a save go into the next update. Wait
 for **Synced to server** before closing the tab or signing out.
 If **Unsaved edits** appears, keep the tab open. **Retry save** checks
-whether the last update arrived before sending more changes. When
-changes conflict, the editor keeps your edits in this tab and
-stops saving. Review your changes before reopening the story. Confirming
+whether the last update arrived before sending more changes. If a
+change needs review, the editor keeps your edits in this tab and
+pauses saving the timeline. Review your changes before reopening the story. Confirming
 a reopen discards unsaved edits. A save already sent may still finish.
 
 With catalog 16, moving a clip and shortening its end produce two
@@ -761,11 +761,20 @@ moves a six-second clip to 14 seconds while the other shortens it by
 one second, both see a five-second clip at 14 seconds. Its source
 offset stays the same. It works in either order.
 
+If you both move the same clip, the Editor whose move arrives second
+can choose where the clip starts for everyone. For example, if the
+other Editor saved 14 seconds and you chose 18, select **Keep saved ·
+14 s** or **Use mine · 18 s**. The editor checks the saved version
+again before applying your choice. If another move arrived, compare
+the new positions before deciding. Matching positions need no choice.
+Independent edits such as a gain adjustment stay in the project.
+Wait for **Synced to server** before closing this tab.
+
 Different controls such as gain and fade-in can save together. Two
-moves of the same clip, two adjustments to the same control or a
-concurrent left trim on that clip still require review. A rename,
-whole-project save or insertion between edits can also interrupt
-the save. Check for **Unsaved edits** before leaving the tab.
+adjustments to the same control, a move back to the original start or
+a concurrent left trim on that clip can still interrupt a save. The
+same applies to a rename, whole-project save or insertion between
+edits. Check for **Unsaved edits** before leaving the tab.
 
 **Reconnecting to live updates** means the last confirmed version is
 still on screen. Keep the tab open. The editor checks again automatically.
@@ -1044,6 +1053,12 @@ caller has a one-second personal recording registered as `take_1`.
   Keep the original request and tag for retries. Check the echoed base,
   edit ID, committed revision, current document and current ETag. A retry
   can return the original receipt with a later document.
+- A verified competing move returns 412 with `X-Story-Conflict: move`,
+  the current document, ETag, role, original base and edit ID. It writes
+  nothing and omits `X-Story-Edit-Revision`. Check the version again before
+  choosing. Keeping the saved start needs no write. Choosing another start
+  sends one new move with a fresh ID against the compared version.
+  Other 412 responses leave changes pending for review.
 - `PUT /v1/projects/{project_id}` replaces the document for an Owner or
   Editor. Send the exact current tag in `If-Match` and keep the ID unchanged.
   Only the Owner can change the project name. Keep the returned tag for the
