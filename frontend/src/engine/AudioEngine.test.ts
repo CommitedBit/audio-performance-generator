@@ -24,8 +24,12 @@ class FakeNode {
 }
 
 class FakeParam {
+  // A source can start one frame before the first scheduled gain takes effect.
+  value = 1;
+  beforeFirstEvent?: number;
   events: [string, number, number][] = [];
   setValueAtTime(value: number, time: number) {
+    if (!this.events.length) this.beforeFirstEvent = this.value;
     this.events.push(['set', value, time]);
   }
   linearRampToValueAtTime(value: number, time: number) {
@@ -234,6 +238,28 @@ describe('play', () => {
     expect(a.started).toMatchObject({ when: t0, offset: 1, duration: 2 });
     expect(b.started).toMatchObject({ when: t0 + 1, offset: 3, duration: 4 });
     engine.stop();
+  });
+
+  it.each([
+    ['muted', { gain: 0 }, 0],
+    ['fading in', { gain: 0.875, fadeIn: 0.05, fadeOut: 0.125 }, 0],
+    ['steady', { gain: 0.375 }, 0.375],
+    ['fading out', { gain: 0.625, fadeOut: 0.075 }, 0.625],
+    ['default', {}, 1],
+  ] as const)('initializes the %s trim before the first gain event on play and replay', async (_, levels, expected) => {
+    const engine = new AudioEngine(tenSeconds);
+    const trimmed = clip({ start: 0.45, offset: 0.1, duration: 0.5, ...levels });
+    for (let i = 0; i < 2; i++) {
+      const done = engine.play([trimmed]);
+      await settle();
+      const source = ctx().sources[i];
+      expect(source.started).toMatchObject({ when: 0.55, offset: 0.1, duration: 0.5 });
+      const { gain } = source.outputs[0] as FakeGain;
+      expect(gain.beforeFirstEvent).toBe(expected);
+      expect(gain.events[0]).toEqual(['set', expected, 0.55]);
+      finishAll();
+      await done;
+    }
   });
 
   it("sends each clip through its own GainNode carrying the clip's gain and fades", async () => {
