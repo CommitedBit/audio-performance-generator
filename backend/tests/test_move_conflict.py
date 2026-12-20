@@ -13,10 +13,10 @@ from app import catalog
 CHOICE = "X-Story-Conflict"
 
 
-def conflict(s, tag, edit, actor="editor"):
+def conflict(s, tag, edit, actor="editor", *, kind="move"):
     before = s.path.read_bytes()
     response = submit(s, {BASE: tag}, edit, actor)
-    assert response.status_code == 412 and response.headers.get(CHOICE) == "move"
+    assert response.status_code == 412 and response.headers.get(CHOICE) == kind
     assert response.headers["X-Story-Edit-Id"] == edit["editId"]
     assert response.headers[BASE] == tag
     assert "X-Story-Edit-Revision" not in response.headers
@@ -100,7 +100,7 @@ def test_only_valid_opted_in_competitors_can_receive_the_timeline(studio):
     ordinary(s, '"1-' + "0"*64 + '"', proposed)
     for changed in ({"before": 14}, {"before": 13}, {"baseRevision": 2}, {"clipId": "missing"}):
         ordinary(s, tag, dict(proposed, **changed))
-    ordinary(s, tag, gesture("trimStart", 0.125, 0.25))
+    conflict(s, tag, gesture("trimStart", 0.125, 0.25), kind="timing")
     ordinary(s, first.headers["etag"], proposed)
     with catalog.connect(s.path) as db:
         db.execute("UPDATE memberships SET role='viewer' WHERE account_id=?", (s.ids["editor"],))
@@ -115,6 +115,8 @@ def test_a_move_alone_is_insufficient_for_a_decision(studio, later):
     latest = first.headers["etag"]
     if later == "left":
         send(s, latest, gesture("trimStart", 0.125, 0.375, baseRevision=2), "owner")
+        conflict(s, tag, gesture("move", 0.25, 18), kind="timing")
+        return
     elif later == "back":
         send(s, latest, gesture("move", 14, 0.25, baseRevision=2), "owner")
     elif later == "overwrite":

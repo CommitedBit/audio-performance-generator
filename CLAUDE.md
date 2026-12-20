@@ -98,6 +98,13 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   again. A fresh move gets a new ID. Keeping the saved start creates no
   receipt, so retain the original tag for the first queued edit. Otherwise
   the writer can miss a conflicting value that changed and changed back.
+- A left trim moves start, offset and duration together. Only the
+  `edges` comparison proves one opposing trim. Check that both handles
+  still fit before combining. Never clamp crossing cuts into a new
+  selection. The `timing` edit carries both complete placements and
+  changes all three values in one receipt. Replay any earlier history
+  needed by merged timing receipts, including changes before the new
+  request's base. Keep display rounding out of saved seconds.
 - On `X-Story-Live: 1`, the open editor follows `/v1/projects/{id}/live`
   through the same proxy. The cursor is the last confirmed story ETag.
   The gateway checks current access and reads in one read-only snapshot

@@ -4,20 +4,33 @@ import type { Clip } from '../types/timeline';
 
 type Kind = 'move' | 'trimStart' | 'trimEnd' | 'gain' | 'fadeIn' | 'fadeOut';
 
+export type ClipTiming = Readonly<Pick<Clip, 'start' | 'offset' | 'duration'>>;
+
 export type TimelineEdit = Readonly<{
   editId: string;
   projectId: string;
   clipId: string;
   baseRevision: number;
-  kind: Kind;
-  before: number;
-  after: number;
-}>;
+} & ({ kind: Kind; before: number; after: number } |
+     { kind: 'timing'; before: ClipTiming; after: ClipTiming })>;
+
+export function changesTiming(edit: TimelineEdit) {
+  return edit.kind === 'move' || edit.kind === 'trimStart' || edit.kind === 'trimEnd' || edit.kind === 'timing';
+}
+
+export function timingOf({ start, offset, duration }: ClipTiming): ClipTiming {
+  return { start, offset, duration };
+}
+
+export function sameTiming(a: ClipTiming, b: ClipTiming) {
+  return a.start === b.start && a.offset === b.offset && a.duration === b.duration;
+}
 
 /** The stored offset survives a round trip. The original pointer delta
  * can differ by a rounding bit, which would poison the next before value. */
 export function applyEdit(clip: Clip, edit: TimelineEdit): Clip {
   const { kind, after } = edit;
+  if (kind === 'timing') return { ...clip, ...after };
   if (kind === 'trimStart') {
     const delta = after - clip.offset;
     const minimum = Math.min(MIN_CLIP_SECONDS, clip.duration);
@@ -26,6 +39,28 @@ export function applyEdit(clip: Clip, edit: TimelineEdit): Clip {
   }
   const field = kind === 'move' ? 'start' : kind === 'trimEnd' ? 'duration' : kind;
   return { ...clip, [field]: after };
+}
+
+/** Only combine when the gateway proved one opposing handle and the
+ * returned geometry matches it. A right trim fixes the source end,
+ * so subtract the left handle's displacement from its duration. */
+export function combineEdges(base: Clip, local: TimelineEdit, remote: Clip): ClipTiming | undefined {
+  const mine = applyEdit(base, local);
+  const left = local.kind === 'trimStart' ? mine : remote;
+  const right = local.kind === 'trimEnd' ? mine : remote;
+  const delta = left.offset - base.offset;
+  const minimum = Math.min(MIN_CLIP_SECONDS, base.duration);
+  if ((local.kind !== 'trimStart' && local.kind !== 'trimEnd') ||
+      delta === 0 || left.offset < base.offset - Math.min(base.start, base.offset) ||
+      left.offset > base.offset + (base.duration - minimum) ||
+      left.start !== Math.max(0, base.start + delta) || left.duration !== Math.max(minimum, base.duration - delta) ||
+      right.start !== base.start || right.offset !== base.offset ||
+      right.duration === base.duration || right.duration < minimum) {
+    throw new Error('The saved trim could not be verified. Check the timeline before retrying.');
+  }
+  // Clamping crossed handles to the minimum would silently undo one cut.
+  if (delta > right.duration - minimum) return;
+  return { start: left.start, offset: left.offset, duration: Math.max(minimum, right.duration - delta) };
 }
 
 /** Capture values after clamping, before the save can start. Keep local
@@ -55,21 +90,22 @@ export function describeEdits(projectId: string, baseRevision: number, clip: Cli
  * The caller compares this projection against the full server document.
  * A left handle changes start, offset and duration together. */
 export function compatibleChanges(expected: Clip[], received: Clip[], pending: readonly TimelineEdit[]): Clip[] {
-  const local = new Map<string, Set<Kind>>();
+  const local = new Map<string, Set<TimelineEdit['kind']>>();
   for (const { clipId, kind } of pending) {
-    const kinds = local.get(clipId) ?? new Set<Kind>();
+    const kinds = local.get(clipId) ?? new Set<TimelineEdit['kind']>();
     kinds.add(kind);
     local.set(clipId, kinds);
   }
   return expected.map((clip, i) => {
     const remote = received[i];
     const kinds = local.get(clip.id);
-    if (!remote || kinds?.has('trimStart')) return clip;
+    if (!remote) return clip;
+    const coupled = kinds?.has('trimStart') || kinds?.has('timing');
     return {
       ...clip,
-      start: kinds?.has('move') ? clip.start : remote.start,
-      duration: kinds?.has('trimEnd') ? clip.duration : remote.duration,
-      offset: kinds ? clip.offset : remote.offset,
+      start: coupled || kinds?.has('move') ? clip.start : remote.start,
+      duration: coupled || kinds?.has('trimEnd') ? clip.duration : remote.duration,
+      offset: coupled || kinds?.has('move') || kinds?.has('trimEnd') ? clip.offset : remote.offset,
       gain: kinds?.has('gain') ? clip.gain : remote.gain,
       fadeIn: kinds?.has('fadeIn') ? clip.fadeIn : remote.fadeIn,
       fadeOut: kinds?.has('fadeOut') ? clip.fadeOut : remote.fadeOut,

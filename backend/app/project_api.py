@@ -169,13 +169,13 @@ def _command(
                     raw, tag, committed = story_documents.commit_edit(
                         db, actor, project_id, fields, bases or match, merge=bool(bases),
                     )
-                except story_documents.MoveConflict:
+                except story_documents.TimingConflict as conflict:
                     # Read the exact snapshot we just verified, before releasing
                     # the transaction. This is a choice, never an edit receipt.
                     raw, tag = story_documents.open_story(db, actor, project_id)
                     role = roles.require(db, actor, project_id, "editTimeline")
                     return Response(raw, status_code=412, media_type="application/json", headers={
-                        **headers, "ETag": tag, "X-Story-Role": role, "X-Story-Conflict": "move",
+                        **headers, "ETag": tag, "X-Story-Role": role, "X-Story-Conflict": conflict.kind,
                         "X-Story-Base": bases[0], "X-Story-Edit-Id": fields["editId"],
                     })
                 if bases:

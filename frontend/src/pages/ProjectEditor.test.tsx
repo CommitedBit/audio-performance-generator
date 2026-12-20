@@ -1122,3 +1122,95 @@ it('retries a lost position choice receipt with the exact same edit', async () =
   expect(store.getState().project.clips[0].start).toBe(18);
   checkCursor(6, 4);
 });
+
+async function cutReply(start: number, duration: number, type: 'read' | 'conflict' | 'saved', revision: number) {
+  const doc = await liveStory(1, start).json();
+  Object.assign(doc.project.clips[0], { duration, offset: start, gain: .75 });
+  const headers = new Headers({ ETag: tag(revision), 'X-Story-Role': 'editor' });
+  if (type !== 'read') {
+    headers.set('X-Story-Edit-Id', store.getState().pendingEdits[0].editId);
+    headers.set('X-Story-Base', store.getState().server!.etag);
+    if (type === 'conflict') headers.set('X-Story-Conflict', 'edges');
+    else headers.set('X-Story-Edit-Revision', String(revision));
+  }
+  return Response.json(doc, { status: type === 'conflict' ? 412 : 200, headers });
+}
+
+it.each(['Keep saved', 'Use mine'])('offers two complete timing options on crossing cuts and applies %s once', async action => {
+  await openForMerge();
+  const second = suspend();
+  act(() => store.getState().updateClip('c', { start: .75, offset: .75, duration: .25 }));
+  await act(async () => second(await cutReply(0, .5, 'conflict', 3)));
+  const choices = host.querySelectorAll('[role="group"][aria-label="Choose clip timing"] .timing-option');
+  expect(choices.length).toBe(2);
+  for (const [index, entry] of [...choices].entries()) {
+    expect([...entry.querySelectorAll('dt')].map(e => e.textContent)).toEqual(['Start', 'Source offset', 'Duration']);
+    expect([...entry.querySelectorAll('dd')].map(e => e.textContent)).toEqual(
+      index ? ['0.75 s', '0.75 s', '0.25 s'] : ['0 s', '0 s', '0.5 s']);
+  }
+  expect(host.textContent).toContain('Wave');
+  expect(button('Retry save')).toBeUndefined();
+  expect(store.getState().saving).toBe(false);
+  const get = suspend();
+  const selected = button(action);
+  act(() => { selected.click(); selected.click(); });
+  expect(selected.disabled).toBe(true);
+  expect(request.mock.calls[3][1]?.method).toBe('GET');
+  const next = suspend();
+  await act(async () => get(await cutReply(0, .5, 'read', 3)));
+  if (action === 'Use mine') {
+    const body = JSON.parse(String(request.mock.calls[4][1]?.body));
+    expect(body).toMatchObject({ kind: 'timing', baseRevision: 3,
+      before: { start: 0, offset: 0, duration: .5 }, after: { start: .75, offset: .75, duration: .25 } });
+    suspend();
+    await act(async () => next(await cutReply(.75, .25, 'saved', 4)));
+    checkCursor(5, 4);
+  } else checkCursor(4, 3);
+  expect(host.textContent).toContain('Synced to server');
+  expect(host.querySelector('.timing-option')).toBeNull();
+  expect(store.getState().project.clips[0].gain).toBe(.75);
+});
+
+it('submits an unambiguous timing combination automatically without a dialog', async () => {
+  await openForMerge();
+  const reject = suspend();
+  act(() => store.getState().updateClip('c', { duration: .75 }));
+  const confirm = suspend();
+  await act(async () => reject(await cutReply(.25, .75, 'conflict', 3)));
+  expect(host.querySelector('.timing-option')).toBeNull();
+  expect(request.mock.calls[3][1]?.method).toBe('POST');
+  const body = JSON.parse(String(request.mock.calls[3][1]?.body));
+  expect(body).toMatchObject({ kind: 'timing', baseRevision: 3,
+    before: { start: .25, offset: .25, duration: .75 }, after: { start: .25, offset: .25, duration: .5 } });
+  suspend();
+  await act(async () => confirm(await cutReply(.25, .5, 'saved', 4)));
+  expect(host.textContent).toContain('Synced to server');
+  expect(store.getState().pendingEdits).toHaveLength(0);
+  checkCursor(4, 4);
+});
+
+it('formats timing values for reading without rounding the decision sent to the server', async () => {
+  await openForMerge();
+  const reject = suspend();
+  act(() => store.getState().updateClip('c', { start: .56, offset: .56, duration: 1 - .56 }));
+  await act(async () => reject(await cutReply(0, .25, 'conflict', 3)));
+  const values = host.querySelectorAll('.timing-option dd');
+  expect(values[5].textContent).toBe('0.44 s');
+  request.mockResolvedValueOnce(await cutReply(0, .25, 'read', 3));
+  suspend();
+  await act(async () => button('Use mine').click());
+  const body = JSON.parse(String(request.mock.calls[4][1]?.body));
+  expect(body.after.duration).toBe(1 - .56);
+});
+
+it('keeps distinct timing options visible below one microsecond', async () => {
+  await openForMerge();
+  const reject = suspend();
+  act(() => store.getState().updateClip('c', { duration: .50000001 }));
+  const reply = await cutReply(0, .5, 'conflict', 3);
+  reply.headers.set('X-Story-Conflict', 'timing');
+  await act(async () => reject(reply));
+  const values = host.querySelectorAll('.timing-option dd');
+  expect(values[2].textContent).toBe('0.5 s');
+  expect(values[5].textContent).toBe('0.50000001 s');
+});

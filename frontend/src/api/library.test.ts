@@ -844,6 +844,7 @@ it('uses the stored left handle offset to reconstruct duration and start for a q
   store.getState().updateClip('c', { start: 2.1, offset: .2 + .1, duration: .8 - .1 });
   store.getState().moveClip('c', 6);
   const [trim, move] = store.getState().pendingEdits;
+  if (trim.kind !== 'trimStart') throw new Error('Expected a left trim');
   const duration = .8 - (trim.after - trim.before);
   send.mockResolvedValueOnce(receipt(trim.editId, { start: 2.1, offset: .2 + .1, duration }));
   await saveProject(signal());
@@ -1051,7 +1052,9 @@ it.each(Object.entries(gestures))('checks the merged snapshot for every partner 
       store.getState().updateClip('c', patch);
       const before = store.getState();
       const unrelated = peer === 'trimStart' ? { ...change, start: 25.5 } : change;
-      const conflict = same && (kind === peer || kind === 'trimStart' || peer === 'trimStart');
+      const timing = ['move', 'trimStart', 'trimEnd'];
+      const conflict = same && (kind === peer || (kind === 'trimStart' && timing.includes(peer)) ||
+        (peer === 'trimStart' && timing.includes(kind)));
       const delta: Fields = { ...change };
       // A competing change must differ from our requested value.
       if (same && kind === peer) {
@@ -1297,4 +1300,180 @@ it('rejects a position comparison for a different kind of edit', async () => {
   send.mockResolvedValueOnce(conflict());
   await expect(saveProject(signal())).rejects.toThrow();
   expect(store.getState()).toBe(state);
+});
+
+const uncut = { start: 10, offset: 1.25, duration: 6 };
+const left = (delta: number) => ({ start: 10 + delta, offset: 1.25 + delta, duration: 6 - delta });
+const right = (duration: number) => ({ ...uncut, duration });
+const moved = { ...uncut, start: 14 };
+
+function timingReply(kind: string, timing: Fields, revision = 3, second: Fields = {}) {
+  const reply = conflict(timing.start, revision, { ...timing, gain: .7 }, second);
+  reply.headers.set('X-Story-Conflict', kind);
+  return reply;
+}
+
+const collisions = [
+  ['left against move', left(1), moved, 'timing'],
+  ['move against left', moved, left(1), 'timing'],
+  ['two left cuts', left(1), left(2), 'timing'],
+  ['two right cuts', right(4), right(3), 'timing'],
+  ['crossing from left', left(4), right(3), 'edges'],
+  ['crossing from right', right(3), left(4), 'edges'],
+  ['touching handles', left(3), right(3), 'edges'],
+  ['less than the minimum', right(3.05), left(3), 'edges'],
+  ['ambiguous history', left(1), right(5), 'timing'],
+] as const;
+
+it.each(collisions)('compares both complete timing choices for %s', async (_, mine, saved, marker) => {
+  for (const use of ['saved', 'mine'] as const) {
+    store.setState(store.getInitialState(), true);
+    await merging();
+    store.getState().updateClip('c', mine);
+    store.getState().updateClip('other', { gain: .5 });
+    const [original, later] = store.getState().pendingEdits;
+    const remote = { ...saved, gain: .7 };
+    send.mockResolvedValueOnce(timingReply(marker, saved));
+    await saveProject(signal());
+    const choice = store.getState().server!.position!;
+    expect(choice).toMatchObject({ timing: true, label: 'Call', mine, saved });
+    expect(store.getState().pendingEdits).toEqual([original, later]);
+    expect(store.getState().project.clips[0]).toMatchObject(mine);
+    send.mockResolvedValueOnce(mergedStory(3, remote));
+    await choosePosition(choice, use);
+    const state = store.getState();
+    expect(state.server?.position).toBeUndefined();
+    expect(state.server?.clean.clips[0]).toMatchObject(remote);
+    expect(state.project.clips[0]).toMatchObject({ ...firstClip, gain: .7, ...(use === 'mine' ? mine : saved) });
+    expect(state.pendingEdits.at(-1)).toBe(later);
+    if (use === 'saved') {
+      expect(state.pendingEdits).toHaveLength(1);
+    } else {
+      const chosen = state.pendingEdits[0];
+      expect(chosen).toEqual({ ...original, editId: expect.any(String), baseRevision: 3,
+        kind: 'timing', before: saved, after: mine });
+      expect(chosen.editId).not.toBe(original.editId);
+      send.mockResolvedValueOnce(merged({ ...mine, gain: .7 }, {}, 4));
+      await saveProject(signal());
+      expect(checkSubmission(send.mock.calls.length - 1, 3)).toEqual(chosen);
+      expect(store.getState().pendingEdits).toEqual([later]);
+    }
+  }
+});
+
+it.each([
+  ['shorten both', left(1), right(5), 4],
+  ['shorten in reverse', right(5), left(1), 4],
+  ['extend both', left(-1), right(7), 8],
+  ['extend in reverse', right(7), left(-1), 8],
+  ['minimum', left(3), right(3.1), 3.1 - 3],
+] as const)('automatically keeps both timing boundaries to %s', async (_, mine, saved, duration) => {
+  await merging();
+  store.getState().updateClip('c', mine);
+  const [first] = store.getState().pendingEdits;
+  send.mockResolvedValueOnce(timingReply('edges', saved));
+  await saveProject(signal());
+  const state = store.getState();
+  const joint = { ...(mine.offset === uncut.offset ? saved : mine), duration };
+  expect(state.server?.position).toBeUndefined();
+  expect(state.server?.clean.clips[0]).toMatchObject(saved);
+  expect(state.project.clips[0]).toMatchObject({ ...joint, gain: .7 });
+  expect(state.pendingEdits).toEqual([{ ...first, kind: 'timing', baseRevision: 3,
+    before: saved, after: joint, editId: expect.any(String) }]);
+  expect(state.pendingEdits[0].editId).not.toBe(first.editId);
+  send.mockRejectedValueOnce(new Error('lost reply'));
+  await expect(saveProject(signal())).rejects.toThrow();
+  send.mockResolvedValueOnce(merged({ ...joint, gain: .7 }, {}, 4));
+  await saveProject(signal(), { sent: state.project });
+  expect(checkSubmission(2, 3)).toEqual(checkSubmission(3, 3));
+  expect(store.getState().project).toBe(store.getState().server?.clean);
+});
+
+it.each([left(1), right(3)])('adopts matching timing targets without a duplicate edit', async timing => {
+  await merging();
+  store.getState().updateClip('c', timing);
+  send.mockResolvedValueOnce(timingReply('timing', timing));
+  await saveProject(signal());
+  const state = store.getState();
+  expect(state.server?.position).toBeUndefined();
+  expect(state.project).toBe(state.server?.clean);
+  expect(state.pendingEdits).toEqual([]);
+  expect(state.project.clips[0]).toMatchObject({ ...timing, gain: .7 });
+});
+
+it.each(['same edge', 'moved', 'wrong left', 'gain', 'unchanged', 'audio', 'other', 'id', 'echo', 'digest', 'role'])(
+  'refuses an unverified timing comparison for %s', async fault => {
+    await merging();
+    store.getState().updateClip('c', fault === 'gain' ? { gain: .25 } :
+      fault === 'wrong left' ? right(4) : left(1));
+    const saved = fault === 'same edge' ? left(2) : fault === 'moved' ? { ...moved, duration: 5 } :
+      fault === 'wrong left' ? { ...left(1), start: 13 } : fault === 'unchanged' ? uncut :
+      fault === 'audio' ? { ...right(5), audioId: 'replacement' } : right(5);
+    const reply = timingReply(fault === 'unchanged' ? 'timing' : 'edges', saved, 2,
+      fault === 'other' ? { label: 'Replaced' } : {});
+    if (fault === 'id') reply.headers.set('X-Story-Edit-Id', 'unused');
+    if (fault === 'echo') reply.headers.delete('X-Story-Base');
+    if (fault === 'digest') reply.headers.set('ETag', 'bad');
+    if (fault === 'role') reply.headers.set('X-Story-Role', 'viewer');
+    const state = store.getState();
+    send.mockResolvedValueOnce(reply);
+    await expect(saveProject(signal())).rejects.toThrow();
+    expect(store.getState()).toBe(state);
+  });
+
+it('preserves a subsequent local move when comparing timing instead of combining unseen changes', async () => {
+  await merging();
+  store.getState().updateClip('c', left(1));
+  const mine = { ...left(1), start: 23 };
+  store.getState().moveClip('c', mine.start);
+  send.mockResolvedValueOnce(timingReply('edges', right(5)));
+  await saveProject(signal());
+  const choice = store.getState().server!.position!;
+  expect(choice).toMatchObject({ timing: true, mine, saved: right(5) });
+  send.mockResolvedValueOnce(mergedStory(3, { ...right(5), gain: .7 }));
+  await choosePosition(choice, 'mine');
+  expect(store.getState().pendingEdits).toMatchObject([{ kind: 'timing', after: mine }]);
+});
+
+it('keeps an independent move when resolving timing after two right cuts', async () => {
+  await merging();
+  store.getState().updateClip('c', right(3));
+  const saved = { ...right(4), start: 14 };
+  send.mockResolvedValueOnce(timingReply('timing', saved));
+  await saveProject(signal());
+  const choice = store.getState().server!.position!;
+  const mine = { ...right(3), start: 14 };
+  expect(choice).toMatchObject({ timing: true, saved, mine });
+  send.mockResolvedValueOnce(mergedStory(3, { ...saved, gain: .7 }));
+  await choosePosition(choice, 'mine');
+  expect(store.getState().pendingEdits).toMatchObject([{ kind: 'timing', before: saved, after: mine }]);
+});
+
+it('checks a new timing conflict before replacing an unconfirmed combination', async () => {
+  await merging();
+  store.getState().updateClip('c', left(1));
+  send.mockResolvedValueOnce(timingReply('edges', right(5)));
+  await saveProject(signal());
+  const joint = { ...left(1), duration: 4 };
+  const next = { ...right(5), start: 15 };
+  send.mockResolvedValueOnce(timingReply('timing', next, 4));
+  await saveProject(signal());
+  const choice = store.getState().server!.position!;
+  expect(choice).toMatchObject({ mine: joint, saved: next, timing: true });
+  send.mockResolvedValueOnce(mergedStory(4, { ...next, gain: .7 }));
+  await choosePosition(choice, 'saved');
+  expect(store.getState().project.clips[0]).toMatchObject(next);
+  expect(store.getState().pendingEdits).toHaveLength(0);
+});
+
+it('keeps a gain changed while the combined timing was being submitted', async () => {
+  await merging();
+  store.getState().updateClip('c', left(1));
+  send.mockResolvedValueOnce(timingReply('edges', right(5)));
+  await saveProject(signal());
+  const joint = { ...left(1), duration: 4, gain: .3 };
+  send.mockResolvedValueOnce(merged(joint, {}, 5));
+  await saveProject(signal());
+  expect(store.getState().project.clips[0]).toMatchObject(joint);
+  expect(store.getState().project).toBe(store.getState().server?.clean);
 });

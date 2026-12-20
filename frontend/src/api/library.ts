@@ -4,7 +4,9 @@ import { accountSignal, pausePlayback } from './accountScope';
 import { newId } from '../lib/id';
 import { RecordingError } from '../engine/ClipAudioError';
 import store, { timelineLocked, type Placement, type PositionChoice, type ProjectState } from '../store/useProjectStore';
-import { applyEdit, compatibleChanges, type TimelineEdit } from '../store/timelineEdits';
+import {
+  applyEdit, changesTiming, combineEdges, compatibleChanges, sameTiming, timingOf, type TimelineEdit,
+} from '../store/timelineEdits';
 import type { Take } from './privateTakes';
 import { draftEditNumber, hasPendingDrafts } from '../store/useDrafts';
 import type { Project as Timeline, Track, Clip } from '../types/timeline';
@@ -61,7 +63,9 @@ async function request(
   signal.throwIfAborted();
   const response = await accountRequest(path, method, body ? JSON.stringify(body) : undefined,
     signal, actor.id, { ifMatch, projectId, editBase }).catch(() => { throw new Error('Could not reach Projects. Try again.'); });
-  const comparison = response.status === 412 && !!editBase && response.headers.get('X-Story-Conflict') === 'move';
+  const marker = response.headers.get('X-Story-Conflict');
+  const comparison = response.status === 412 && !!editBase &&
+    (marker === 'move' || marker === 'timing' || marker === 'edges');
   if (response.status === 409 || (response.status === 412 && !comparison)) changed();
   if (response.status === 401 || response.status === 403) throw new Error('Check your access to this project.');
   if (!response.ok && method === 'PUT') throw new Error('Save unconfirmed. Use Retry save to check the server and try again.');
@@ -361,12 +365,16 @@ function replay(project: Timeline, edits: readonly TimelineEdit[]): Timeline {
 const queuedBases = new WeakMap<TimelineEdit, string>();
 
 function applyPosition(server: NonNullable<ProjectState['server']>, choice: PositionChoice, useMine: boolean) {
-  const { snapshot, etag, revision, clipId, saved, mine } = choice;
+  const { snapshot, etag, revision, clipId } = choice;
   const { project, pendingEdits } = store.getState();
-  // Only the disputed moves are superseded.
-  const queue = pendingEdits.filter(e => e.clipId !== clipId || e.kind !== 'move');
+  // Keep controls and other clips in their original order. A timing
+  // comparison covers the entire displayed cut, including queued trims.
+  const queue = pendingEdits.filter(e => e.clipId !== clipId || !(choice.timing ? changesTiming(e) : e.kind === 'move'));
   if (useMine) {
-    queue.unshift({ ...pendingEdits[0], editId: newId(), baseRevision: revision, before: saved, after: mine });
+    const key = { projectId: server.id, clipId, editId: newId(), baseRevision: revision };
+    queue.unshift(choice.timing
+      ? { ...key, kind: 'timing', before: choice.saved, after: choice.mine }
+      : { ...key, kind: 'move', before: choice.saved, after: choice.mine });
   } else if (queue.length) {
     queuedBases.set(queue[0], queuedBases.get(pendingEdits[0]) ?? server.etag);
   }
@@ -381,7 +389,7 @@ export async function choosePosition(choice: PositionChoice, use: 'mine' | 'save
   const { server, project } = store.getState();
   if (!server || server.position !== choice || choice.checking || server.accountId !== account().id) return;
   const scope = accountSignal();
-  // Claim before the read. Even a double click can only authorize one move.
+  // Claim before the read. Even a double click can only authorize one change.
   const checking = { ...server, position: { ...choice, checking: true, error: undefined } };
   store.setState({ server: checking });
   const active = () => !scope.aborted && store.getState().server === checking && store.getState().project === project;
@@ -401,29 +409,50 @@ export async function choosePosition(choice: PositionChoice, use: 'mine' | 'save
     applyPosition(checking, choice, use === 'mine');
   } catch {
     if (active()) store.setState({ server: { ...server, position: { ...choice,
-      error: 'Could not confirm the saved position. Check your connection and editing access, then choose again.' } } });
+      error: 'Could not confirm the saved clip. Check your connection and editing access, then choose again.' } } });
   }
 }
 
-function comparePosition(state: ProjectState, snapshot: Timeline, next: ReturnType<typeof version>) {
+function comparePosition(state: ProjectState, snapshot: Timeline, next: ReturnType<typeof version>, marker: string) {
   const { server, project, pendingEdits } = state;
   const edit = pendingEdits[0];
-  if (!server || edit.kind !== 'move') changed();
+  if (!server || !changesTiming(edit)) changed();
   const { clipId } = edit;
+  const clean = server.clean;
+  const base = clean.clips.find(c => c.id === clipId);
   const local = project.clips.find(c => c.id === clipId);
   const remote = snapshot.clips.find(c => c.id === clipId);
-  if (!local || !remote || remote.start === edit.before ||
-    pendingEdits.some(e => e.clipId === clipId && e.kind === 'trimStart')) changed();
-  // Allow only the competing start and changes independent of the queue.
-  // In particular, keep the original source, offset and all clip identities.
-  const clean = server.clean;
+  if (!base || !local || !remote || sameTiming(base, remote)) changed();
+  const positionOnly = marker === 'move';
+  if (positionOnly && (edit.kind !== 'move' || remote.start === edit.before ||
+    pendingEdits.some(e => e.clipId === clipId && e.kind === 'trimStart'))) changed();
+  // Validate every field outside the dispute, including the recording.
+  const disputed = positionOnly ? { start: remote.start } : timingOf(remote);
   const allowed = compatibleChanges(clean.clips, snapshot.clips, pendingEdits)
-    .map(c => c.id === clipId ? { ...c, start: remote.start } : c);
+    .map(c => c.id === clipId ? { ...c, ...disputed } : c);
   if (!sameTimeline(snapshot, { ...clean, clips: allowed }) ||
       !sameTimeline(project, replay(clean, pendingEdits))) changed();
-  const choice = { clipId, label: local.label || 'Untitled clip', mine: local.start, saved: remote.start,
+  const details = { clipId, label: local.label || 'Untitled clip',
     etag: next.etag, revision: next.revision, snapshot };
-  if (choice.mine === choice.saved) return applyPosition(server, choice, false);
+  // Two end trims can disagree about duration after a separate move.
+  // Neither right handle has authority to put the clip back where it was.
+  const endOnly = pendingEdits.every(e => e.clipId !== clipId || !changesTiming(e) || e.kind === 'trimEnd');
+  const mine = endOnly && remote.offset === base.offset
+    ? { ...timingOf(local), start: remote.start } : timingOf(local);
+  const choice: PositionChoice = positionOnly
+    ? { ...details, mine: local.start, saved: remote.start }
+    : { ...details, timing: true, mine, saved: timingOf(remote) };
+  if (choice.timing && marker === 'edges') {
+    const joint = combineEdges(base, edit, remote);
+    // A later drag can change the intended bounds while the first is in
+    // flight. Compare the latest local cut instead of replacing that work.
+    if (joint && !pendingEdits.slice(1).some(e => e.clipId === clipId && changesTiming(e))) {
+      return applyPosition(server, { ...choice, mine: joint }, !sameTiming(joint, remote));
+    }
+  }
+  if (choice.timing ? sameTiming(choice.mine, choice.saved) : choice.mine === choice.saved) {
+    return applyPosition(server, choice, false);
+  }
   pausePlayback();
   if (store.getState().server !== server || store.getState().project !== project) return;
   store.setState({ server: { ...server, position: choice }, playing: false });
@@ -486,7 +515,7 @@ export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<v
     // the final snapshot alone cannot retire a later, unsent gesture.
     const state = store.getState();
     if (state.pendingEdits[0] !== edit) changed();
-    if (conflict) return comparePosition(state, received, next);
+    if (conflict) return comparePosition(state, received, next, response.headers.get('X-Story-Conflict')!);
     const rest = state.pendingEdits.slice(1);
     if (advanced) {
       // Check the whole response, including media and immutable metadata.

@@ -770,11 +770,21 @@ the new positions before deciding. Matching positions need no choice.
 Independent edits such as a gain adjustment stay in the project.
 Wait for **Synced to server** before closing this tab.
 
-Different controls such as gain and fade-in can save together. Two
-adjustments to the same control, a move back to the original start or
-a concurrent left trim on that clip can still interrupt a save. The
-same applies to a rename, whole-project save or insertion between
-edits. Check for **Unsaved edits** before leaving the tab.
+If you trim one second from the start of a six-second line and another
+Editor trims one second from its end, the result is four seconds long.
+It starts one second later and skips one more second of the recording.
+Gain and fade changes can save alongside either trim.
+
+When two cuts disagree on the same edge, the handles cross, or one
+Editor moves a clip while the other trims its start, **Choose clip
+timing** shows both versions. **Start** is the time on the timeline.
+**Source offset** is where playback begins in the recording.
+**Duration** is how much of it plays. Select **Keep saved** or **Use
+mine** to choose all three values together. Matching cuts need no choice.
+
+Two adjustments to the same level, a move back to the original start,
+a rename, a whole-project save or an insertion can still interrupt
+a save. Check for **Unsaved edits** before leaving the tab.
 
 **Reconnecting to live updates** means the last confirmed version is
 still on screen. Keep the tab open. The editor checks again automatically.
@@ -1058,7 +1068,17 @@ caller has a one-second personal recording registered as `take_1`.
   nothing and omits `X-Story-Edit-Revision`. Check the version again before
   choosing. Keeping the saved start needs no write. Choosing another start
   sends one new move with a fresh ID against the compared version.
-  Other 412 responses leave changes pending for review.
+- A 412 marked `X-Story-Conflict: edges` identifies opposing trim handles.
+  The browser checks both edges against the original cut. It combines
+  them automatically only if the resulting interval meets the minimum
+  length and no later local timing gesture needs review. Crossed handles
+  and `X-Story-Conflict: timing` show both complete cuts when they differ.
+  Other unmarked 412 responses leave changes pending.
+- A combined or chosen cut uses one `timing` edit. Each of `before` and
+  `after` contains exactly `start`, `offset` and `duration` in seconds.
+  Use a fresh ID and set `baseRevision` to the revision in `X-Story-Base`.
+  The gateway checks the original cut and any intervening changes before
+  saving. A retry must repeat the same ID, body and quoted base.
 - `PUT /v1/projects/{project_id}` replaces the document for an Owner or
   Editor. Send the exact current tag in `If-Match` and keep the ID unchanged.
   Only the Owner can change the project name. Keep the returned tag for the

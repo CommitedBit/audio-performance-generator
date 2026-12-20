@@ -61,6 +61,23 @@ main { padding: 16px; }
 .position-choice .row { margin: 0; }
 .position-choice button { font-variant-numeric: tabular-nums; }
 .position-choice .error { flex-basis: 100%; }
+.timing-option {
+  flex: 0 1 15rem;
+  min-width: 0;
+  padding: 12px;
+  border-radius: 6px;
+  background: var(--bg);
+  font-size: 14px;
+}
+.timing-option dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 2px 10px;
+  margin: 8px 0 12px;
+}
+.timing-option dt { color: var(--muted); }
+.timing-option dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; }
+.timing-option button { width: 100%; }
 .timeline[data-readonly='true'] .clip { cursor: default; }
 
 .panel {
