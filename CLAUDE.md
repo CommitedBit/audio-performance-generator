@@ -208,6 +208,13 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   second tab on the same account. Those gaps must still be checked for
   conflicts with the next gesture in the queue, including edits that
   changed a value and changed it back.
+- Catalog 20 permanently removes a project only on explicit confirmation
+  by its Owner for that exact Trash entry. Check ownership directly in
+  the writer transaction because Trash blocks normal project roles.
+  Preserve the ID and deletion time and keep retired media IDs out of
+  personal access, including on downgrade. A copy has its own recording
+  links. Never unlink shared files or allow a delayed save, copy request
+  or generation result to bring back an old ID.
 - Catalog 19 keeps project state separate from document revisions.
   Archive preserves normal use. Trash denies all normal project access,
   including invitations and the Owner's timeline, until the Owner restores

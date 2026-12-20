@@ -118,7 +118,8 @@ def test_repeated_installers_serialize(tmp_path):
     path = tmp_path / "catalog.db"
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(catalog.migrate, [path] * 8))
-    assert inspect(path) == (19, TABLES | {
+    assert inspect(path) == (20, TABLES | {
+        "deleted_projects", "retired_takes",
         "project_lifecycle",
         "version_names", "past_placements", "retired_versions",
         "mix_previews", "approved_mixes",
@@ -133,7 +134,7 @@ def test_repeated_installers_serialize(tmp_path):
 
 def test_invalid_target_cannot_create_a_catalog(tmp_path):
     path = tmp_path / "catalog.db"
-    for target in (20, -1, True, 1.0):
+    for target in (21, -1, True, 1.0):
         with pytest.raises(ValueError):
             catalog.migrate(path, target=target)
     assert not path.exists()
@@ -232,6 +233,7 @@ def test_edit_receipts_survive_parking_and_outlive_membership_and_history(tmp_pa
     (17, ("mix_previews", "approved_mixes")),
     (18, ("version_names", "past_placements", "retired_versions")),
     (19, ("project_lifecycle",)),
+    (20, ("deleted_projects", "retired_takes")),
 ])
 def test_failed_upgrade_leaves_the_previous_catalog_intact(tmp_path, monkeypatch, target, tables):
     path = tmp_path / "catalog.db"
@@ -262,7 +264,7 @@ def test_failed_upgrade_leaves_the_previous_catalog_intact(tmp_path, monkeypatch
 def test_covering_expiry_index_upgrades_existing_history_and_parks(tmp_path):
     path = tmp_path / "catalog.db"
     catalog.migrate(path, 17)
-    for target in (18, 19, 17, 0, 19):
+    for target in (18, 19, 20, 17, 0, 20):
         catalog.migrate(path, target)
         with closing(sqlite3.connect(path)) as db:
             columns = [row[2] for row in db.execute("PRAGMA index_info(story_expiry)")]

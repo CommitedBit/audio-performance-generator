@@ -13,7 +13,7 @@ import type { Project as Timeline, Track, Clip } from '../types/timeline';
 
 type State = 'active' | 'archived' | 'trash';
 export type LifecycleAction = 'archive' | 'unarchive' | 'trash' | 'restore';
-export type ProjectList = LibraryProject[] & { lifecycle?: boolean };
+export type ProjectList = LibraryProject[] & { lifecycle?: boolean; purge?: boolean };
 export type LibraryProject = Project & {
   state?: State; stateVersion?: number;
   updatedAt: number | null; revision: number | null; canCopy?: boolean; canDownload?: boolean;
@@ -93,13 +93,16 @@ async function request(
 // An Editor may finish uploading after losing download permission.
 // Only a separate grant on the same checked row may extend offline use.
 type Confirmation = {
-  state?: State; stateVersion?: number; lifecycle: boolean;
+  state?: State; stateVersion?: number; lifecycle: boolean; purge: boolean; title: string;
   accountId: string; projectId: string; revision: number | null; checkedAt: number | undefined; scope: AbortSignal;
   role: LibraryProject['role']; canDownload?: boolean; shared: boolean;
 };
 let confirmations = new WeakMap<LibraryProject, Confirmation>();
 let listing = new AbortController();
 let checkOwner = false;
+// The server keeps the durable deletion record. Within the account visit,
+// reject even a delayed listing before it can authorize offline work.
+const deleted = new WeakMap<AbortSignal, Set<string>>();
 
 function currentRow(item: LibraryProject, accountId: string) {
   const proof = confirmations.get(item);
@@ -146,7 +149,9 @@ export async function listProjects(signal: AbortSignal): Promise<ProjectList> {
   if (response.status !== 200 || headers.has('Content-Range') || (accountId !== null && accountId !== actor.id) ||
     !record(data) || !Array.isArray(data.projects) || !data.projects.every(row) ||
     new Set(data.projects.map(item => item.id)).size !== data.projects.length) invalid();
+  if (data.projects.some(item => deleted.get(scope)?.has(item.id))) changed();
   const mode = headers.get('X-Story-Lifecycle');
+  const purge = mode === '1' && headers.get('X-Story-Purge') === '1';
   if (mode !== null && mode !== '0' && mode !== '1') invalid();
   if (mode === null && data.projects.some(item => item.state !== undefined)) invalid();
   if (mode !== null) {
@@ -161,7 +166,7 @@ export async function listProjects(signal: AbortSignal): Promise<ProjectList> {
     headers.get('Cache-Control')?.split(',').some(s => s.trim().toLowerCase() === 'no-store') ? Number(raw) : undefined;
   for (const item of data.projects) {
     if (item.role === 'owner' || item.role === 'editor') {
-      visit.set(item, { state: item.state, stateVersion: item.stateVersion, lifecycle: mode === '1',
+      visit.set(item, { title: item.title, purge, state: item.state, stateVersion: item.stateVersion, lifecycle: mode === '1',
         accountId: actor.id, projectId: item.id, revision: item.revision, role: item.role,
         canDownload: item.canDownload, shared, checkedAt, scope: lifetime });
     }
@@ -175,6 +180,7 @@ export async function listProjects(signal: AbortSignal): Promise<ProjectList> {
   const projects: ProjectList = data.projects;
   for (const item of projects) if (item.state === 'trash') stopTrashedProject(actor.id, item.id);
   if (mode !== null) projects.lifecycle = mode === '1';
+  if (purge) projects.purge = true;
   return projects;
 }
 
@@ -824,4 +830,45 @@ export async function changeLifecycle(item: LibraryProject, action: LifecycleAct
     result.stateVersion !== previous + 1) throw uncertain();
   if (state === 'trash') stopTrashedProject(actor.id, item.id);
   return { state, stateVersion: previous + 1 };
+}
+
+// A confirmation is valid for one visit to the exact Trash row. Check
+// again after the native dialog, before clearing the one-use proof.
+export function checkPurge(item: LibraryProject) {
+  const actor = account();
+  const proof = currentRow(item, actor.id);
+  if (actor.kind !== 'full' || item.role !== 'owner' || item.state !== 'trash' || !item.stateVersion ||
+    !proof?.purge || proof.title !== item.title || !navigator.onLine) changed();
+  const { server, project, saving, saveError, gesture, pendingEdits } = store.getState();
+  if (server?.accountId !== actor.id || server.id !== item.id) return;
+  if (server.clean !== project || saving || saveError || gesture || pendingEdits.length || hasPendingDrafts() ||
+    server.restoring || server.position || server.placement?.phase === 'pending' || server.placement?.phase === 'retry') {
+    throw new Error('This project has unsaved changes. Restore it and check pending edits before permanent deletion.');
+  }
+}
+
+export async function purgeProject(item: LibraryProject, signal: AbortSignal) {
+  signal.throwIfAborted();
+  checkPurge(item);
+  const actor = account();
+  const scope = accountSignal();
+  confirmations.delete(item);
+  const uncertain = () => new Error('Deletion unconfirmed. Refresh Projects and check Trash before trying again.');
+  const response = await accountRequest(`projects/${item.id}/purge`, 'POST', JSON.stringify({
+    stateVersion: String(item.stateVersion), confirmation: 'delete-project-and-named-versions',
+  }), signal, actor.id, { projectId: item.id }).catch(() => { throw uncertain(); });
+  scope.throwIfAborted();
+  if (signal.aborted) throw uncertain();
+  if (response.status === 409) changed();
+  if (response.status === 401 || response.status === 403) throw new Error('Check your access to this project.');
+  if (response.status !== 204 || response.headers.has('Content-Range') ||
+    response.headers.get('X-Story-Purge') !== '1' || response.headers.get('X-Story-Project') !== item.id ||
+    !response.headers.get('Cache-Control')?.split(',').some(s => s.trim().toLowerCase() === 'no-store')) throw uncertain();
+  // A 204 may expose either a null body or an empty readable stream.
+  const bytes = await response.arrayBuffer().catch(() => { throw uncertain(); });
+  scope.throwIfAborted();
+  if (signal.aborted || bytes.byteLength !== 0) throw uncertain();
+  const ids = deleted.get(scope) ?? new Set<string>();
+  ids.add(item.id);
+  deleted.set(scope, ids);
 }

@@ -10,7 +10,7 @@ import EditorAvailability from '../components/EditorAvailability';
 import OfflineDeadline from '../components/OfflineDeadline';
 import { editorWindow } from '../api/offlineLibrary';
 import {
-  changeLifecycle, type LifecycleAction, type ProjectList,
+  changeLifecycle, checkPurge, purgeProject, type LifecycleAction, type ProjectList,
   CopyUnconfirmed, copyProject, createProject, listProjects, openProject, renameProject, type LibraryProject,
 } from '../api/library';
 import useProjectStore, { type ProjectState } from '../store/useProjectStore';
@@ -152,6 +152,19 @@ function Library({ account }: { account: Account }) {
   const project = useProjectStore(s => s.project);
   const pending = useProjectStore(s => pendingTimeline(s, account.id));
   const [rows, setRows] = useState<ProjectList>();
+  const [deletion, allowDeletion] = useState<AbortController>();
+  // Going offline invalidates even a dialog that was already open.
+  // Only a fresh Projects response can offer the action again.
+  useEffect(() => {
+    if (!deletion) return;
+    const stop = () => { deletion.abort(); allowDeletion(undefined); };
+    window.addEventListener('offline', stop);
+    window.addEventListener('pagehide', stop);
+    return () => {
+      window.removeEventListener('offline', stop);
+      window.removeEventListener('pagehide', stop);
+    };
+  }, [deletion]);
   const tabs: Tab[] = ['Owned', 'Shared', 'Downloaded'];
   if (rows?.lifecycle !== undefined) {
     tabs.push('Archived');
@@ -244,6 +257,7 @@ function Library({ account }: { account: Account }) {
     });
     if (items.lifecycle === undefined) setTab(current => current === 'Archived' || current === 'Trash' ?
       (account.kind === 'full' ? 'Owned' : 'Shared') : current);
+    allowDeletion(items.purge && navigator.onLine ? new AbortController() : undefined);
     setRows(items);
     checkDownloads(items);
     return items;
@@ -326,6 +340,34 @@ function Library({ account }: { account: Account }) {
     setRows(undefined);
     authorization.current = inspectionSignal();
     return load(await listProjects(signal), signal);
+  }
+
+  function removePermanently(row: LibraryProject) {
+    if (!deletion || deletion.signal.aborted || !rows?.purge) return;
+    void run(async visit => {
+      const signal = AbortSignal.any([visit, deletion.signal]);
+      try {
+        checkPurge(row);
+      } catch (error) {
+        setError(error instanceof Error ? error.message : 'Refresh Projects before trying again.');
+        return;
+      }
+      if (!window.confirm('Permanently delete ' + label(row) + '? This cannot be undone. ' +
+        'The project, named versions, private drafts and takes will be deleted. ' +
+        'Independent copies stay unchanged. Offline changes will no longer sync.')) return;
+      if (signal.aborted) return;
+      await purgeProject(row, signal);
+      if (signal.aborted) return;
+      // Leave the row disabled until the library confirms its absence.
+      inspection.current?.abort();
+      authorization.current = inspectionSignal();
+      try {
+        const latest = await load(await listProjects(signal), signal);
+        if (!signal.aborted && latest) setNotice('Project permanently deleted.');
+      } catch {
+        throw new Error('Deletion confirmed. Refresh Projects to check the latest listing.');
+      }
+    }, 'Deleting project…');
   }
 
   function change(row: LibraryProject, action: LifecycleAction) {
@@ -603,9 +645,13 @@ function Library({ account }: { account: Account }) {
                         <h2>{name}</h2>
                         <div className="projects-meta"><span className="projects-role">Owner</span>Shared access suspended</div>
                       </div>
-                      {manage ? <button disabled={busy} aria-label={'Restore ' + name}
-                        onClick={() => change(row, 'restore')}>Restore</button>
-                        : <span className="muted">Restore unavailable on this server.</span>}
+                      {manage ? <div className="projects-actions">
+                        <button disabled={busy} aria-label={'Restore ' + name}
+                          onClick={() => change(row, 'restore')}>Restore</button>
+                        {rows.purge && deletion && <button className="warn" disabled={busy}
+                          aria-label={'Delete permanently ' + name}
+                          onClick={() => removePermanently(row)}>Delete permanently</button>}
+                      </div> : <span className="muted">Restore unavailable on this server.</span>}
                     </li>
                   );
                   const timestamp = edited(row);

@@ -135,19 +135,31 @@ def attachment(db: sqlite3.Connection, project: str, source: str, media: str) ->
     raise ValueError("Inconsistent recording link")
 
 
+def personal_audio(db: sqlite3.Connection) -> str:
+    """SQL for a personal recording, with media aliased to m in the caller."""
+    # A removed project's takes must not become personal library entries.
+    # Existing copies authorize them separately via their own project links.
+    condition = "NOT EXISTS (SELECT 1 FROM private_takes t WHERE t.media_id=m.id)"
+    retired = catalog.installed_table(db, 20, "retired_takes")
+    if retired:
+        condition += f" AND NOT EXISTS (SELECT 1 FROM {retired} r WHERE r.media_id=m.id)"
+    return condition
+
+
 def resolve(
     db: sqlite3.Connection, actor_id: str, project_id: str, clips: list[dict], *, attach: bool = False,
 ) -> set[str]:
     """Return distinct catalog IDs. Authorize the entire edit before accessing the filesystem."""
     durations = {clip["audioId"]: clip["sourceDuration"] for clip in clips}
     media = {}
+    personal = personal_audio(db)
     for source in durations:
         row = db.execute(
             "SELECT m.id FROM media m JOIN accounts a ON a.id=m.owner_id "
-            "LEFT JOIN private_takes t ON t.media_id=m.id "
             "WHERE m.kind='audio' AND m.source_id=? AND ("
             "EXISTS (SELECT 1 FROM project_audio p WHERE p.media_id=m.id AND p.project_id=?) "
-            "OR (m.owner_id=? AND (t.project_id=? OR (t.project_id IS NULL AND a.kind='full'))))",
+            "OR (m.owner_id=? AND (EXISTS (SELECT 1 FROM private_takes t WHERE t.media_id=m.id AND t.project_id=?) "
+            f"OR (a.kind='full' AND {personal}))))",
             (source, project_id, actor_id, project_id),
         ).fetchone()
         if not row:

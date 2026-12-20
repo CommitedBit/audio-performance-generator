@@ -23,6 +23,7 @@ from . import (
     mix_api,
     permission_api,
     project_access,
+    purge,
     records,
     roles,
     sessions,
@@ -151,14 +152,23 @@ def _command(
         if not identity or ((expected or route in (_PLACE, _EDITS, _ACTIVITY)) and expected != [identity["id"]]):
             return error(401, "Sign in required")
         actor = identity["id"]
-        if route == "lifecycle":
+        if route in ("lifecycle", "purge"):
             if not expected:
                 return error(401, "Sign in required")
-            if fields.keys() != {"action", "stateVersion"} or not re.fullmatch(
-                r"0|[1-9][0-9]{0,15}", fields["stateVersion"],
-            ):
+            if not re.fullmatch(r"0|[1-9][0-9]{0,15}", fields.get("stateVersion", "")):
+                raise ValueError("Invalid project state version")
+            previous = int(fields["stateVersion"])
+            if route == "purge":
+                if (fields.keys() != {"confirmation", "stateVersion"}
+                        or fields["confirmation"] != "delete-project-and-named-versions"):
+                    raise ValueError("Confirm permanent project deletion")
+                purge.delete(db, actor, project_id, previous)
+                return Response(status_code=204, headers={
+                    **NO_STORE, "X-Story-Purge": "1", "X-Story-Project": project_id,
+                })
+            if fields.keys() != {"action", "stateVersion"}:
                 raise ValueError("Invalid project change")
-            state, number = lifecycle.change(db, actor, project_id, fields["action"], int(fields["stateVersion"]))
+            state, number = lifecycle.change(db, actor, project_id, fields["action"], previous)
             return JSONResponse(
                 {"id": project_id, "state": state, "stateVersion": number},
                 headers={**NO_STORE, "X-Story-Lifecycle": "1"},
@@ -193,6 +203,8 @@ def _command(
                 headers = dict(NO_STORE)
                 if lifecycle.table(db):
                     headers["X-Story-Lifecycle"] = "1" if version >= 19 else "0"
+                if version >= 20:
+                    headers["X-Story-Purge"] = "1"
                 if version >= 12 and expected == [actor]:
                     headers["X-Story-Account"] = actor
                     headers["X-Story-Checked-At"] = str(int(time() * 1000))
@@ -537,13 +549,14 @@ async def project_document(request: Request, project_id: str) -> Response:
     return await _serve(request, _STORY, project_id)
 
 
+@router.post(_STORY + "/purge")
 @router.post(_STORY + "/lifecycle")
 async def change_lifecycle(request: Request, project_id: str) -> Response:
     if request.headers.getlist("x-story-project") != [project_id]:
         return error(403, "Action unavailable")
     if request.scope["query_string"] or "range" in request.headers:
         return error(400, "Invalid request")
-    return await _serve(request, "lifecycle", project_id)
+    return await _serve(request, get_route_path(request.scope).rsplit("/", 1)[-1], project_id)
 
 
 @router.post(_STORY + "/copy")

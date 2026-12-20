@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners can permanently delete a project from Trash after confirming
+  its name. Independent copies keep playing. Late generation results
+  and reconnecting devices cannot bring the project back.
 - Owners can archive a project while sharing continues, move it to
   recoverable Trash to suspend access, and restore it to Owned. Trash
   keeps recordings, named versions, private drafts and approved playback.

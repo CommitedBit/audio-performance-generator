@@ -225,9 +225,16 @@ _LIFECYCLE = {
         state TEXT NOT NULL CHECK (state IN ('active', 'archived', 'trash')),
         version INTEGER NOT NULL CHECK (typeof(version) = 'integer' AND version BETWEEN 1 AND 9007199254740991)""",
 }
+# These markers outlive the deleted project, including during a rollback.
+# Keep private recordings scoped without retaining their project or prompt.
+_PURGE = {
+    "deleted_projects": """project_id TEXT PRIMARY KEY NOT NULL,
+        deleted_at INTEGER NOT NULL CHECK (typeof(deleted_at) = 'integer' AND deleted_at >= 0)""",
+    "retired_takes": """media_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}media"(id)""",
+}
 _GROUPS = (
     _TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY, _ACTIVITY, _RECORDINGS,
-    _DRAFTS, _GENERATION, _PLACEMENTS, _INTERRUPTIONS, _TIMELINE_EDITS, _MIXES, _VERSIONS, _LIFECYCLE,
+    _DRAFTS, _GENERATION, _PLACEMENTS, _INTERRUPTIONS, _TIMELINE_EDITS, _MIXES, _VERSIONS, _LIFECYCLE, _PURGE,
 )
 
 
