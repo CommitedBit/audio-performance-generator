@@ -24,11 +24,18 @@ _UNPLACED = (
 )
 
 
+def _never_shared(db: sqlite3.Connection) -> str:
+    # Legacy placements can predate the one-use receipt. Expiry of their last
+    # document must not put them back in the author's unpublished queue.
+    table = catalog.installed_table(db, 18, "past_placements")
+    return _UNPLACED + (f"AND m.id NOT IN (SELECT media_id FROM {table}) " if table else "")
+
+
 def _unplaced(db: sqlite3.Connection) -> str:
     # A parked marker still protects against a take reappearing after the
     # last retained revision that mentioned its clip has expired.
     table = catalog.installed_table(db, 14, "take_placements")
-    condition = "AND " + _UNPLACED
+    condition = "AND " + _never_shared(db)
     if table:
         condition += f"AND m.id NOT IN (SELECT media_id FROM {table} WHERE clip_id IS NOT NULL) "
     return condition
@@ -89,7 +96,7 @@ def placement(db: sqlite3.Connection, actor: str, project: str, source: str) -> 
     row = db.execute(
         "WITH mine AS (SELECT m.id, j.kind, j.duration, j.mime" + _OWN + "AND j.audio_id=?) "
         "SELECT m.*, p.prompt, p.clip_id FROM mine m LEFT JOIN take_placements p ON p.media_id=m.id "
-        "WHERE p.clip_id IS NOT NULL OR (" + _UNPLACED + ")", (actor, project, source),
+        "WHERE p.clip_id IS NOT NULL OR (" + _never_shared(db) + ")", (actor, project, source),
     ).fetchone()
     if row is None:
         raise PermissionError
@@ -100,6 +107,12 @@ def placed(db: sqlite3.Connection, project: str, clip: dict, base: int) -> sqlit
     """Check a prior author's recording and receipt without granting access to their unplaced work."""
     # A PUT can restore an old clip with its original marker after removal.
     # It cannot be a first placement if a prior version already used the audio.
+    table = catalog.installed_table(db, 18, "past_placements")
+    if table and db.execute(
+        f"SELECT 1 FROM {table} p JOIN media m ON m.id=p.media_id "
+        "WHERE m.kind='audio' AND m.source_id=? AND p.first_revision<=?", (clip["audioId"], base),
+    ).fetchone():
+        return None
     return db.execute(
         "SELECT j.kind, j.duration, p.prompt" + _SOURCES +
         "JOIN take_placements p ON p.media_id=m.id JOIN recording_hashes h ON h.media_id=m.id "
@@ -126,5 +139,11 @@ def require_placed(db: sqlite3.Connection, actor: str, project: str, added: set[
         pending.difference_update(row[0] for row in db.execute(
             "SELECT media_id FROM version_audio WHERE project_id=?", (project,),
         ))
+        table = catalog.installed_table(db, 18, "past_placements")
+        if pending and table:
+            pending.difference_update(row[0] for row in db.execute(
+                f"SELECT p.media_id FROM {table} p JOIN generation_jobs j ON j.media_id=p.media_id "
+                "WHERE j.project_id=? AND j.account_id=?", (project, actor),
+            ))
         if pending:
             raise PermissionError

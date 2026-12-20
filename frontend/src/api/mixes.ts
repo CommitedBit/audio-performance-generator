@@ -97,7 +97,7 @@ export function isPublishedMix(value: unknown): value is { sha256: string } {
     typeof value.sha256 === 'string' && digest.test(value.sha256);
 }
 
-function privateResponse(response: Response) {
+export function privateResponse(response: Response) {
   if (!response.headers.get('Cache-Control')?.split(',').some(part => part.trim().toLowerCase() === 'no-store') ||
       response.headers.has('Content-Range')) throw new MixError('unavailable');
 }
@@ -129,16 +129,19 @@ function completeWave(data: ArrayBuffer) {
 }
 
 export async function listenToMix(scope: MixScope, expected: string) {
-  const response = await request(scope, 'listen');
+  return checkedWave(await request(scope, 'listen'), scope.signal, expected);
+}
+
+export async function checkedWave(response: Response, signal: AbortSignal, expected: string) {
   privateResponse(response);
   if (response.headers.get('X-Story-Mix-SHA256') !== expected) throw new MixError('changed');
   const blob = await response.blob();
-  scope.signal.throwIfAborted();
+  signal.throwIfAborted();
   if (blob.type.split(';')[0] !== 'audio/wav') throw new MixError('unavailable');
   const data = await blob.arrayBuffer();
   if (!completeWave(data)) throw new MixError('unavailable');
   const hash = await crypto.subtle.digest('SHA-256', data);
-  scope.signal.throwIfAborted();
+  signal.throwIfAborted();
   if (Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('') !== expected) {
     throw new MixError('unavailable');
   }

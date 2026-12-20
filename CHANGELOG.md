@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners can name and play saved versions in the online editor. Automatic
+  versions expire 30 days after replacement. Named performances remain
+  available until the Owner removes their names. Expiry keeps recordings
+  used by other versions or copies and never changes the Listener mix.
 - Owners and individually authorized Editors can withdraw a Listener mix
   even during a replacement preview. A failed replacement keeps the old
   recording available. A stale tab cannot withdraw a newer approval.

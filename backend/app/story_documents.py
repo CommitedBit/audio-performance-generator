@@ -6,7 +6,6 @@ import json
 import math
 import re
 import sqlite3
-import time
 from contextlib import closing
 from uuid import uuid4
 
@@ -43,6 +42,12 @@ def _check_no_history(db: sqlite3.Connection, project: str) -> None:
         f"SELECT 1 FROM {prefix}story_versions WHERE project_id=? LIMIT 1", (project,),
     ).fetchone():
         raise catalog.CatalogError("Missing project document")
+    # The last automatic snapshot can expire while its replacement is still
+    # current. Neither that revision nor a named current one may be reused.
+    for key in ("retired_versions", "version_names"):
+        table = catalog.installed_table(db, 18, key)
+        if table and db.execute(f"SELECT 1 FROM {table} WHERE project_id=? LIMIT 1", (project,)).fetchone():
+            raise catalog.CatalogError("Missing project document")
 
 
 def _saved(db: sqlite3.Connection, project: str) -> tuple[dict, int] | None:
@@ -80,14 +85,20 @@ def _retain(db: sqlite3.Connection, project: str, revision: int) -> None:
     # The caller verified this exact body and its current playback links.
     # Copy both under the same write lock before either can be replaced.
     # Historical links protect media but never authorize a playback request.
-    if db.execute("PRAGMA user_version").fetchone()[0] < 9:
+    from . import versions
+
+    schema = db.execute("PRAGMA user_version").fetchone()[0]
+    if schema < 9:
         raise catalog.CatalogError("Upgrade story storage before editing")
     if revision == 0:
         return
+    now = versions.now()
+    if schema >= 18:
+        versions.prune(db, project, now)
     saved = db.execute(
         "INSERT INTO story_versions (project_id, revision, body, superseded_at) "
         "SELECT project_id, revision, body, ? FROM story_documents WHERE project_id=? AND revision=?",
-        (int(time.time()), project, revision),
+        (now, project, revision),
     )
     if saved.rowcount != 1:
         raise catalog.CatalogError("Missing story revision")

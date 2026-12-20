@@ -206,9 +206,21 @@ _MIXES = {
         actor_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
         """ + _MIX_AUDIO,
 }
+# A name can be attached to the current document before it moves into history.
+_VERSIONS = {
+    "version_names": """project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id),
+        revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision > 0),
+        name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 80 AND instr(name, char(0)) = 0),
+        version TEXT NOT NULL,
+        PRIMARY KEY (project_id, revision)""",
+    "retired_versions": """project_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}projects"(id),
+        revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision > 0)""",
+    "past_placements": """media_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}media"(id) ON DELETE CASCADE,
+        first_revision INTEGER NOT NULL CHECK (typeof(first_revision) = 'integer' AND first_revision > 0)""",
+}
 _GROUPS = (
     _TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY, _ACTIVITY, _RECORDINGS,
-    _DRAFTS, _GENERATION, _PLACEMENTS, _INTERRUPTIONS, _TIMELINE_EDITS, _MIXES,
+    _DRAFTS, _GENERATION, _PLACEMENTS, _INTERRUPTIONS, _TIMELINE_EDITS, _MIXES, _VERSIONS,
 )
 
 
@@ -249,6 +261,9 @@ def _schema(version: int, installed: int) -> dict[str, str]:
                 generation=_prefix(13, version),
             )
             tables[table] = f'CREATE TABLE "{table}" ({columns})'
+    if version >= 18:
+        # superseded_at follows the BLOB. Scan the deadline without reading large overflow pages.
+        tables["story_expiry"] = "CREATE INDEX story_expiry ON story_versions(project_id, superseded_at, revision)"
     return tables
 
 
@@ -294,6 +309,8 @@ def migrate(path: Path, target: int = len(_GROUPS)) -> None:
         if not installed:
             db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
         for i in range(current, target, -1):
+            if i == 18:
+                db.execute("DROP INDEX story_expiry")
             # An older server cannot preserve the authority behind a pending
             # choice. Keep the already approved performance through rollback.
             if i == 17:
@@ -319,6 +336,8 @@ def migrate(path: Path, target: int = len(_GROUPS)) -> None:
                 schema = _schema(i, i)
                 for name in group:
                     db.execute(schema[name])
+            if i == 18:
+                db.execute(_schema(i, i)["story_expiry"])
         db.execute(f"PRAGMA user_version = {target}")
         if _state(db) != (target, max(installed, target)) or db.execute("PRAGMA foreign_key_check").fetchone():
             raise CatalogError("Incomplete catalog migration")
