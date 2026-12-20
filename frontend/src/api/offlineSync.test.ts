@@ -3,21 +3,23 @@ import { invalidateInspection, resetAccountScope } from './accountScope';
 import { requestSession } from './accounts';
 import { listProjects, offlineCheck, timeline, type LibraryProject } from './library';
 import { type OfflineWork } from './offlineWork';
-import { sealPackage } from './packageIntegrity';
+import { recoveryPackage, sealPackage } from './packageIntegrity';
 import { OfflineConflict } from './offlineEdits';
 import { syncOffline } from './offlineSync';
 
 const io = vi.hoisted(() => ({
   has: vi.fn(), lock: vi.fn(), read: vi.fn(), acknowledge: vi.fn(), package: vi.fn(),
-  edits: vi.fn(), refresh: vi.fn(), started: vi.fn(), decide: vi.fn(),
+  repair: vi.fn(), recovery: vi.fn(), edits: vi.fn(), refresh: vi.fn(), started: vi.fn(), decide: vi.fn(),
 }));
 vi.mock('./downloadLock', () => ({ holdDownload: io.lock }));
 vi.mock('./offlineWork', () => ({
-  hasWork: io.has, readWork: io.read, acknowledgeWork: io.acknowledge, decideMove: io.decide,
+  hasWork: io.has, readRecovery: io.recovery, readWork: io.read, acknowledgeWork: io.acknowledge, decideMove: io.decide,
 }));
 vi.mock('./packageStore', () => ({ packageState: io.package }));
 vi.mock('./offlineEdits', () => ({ syncEdits: io.edits, OfflineConflict: class extends Error {} }));
-vi.mock('./downloads', () => ({ refreshSyncedDownload: io.refresh }));
+vi.mock('./downloads', async original => ({
+  ...await original<typeof import('./downloads')>(), refreshSyncedDownload: io.refresh, repairDownload: io.repair,
+}));
 
 const send = vi.fn<typeof fetch>();
 const actor = { id: 'ada', name: 'Ada', kind: 'guest', admin: false };
@@ -70,7 +72,8 @@ beforeEach(async () => {
     if (change) {
       events.push('stage');
       const next = change(stored);
-      stored = 'publish' in next ? { current: next.publish } : { ...stored, ...next };
+      if ('release' in next) delete stored.attempt;
+      else stored = 'publish' in next ? { current: next.publish } : { ...stored, ...next };
     }
     return stored;
   });
@@ -112,9 +115,197 @@ it.each(['viewer', 'draft', 'edit'])('retires prior library permission immediate
 
 const move = { clipId: 'c', label: 'Harbor bells', mine: 18, saved: 14, etag: etag(5), revision: 5, editId: 'move1' };
 const choice = { ...move, generation: 'gen', accountId: actor.id, projectId: row.id };
+function evict() {
+  const snapshot = stored.current;
+  io.recovery.mockResolvedValue(recoveryPackage(snapshot));
+  Reflect.deleteProperty(stored, 'current');
+  io.repair.mockImplementation(async () => { events.push('repair'); return snapshot; });
+  return snapshot;
+}
+
+it('restores an evicted base once, keeps work on a lost reply and replays the same requests', async () => {
+  const original = evict();
+  stored.attempt = { token: 'sync/gen' };
+  io.edits.mockRejectedValueOnce(new Error('reply lost'));
+  expect((await run()).get('sea')?.state).toBe('pending');
+  expect(io.repair).toHaveBeenCalledWith(item, actor.id, recoveryPackage(original), expect.any(AbortSignal));
+  expect(stored.current).toEqual(original);
+  expect(io.acknowledge).not.toHaveBeenCalled();
+  expect(events.indexOf('stage')).toBeLessThan(events.indexOf('draft'));
+  expect((await run()).get('sea')?.state).toBe('synced');
+  expect(io.repair).toHaveBeenCalledOnce();
+  expect(io.edits.mock.calls.map(args => args[1])).toEqual([work.edits, work.edits]);
+  expect(io.read.mock.calls[0][0].ref.revision).toBe(3);
+  expect(io.acknowledge).toHaveBeenCalledOnce();
+  expect(io.refresh).toHaveBeenCalledWith(item, original, 6, 'sync/gen', expect.any(AbortSignal));
+});
+
+it('repairs damaged files in an older download even without separate recovery metadata', async () => {
+  const original = stored.current;
+  stored.current = { ...original, audio: [null!] };
+  io.repair.mockResolvedValue(original);
+  expect((await run()).get('sea')?.state).toBe('synced');
+  expect(io.repair).toHaveBeenCalledOnce();
+  expect(stored.current).toEqual(original);
+  expect(io.acknowledge).toHaveBeenCalledOnce();
+});
+
+it('uses the verified recovery base without re-downloading after withdrawal of offline access', async () => {
+  item = await list({ ...row, canDownload: false });
+  evict();
+  expect((await run()).get('sea')).toEqual({ state: 'synced', timeline: true, drafts: true });
+  expect(io.repair).not.toHaveBeenCalled();
+  expect(io.refresh).not.toHaveBeenCalled();
+  expect(io.acknowledge).toHaveBeenCalledOnce();
+  expect(stored.current).toBeUndefined();
+  expect(stored.attempt?.token).toBe('sync/gen');
+});
+
+it.each(['missing', 'modified', 'actor', 'role', 'unknown', 'network', 'disk', 'replacement', 'attempt',
+  'marker', 'readback', 'identity', 'bad work', 'cancel'])(
+  'keeps pending work on a failed recovery (%s)', async fault => {
+    const original = evict();
+    const data = recoveryPackage(original);
+    if (fault === 'missing') io.recovery.mockResolvedValue(undefined);
+    if (fault === 'modified') io.recovery.mockResolvedValue({ ...data, checkedAt: 123 });
+    if (fault === 'actor') io.recovery.mockResolvedValue({ ...data, accountId: 'other' });
+    if (fault === 'role') io.recovery.mockResolvedValue({ ...data, role: 'owner' });
+    if (fault === 'unknown') stored.current = { ...original, format: 42 as 1 };
+    if (fault === 'network') io.repair.mockRejectedValue(new Error());
+    if (fault === 'marker') stored.attempt = { token: 'sync/other' };
+    if (fault === 'bad work') io.read.mockRejectedValue(new Error());
+    if (fault === 'identity') io.repair.mockResolvedValue({ ...original, integrity: 'c'.repeat(64) });
+    const cancel = new AbortController();
+    if (['attempt','replacement','cancel'].includes(fault)) io.repair.mockImplementation(async () => {
+      if (fault === 'attempt') stored.attempt = { token: 'other' };
+      if (fault === 'replacement') stored.current = { ...original, integrity: 'd'.repeat(64) };
+      if (fault === 'cancel') cancel.abort();
+      return original;
+    });
+    const save = io.package.getMockImplementation()!;
+    if (['disk','readback'].includes(fault)) io.package.mockImplementation(async (...args) => {
+      if (args[3] && fault === 'disk') throw new Error();
+      const result = await save(...args);
+      if (args[3]) stored.current = { ...original, checkedAt: 0 };
+      return result;
+    });
+    const retry = run(cancel.signal);
+    if (fault === 'cancel') await expect(retry).rejects.toThrow();
+    else {
+      const status = (await retry).get('sea')?.state;
+      if (fault === 'missing' || fault === 'unknown') expect(status).toBe('missing');
+      if (['network','disk','readback'].includes(fault)) expect(status).toBe('repair');
+    }
+    // A failed readback would also stop upload. The wrong base must
+    // never reach the package store in the first place.
+    if (fault === 'identity') {
+      expect(events).not.toContain('stage');
+      expect(stored.current).toBeUndefined();
+    }
+    if (fault === 'attempt') expect(stored.attempt?.token).toBe('other');
+    if (fault === 'replacement') expect(stored.current?.integrity).toBe('d'.repeat(64));
+    expect(send.mock.calls.some(([, init]) => init?.method !== 'GET')).toBe(false);
+    expect(io.edits).not.toHaveBeenCalled();
+    expect(io.acknowledge).not.toHaveBeenCalled();
+    expect(io.refresh).not.toHaveBeenCalled();
+  });
+
 const pending = { ...work, edits: [
   { ...work.edits[0], editId: 'move1', kind: 'move', before: 0, after: 18 }, ...work.edits,
 ] };
+
+it.each(['mine', 'saved'] as const)('reopens %s online after eviction and interrupted retirement', async use => {
+  item = await list({ ...row, canDownload: false });
+  evict();
+  stored.attempt = { token: 'sync/gen' };
+  compare();
+  expect((await select(choice, use)).get('sea')?.state).toBe('synced');
+  expect(io.decide).toHaveBeenCalledOnce();
+  expect(io.acknowledge).toHaveBeenCalledOnce();
+  expect(stored.current).toBeUndefined();
+  expect(stored).not.toHaveProperty('current');
+  expect(stored.attempt?.token).toBe('sync/next');
+  expect(io.repair).not.toHaveBeenCalled();
+  expect(io.refresh).not.toHaveBeenCalled();
+});
+
+async function withRecording() {
+  const clip = { id: 'c', label: 'Bells', trackId: 't', audioId: 'a', start: 1, duration: 6, offset: 0,
+    sourceDuration: 6, gain: 1, fadeIn: 0, fadeOut: 0 };
+  const { integrity, ...base } = stored.current;
+  expect(integrity).toBeTruthy();
+  stored.current = await sealPackage({ ...base, document: { ...doc, project: { ...doc.project, clips: [clip] } },
+    audio: [{ audioId: 'a', bytes: 3, duration: 6, blob: new Blob(['abc'], { type: 'audio/wav' }),
+      sha256: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad' }] }, signal());
+}
+
+it('can finish online from older sealed metadata when the bytes are unreadable and offline access ended', async () => {
+  item = await list({ ...row, canDownload: false });
+  await withRecording();
+  vi.spyOn(stored.current.audio[0].blob, 'arrayBuffer').mockRejectedValue(new Error());
+  expect((await run()).get('sea')?.state).toBe('synced');
+  expect(io.repair).not.toHaveBeenCalled();
+  expect(io.refresh).not.toHaveBeenCalled();
+  expect(io.acknowledge).toHaveBeenCalledOnce();
+});
+
+it.each(['missing', 'bytes', 'persistent'])('reopens the same sealed repair after a WebKit read error (%s)', async fault => {
+  await withRecording();
+  const original = evict();
+  const fresh = structuredClone(original);
+  vi.spyOn(original.audio[0].blob, 'arrayBuffer').mockImplementation(async () => {
+    if (fault !== 'persistent') stored.current = fresh;
+    if (fault === 'bytes') return new Uint8Array([1, 2, 3]).buffer;
+    throw new DOMException('unavailable', 'NotFoundError');
+  });
+  if (fault === 'persistent') {
+    expect((await run()).get('sea')?.state).toBe('repair');
+    expect(io.acknowledge).not.toHaveBeenCalled();
+    expect(io.edits).not.toHaveBeenCalled();
+    expect(io.refresh).not.toHaveBeenCalled();
+    return;
+  }
+  expect((await run()).get('sea')?.state).toBe('synced');
+  expect(io.repair).toHaveBeenCalledOnce();
+  expect(io.refresh.mock.calls[0][1].audio[0].blob).toBe(fresh.audio[0].blob);
+  expect(io.acknowledge).toHaveBeenCalledOnce();
+});
+
+it.each(['evicted', 'version', 'account', 'project', 'marker', 'retire', 'choice'])(
+  'preserves a replacement with no seal or a copied seal during %s', async fault => {
+    const original = evict();
+    const absent = ['evicted','retire','choice'].includes(fault);
+    const replacement = absent ? { format: 4 } : {
+      ...original, format: fault === 'version' ? 4 : 1,
+      accountId: fault === 'account' ? 'other' : original.accountId,
+      projectId: fault === 'project' ? 'other' : original.projectId,
+    };
+    if (fault === 'choice' || fault === 'retire') {
+      item = await list({ ...row, canDownload: false });
+      if (fault === 'choice') {
+        stored.attempt = { token: 'sync/gen' };
+        compare();
+      }
+      io.edits.mockReset().mockImplementationOnce(async () => {
+        Object.assign(stored, { current: replacement });
+        if (fault === 'choice') throw Object.assign(new OfflineConflict(), { move });
+        return 6;
+      });
+    } else {
+      if (!absent) stored.current = { ...original, audio: [null!] };
+      io.repair.mockImplementationOnce(async () => {
+        if (fault === 'marker') Object.assign(stored, { attempt: { format: 4 } });
+        else Object.assign(stored, { current: replacement });
+        return original;
+      });
+    }
+    await (fault === 'choice' ? select() : run());
+    if (fault === 'marker') expect(stored.attempt).toEqual({ format: 4 });
+    else expect(stored.current).toBe(replacement);
+    expect(io.decide).not.toHaveBeenCalled();
+    expect(io.acknowledge).not.toHaveBeenCalled();
+    expect(io.refresh).not.toHaveBeenCalled();
+  });
 
 function compare(latest = move, start = latest.saved) {
   io.read.mockResolvedValue({ work: pending, generation: 'gen' });

@@ -3,7 +3,7 @@ import type { SealedPackage } from './packageIntegrity';
 
 type Attempt = { token: string; candidate?: SealedPackage };
 type State = { current?: SealedPackage; attempt?: Attempt };
-type Change = (state: State) => { attempt: Attempt } | { publish: SealedPackage };
+type Change = (state: State) => { attempt: Attempt } | { publish: SealedPackage } | { release: true };
 
 let packages: ReturnType<typeof createStore> | undefined;
 
@@ -48,11 +48,11 @@ export async function packageState(
           if (stop.aborted) return;
           try {
             const next = change({ current: first.result, attempt: last.result });
-            if ('publish' in next) {
-              store.delete(pending);
-              store.put(next.publish, key);
-            } else {
+            if ('attempt' in next) {
               store.put(next.attempt, pending);
+            } else {
+              store.delete(pending);
+              if ('publish' in next) store.put(next.publish, key);
             }
           } catch (cause) {
             error = cause;

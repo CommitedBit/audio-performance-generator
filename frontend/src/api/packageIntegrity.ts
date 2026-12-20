@@ -4,6 +4,10 @@ import { documentFor, timeline } from './library';
 
 export type SealedPackage = Package & { integrity: string };
 
+export type RecoveryPackage = Omit<SealedPackage, 'audio'> & {
+  audio: (Omit<Package['audio'][number], 'blob'> & { type: string })[];
+};
+
 // Only identify a recording after the seal has verified its clip metadata.
 export class RecordingIntegrityError extends Error {
   readonly audioId: string;
@@ -56,7 +60,8 @@ function sha(value: unknown): value is string {
 
 // Rebuild each object in a fixed order. A browser can reconstruct its keys in
 // a different order, but the order of clips and draft variants matters.
-function normalize(value: unknown): Package {
+function normalize<T>(value: unknown, source: (item: Record<string, unknown>, bytes: number) => T):
+  Omit<Package, 'audio'> & { audio: (Omit<Package['audio'][number], 'blob'> & T)[] } {
   if (!record(value, 10)) invalid();
   const { format, accountId, projectId, role, checkedAt, revision, etag, document, drafts: variants } = value;
   if (format !== 1 || !id(accountId) || !id(projectId) || (role !== 'owner' && role !== 'editor') ||
@@ -72,12 +77,11 @@ function normalize(value: unknown): Package {
   const required = new Map(project.clips.map(c => [c.audioId, c.sourceDuration]));
   const audio = value.audio.map(item => {
     if (!record(item, 5)) invalid();
-    const { audioId, bytes, duration, sha256, blob } = item;
+    const { audioId, bytes, duration, sha256 } = item;
     if (!id(audioId) || typeof duration !== 'number' || required.get(audioId) !== duration ||
-        typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes <= 0 || !sha(sha256) ||
-        !(blob instanceof Blob) || blob.size !== bytes || !['audio/wav', 'audio/mpeg'].includes(blob.type.split(';')[0])) invalid();
+        typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes <= 0 || !sha(sha256)) invalid();
     required.delete(audioId);
-    return { audioId, bytes, duration, sha256, blob };
+    return { audioId, bytes, duration, sha256, ...source(item, bytes) };
   });
   if (required.size) invalid();
   return { format, accountId, projectId, role, checkedAt, revision, etag, document: documentFor(project),
@@ -91,13 +95,55 @@ async function hash(data: ArrayBuffer, signal: AbortSignal) {
   return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
 }
 
+function mediaType(type: unknown): string {
+  if (typeof type !== 'string' || !['audio/wav', 'audio/mpeg'].includes(type.split(';')[0])) invalid();
+  return type;
+}
+
+function describe(snapshot: Package) {
+  return { ...snapshot, audio: snapshot.audio.map(({ blob, ...file }) => ({ ...file, type: blob.type })) };
+}
+
+// Keep the original snapshot in the same transaction as the pending work.
+// This copy has no files and cannot be opened as an offline download.
+export function normalizeRecovery(value: unknown): RecoveryPackage {
+  if (!record(value, 11) || !sha(value.integrity)) invalid();
+  const { integrity, ...data } = value;
+  return { ...normalize(data, item => ({ type: mediaType(item.type) })), integrity };
+}
+
+export function recoveryPackage(snapshot: SealedPackage) {
+  return normalizeRecovery(describe(snapshot));
+}
+
+export async function verifyRecovery(
+  value: unknown, accountId: string, projectId: string, signal: AbortSignal,
+): Promise<RecoveryPackage> {
+  signal.throwIfAborted();
+  const snapshot = normalizeRecovery(value);
+  const { integrity, ...data } = snapshot;
+  if (data.accountId !== accountId || data.projectId !== projectId ||
+      await hash(new TextEncoder().encode(JSON.stringify(data)).buffer, signal) !== integrity) invalid();
+  return snapshot;
+}
+
+export async function verifyRecording(file: Package['audio'][number], signal: AbortSignal) {
+  signal.throwIfAborted();
+  const bytes = await file.blob.arrayBuffer();
+  if (bytes.byteLength !== file.bytes || await hash(bytes, signal) !== file.sha256) invalid();
+  return bytes;
+}
+
 // Transfer already verified each full source. Bind those digests and lengths
 // to the complete snapshot without copying all the recordings into memory.
 export async function sealPackage(value: Package, signal: AbortSignal): Promise<SealedPackage> {
   signal.throwIfAborted();
-  const snapshot = normalize(value);
-  const audio = snapshot.audio.map(({ blob, ...file }) => ({ ...file, type: blob.type }));
-  const metadata = JSON.stringify({ ...snapshot, audio });
+  const snapshot = normalize(value, ({ blob }, bytes) => {
+    if (!(blob instanceof Blob) || blob.size !== bytes) invalid();
+    mediaType(blob.type);
+    return { blob };
+  });
+  const metadata = JSON.stringify(describe(snapshot));
   const integrity = await hash(new TextEncoder().encode(metadata).buffer, signal);
   signal.throwIfAborted();
   return { ...snapshot, integrity };
@@ -115,8 +161,7 @@ export async function verifyPackage(
   for (const file of snapshot.audio) {
     signal.throwIfAborted();
     try {
-      const bytes = await file.blob.arrayBuffer();
-      if (bytes.byteLength !== file.bytes || await hash(bytes, signal) !== file.sha256) invalid();
+      await verifyRecording(file, signal);
     } catch (cause) {
       signal.throwIfAborted();
       const clip = snapshot.document.project.clips.find(c => c.audioId === file.audioId);

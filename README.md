@@ -986,14 +986,26 @@ If a save fails, keep the window open, check browser storage and choose
 **Retry save**. Locking after a failed save asks before dropping unsaved
 work. A fresh download cannot replace one with local changes. Keep the
 original browser data even if access expires, the server revision changes
-or a recording needs repair. A changed or damaged project with pending
-work can remain hidden until reconciliation or repair is available.
+or a recording needs repair.
 
 If a recording is missing or damaged, the editor identifies the affected
-recording when possible and avoids playing a partial mix. Reconnect and
-choose **Retry** to check your session. In **Owned** or **Shared**, choose
-**Retry download** for the story. Wait for **Download verified** before
-disconnecting again. Keep the original files if you have pending changes.
+recording when possible and avoids playing a partial mix. Reconnect to
+the same account on this device and open **Projects**.
+
+- **With pending edits**, Projects checks access and restores missing
+  or damaged recordings from the server before syncing. Choose
+  **Refresh** if the transfer stops. If you can still edit but can no
+  longer download, Projects can use the original project details to
+  finish online without fetching recordings.
+- **Without pending edits**, use **Retry download** in **Owned** or
+  **Shared**. Wait for **Download verified** before going offline.
+
+New edits keep the original timeline, draft versions and recording
+details with your changes. This helps if the browser loses the whole
+download. Older changes may need the original project details to survive
+in the download. If they are missing, or a newer app saved your changes,
+keep this browser's data and reopen Projects with the latest editor.
+Losing all site data also loses any changes that never reached the server.
 
 This browser remembers the last verified library. Anyone using that
 unlocked profile while offline can see private drafts and edit downloads. Use
@@ -1493,7 +1505,7 @@ loads, VRAM use and audio quality are unverified until
 
 **Not built yet:**
 - Mixdown and export.
-- Resolving offline conflicts beyond competing moves and repairing downloads with pending edits.
+- Resolving offline conflicts beyond competing moves and recovering older work when the entire original download is gone.
 - Undo.
 - The planned LLM director (see [docs/plan.md](docs/plan.md)).
 

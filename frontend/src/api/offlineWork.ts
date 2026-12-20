@@ -5,9 +5,11 @@ import { applyEdit, sameTiming, type TimelineEdit } from '../store/timelineEdits
 import type { Clip, Project } from '../types/timeline';
 import { validVariants, type DraftKind, type Submission, type Variant } from './drafts';
 import type { OfflineRef } from './offlineFiles';
+import { normalizeRecovery, type RecoveryPackage } from './packageIntegrity';
 
 export type WorkBase = {
   accountId: string; ref: OfflineRef; project: Project; drafts: Record<DraftKind, Variant[]>; etag: string;
+  recovery?: RecoveryPackage;
 };
 export type OfflineWork = {
   edits: readonly TimelineEdit[];
@@ -114,17 +116,50 @@ function restore(base: WorkBase, work: OfflineWork, decisions?: readonly MoveDec
   return { ...base.project, clips: [...clips.values()] };
 }
 
+type Binding = Pick<RecoveryPackage, 'accountId' | 'projectId' | 'revision' | 'integrity' | 'etag'>;
+
+// IndexedDB transactions cannot wait for WebCrypto. Check the association
+// here. Recovery must also verify the seal before trusting the contents.
+function boundRecovery(value: unknown, binding: Binding) {
+  let saved: RecoveryPackage;
+  try { saved = normalizeRecovery(value); }
+  catch { throw new OfflineWorkError('Could not verify the recovery data. Keep this browser’s local changes.'); }
+  check(saved.accountId === binding.accountId && saved.projectId === binding.projectId &&
+    saved.revision === binding.revision && saved.integrity === binding.integrity && saved.etag === binding.etag);
+  return saved;
+}
+
+function snapshotRecovery({ recovery, accountId, ref, etag }: WorkBase) {
+  if (recovery === undefined) return;
+  const saved = boundRecovery(recovery, {
+    accountId, projectId: ref.id, revision: ref.revision, integrity: ref.integrity, etag,
+  });
+  check(saved.role === ref.role);
+  return saved;
+}
+
+function storedRecovery(cursor: IDBCursorWithValue, accountId: string, projectId: string) {
+  const row = cursor.value;
+  check(record(row) && row.accountId === accountId && row.projectId === projectId &&
+    uuid(row.generation) && record(row.work, 2));
+  // Format 3 keeps older clients from dropping the only surviving base
+  // on their next edit. Decisions are optional only in this format.
+  const recoverable = row.format === 3;
+  const decided = Object.hasOwn(row, 'decisions');
+  check(recoverable || row.format === (decided ? 2 : 1));
+  check(Object.keys(row).length === 8 + Number(recoverable) + Number(decided));
+  if (decided) check(list(row.decisions) && row.decisions.length);
+  if (recoverable) return boundRecovery(row.recovery, row);
+}
+
 function read(base: WorkBase, cursor: IDBCursorWithValue | null): Restored {
   if (!cursor) return { work: { edits: [], drafts: {} }, project: base.project };
+  const saved = storedRecovery(cursor, base.accountId, base.ref.id);
   const row = cursor.value;
-  // A new shape keeps older clients from silently dropping a choice.
-  const decided = row?.format === 2;
-  check(record(row, decided ? 9 : 8) && (decided ? list(row.decisions) && row.decisions.length : row.format === 1) &&
-    row.accountId === base.accountId && row.projectId === base.ref.id &&
-    row.revision === base.ref.revision && row.integrity === base.ref.integrity && row.etag === base.etag &&
-    uuid(row.generation));
+  check((!saved || saved.role === base.ref.role) && row.revision === base.ref.revision &&
+    row.integrity === base.ref.integrity && row.etag === base.etag);
   const project = restore(base, row.work, row.decisions);
-  return { work: row.work, generation: row.generation, project, ...(decided && { decisions: row.decisions }) };
+  return { work: row.work, generation: row.generation, project, ...(row.decisions && { decisions: row.decisions }) };
 }
 
 let database: ReturnType<typeof createStore> | undefined;
@@ -197,6 +232,11 @@ export function hasWork(accountId: string, projectId: string, signal: AbortSigna
   return transaction([accountId, projectId], signal, 'readonly', cursor => !!cursor);
 }
 
+export function readRecovery(accountId: string, projectId: string, signal: AbortSignal): Promise<RecoveryPackage | undefined> {
+  return transaction([accountId, projectId], signal, 'readonly',
+    cursor => cursor ? storedRecovery(cursor, accountId, projectId) : undefined);
+}
+
 export function readWork(base: WorkBase, signal: AbortSignal) {
   return transaction([base.accountId, base.ref.id], signal, 'readonly', cursor => read(base, cursor));
 }
@@ -211,6 +251,7 @@ export async function writeWork(
   try { snapshot = structuredClone(work); }
   catch { throw new OfflineWorkError('Could not save these changes. Check your edits and try again.'); }
   restore(base, snapshot);
+  const metadata = snapshotRecovery(base);
   return transaction(key, signal, 'readwrite', (cursor, store) => {
     const current = read(base, cursor);
     if (current.decisions) throw new OfflineWorkError('Reconnect to finish syncing the chosen position before editing.');
@@ -218,7 +259,9 @@ export async function writeWork(
       throw new OfflineWorkError('Another window changed this project. Reopen it before saving again.');
     }
     const generation = newId();
-    store.put({ format: 1, accountId, projectId, revision, integrity, etag, generation, work: snapshot }, key);
+    const recovery = cursor?.value.recovery ?? metadata;
+    store.put({ format: recovery ? 3 : 1, accountId, projectId, revision, integrity, etag,
+      generation, work: snapshot, ...(recovery && { recovery }) }, key);
     return generation;
   });
 }
@@ -229,6 +272,7 @@ export async function decideMove(
   signal.throwIfAborted();
   const key = [base.accountId, base.ref.id];
   const choice = { ...decision };
+  const metadata = snapshotRecovery(base);
   return transaction(key, signal, 'readwrite', (cursor, store) => {
     const current = read(base, cursor);
     if (!cursor || current.generation !== generation) {
@@ -243,7 +287,9 @@ export async function decideMove(
     }
     restore(base, current.work, decisions);
     const next = newId();
-    store.put({ ...cursor.value, format: 2, generation: next, decisions }, key);
+    const recovery = cursor.value.recovery ?? metadata;
+    store.put({ ...cursor.value, format: recovery ? 3 : 2, generation: next, decisions,
+      ...(recovery && { recovery }) }, key);
     return next;
   });
 }

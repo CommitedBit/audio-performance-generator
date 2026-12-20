@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { accountSignal, lockDownloads, resetAccountScope } from './accountScope';
 import { accountRequest, requestSession } from './accounts';
+import { packageState } from './packageStore';
 import { prepareEditor } from './editorShell';
 import { rememberDownloads } from './offlineLibrary';
-import { sealPackage } from './packageIntegrity';
+import { recoveryPackage, sealPackage, type SealedPackage } from './packageIntegrity';
 import { listProjects, type LibraryProject } from './library';
-import { downloadProject, inspectDownloads, refreshSyncedDownload, type Package } from './downloads';
+import { downloadProject, inspectDownloads, refreshSyncedDownload, repairDownload, type Package } from './downloads';
 
 vi.mock('./editorShell', () => ({ prepareEditor: vi.fn() }));
 const pendingWork = vi.hoisted(() => vi.fn(async () => false));
@@ -16,7 +17,7 @@ vi.mock('./offlineLibrary', () => ({
   rememberDownloads: vi.fn(async () => {}), retireWithdrawn: vi.fn(), editorWindow: 7 * 86400000,
 }));
 const disk = vi.hoisted(() => ({
-  open: vi.fn(), get: vi.fn(), put: vi.fn(), abort: vi.fn(), commit: vi.fn(),
+  open: vi.fn(), get: vi.fn(), put: vi.fn(), putAttempt: vi.fn(), abort: vi.fn(), commit: vi.fn(),
 }));
 vi.mock('idb-keyval', () => ({
   createStore: disk.open,
@@ -135,6 +136,7 @@ beforeEach(async () => {
           onWrite();
           next.old = structuredClone(value);
         } else {
+          disk.putAttempt(value);
           next.pending = structuredClone(value);
         }
       };
@@ -502,6 +504,90 @@ function confirmed(checked = String(instant), account = user.id, cache = 'no-sto
     'X-Story-Account': account, 'X-Story-Checked-At': checked, 'Cache-Control': cache,
   } });
 }
+it('can release a matching sync marker without writing a package', async () => {
+  pending = { token: 'sync/gen' };
+  disk.putAttempt.mockClear();
+  await packageState(user.id, row.id, accountSignal(), () => ({ release: true }));
+  expect(pending).toBeUndefined();
+  expect(disk.putAttempt).not.toHaveBeenCalled();
+  expect(disk.put).not.toHaveBeenCalled();
+  expect(old).toBeUndefined();
+});
+
+async function stale() {
+  const { original, response } = await synced();
+  queue(Response.json({ projects: [{ ...row, revision: 5 }] }, { headers: {
+    'X-Story-Account': user.id, 'Cache-Control': 'no-store', 'X-Story-Checked-At': '500',
+  } }));
+  const [item] = await listProjects(accountSignal());
+  send.mockClear();
+  return { item, snapshot: structuredClone(original) as SealedPackage, response };
+}
+
+it.each(['gone', 'truncated', 'corrupt', 'unreadable', 'row', 'all'])(
+  'repairs just the missing bytes of a stale snapshot without adopting a new base (%s)', async fault => {
+    const { item, snapshot, response } = await stale();
+    const original = structuredClone(snapshot);
+    const file = snapshot.audio[0];
+    if (fault === 'gone') Reflect.deleteProperty(file, 'blob');
+    if (fault === 'truncated') file.blob = new Blob(['ab'], { type: 'audio/wav' });
+    if (fault === 'corrupt') file.blob = new Blob(['bad'], { type: 'audio/wav' });
+    if (fault === 'unreadable') vi.spyOn(file.blob, 'arrayBuffer').mockRejectedValue(new Error());
+    if (fault === 'row') snapshot.audio.shift();
+    const all = fault === 'all';
+    const last = response.clone();
+    queue(response, recording(), ...(all ? [recording()] : []), last);
+    const result = await repairDownload(item, user.id, all ? recoveryPackage(snapshot) : snapshot, accountSignal());
+    expect(result).toEqual(original);
+    expect(result.integrity).toBe(original.integrity);
+    expect(await result.audio[0].blob.text()).toBe('abc');
+    if (!all) {
+      // Replacing a package can invalidate its original IndexedDB Blob handles.
+      expect(result.audio[1].blob).not.toBe(snapshot.audio.at(-1)?.blob);
+      expect(await result.audio[1].blob.text()).toBe('abc');
+    }
+    const manifest = '/api/v1/projects/sea/download';
+    expect(send.mock.calls.map(([url]) => url)).toEqual([manifest, '/api/v1/audio/a',
+      ...(all ? ['/api/v1/audio/b'] : []), manifest]);
+    expect(new Headers(send.mock.calls[1][1]?.headers).get('X-Story-Download')).toBe('"5-' + 'b'.repeat(64) + '"');
+    expect(disk.put).not.toHaveBeenCalled();
+  });
+
+it.each(['format', 'actor', 'role', 'wrong project', 'future', 'no grant', 'cancel', 'hash', 'changed',
+  'clock', 'tag', 'revoked', 'corrupt', 'different', 'duplicate', 'unrelated', 'seal', 'draft'])(
+  'preserves the old download on a repair mismatch (%s)', async fault => {
+    const { item, snapshot, response } = await stale();
+    Reflect.deleteProperty(snapshot.audio[0], 'blob');
+    if (fault === 'format') Object.assign(snapshot, { format: 4 });
+    if (fault === 'actor') snapshot.accountId = 'other';
+    if (fault === 'role') snapshot.role = 'editor';
+    if (fault === 'wrong project') snapshot.projectId = 'another';
+    if (fault === 'future') snapshot.revision = 6;
+    if (fault === 'hash') snapshot.audio[0].sha256 = 'f'.repeat(64);
+    if (fault === 'different') snapshot.audio[0].duration++;
+    if (fault === 'duplicate') snapshot.audio.push(snapshot.audio[1]);
+    if (fault === 'unrelated') snapshot.audio[0].audioId = 'other';
+    if (fault === 'seal') snapshot.integrity = 'a'.repeat(64);
+    if (fault === 'draft') snapshot.drafts.voice[0].text = 'altered';
+    const last = response.clone();
+    const data = await last.json();
+    if (fault === 'clock') data.checkedAt--;
+    if (fault === 'tag') data.etag = data.etag.replaceAll('b', 'c');
+    if (fault === 'changed') data.document.project.clips[0].start++;
+    const after = Response.json(data, { headers: {
+      'Cache-Control': 'no-store', 'X-Story-Role': 'owner', ETag: data.etag,
+    } });
+    queue(response, fault === 'corrupt' ? recording(new Uint8Array([1,2,3])) : recording(),
+      fault === 'revoked' ? new Response(null, { status: 403 }) : after);
+    const signal = fault === 'cancel' ? AbortSignal.abort() : accountSignal();
+    await expect(repairDownload(fault === 'no grant' ? { ...item } : item, user.id, snapshot, signal)).rejects.toThrow();
+    if (['format','actor','role','wrong project','future','no grant','cancel'].includes(fault)) {
+      expect(send).not.toHaveBeenCalled();
+    }
+    if (['hash','different','duplicate','unrelated'].includes(fault)) expect(send.mock.calls.length).toBeLessThan(2);
+    expect(disk.put).not.toHaveBeenCalled();
+  });
+
 async function storedEditor() {
   queue(reply({}, 'editor'), recording(), recording(), reply({}, 'editor'));
   await download(shared);

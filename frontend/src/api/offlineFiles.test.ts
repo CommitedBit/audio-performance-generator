@@ -18,6 +18,11 @@ let ref: OfflineRef;
 let cancel: AbortController;
 const open = () => openOffline('ada', ref, cancel.signal);
 
+it('provides the verified recording descriptions without blobs to the local writer', async () => {
+  const { recovery } = await open();
+  expect(recovery).toEqual({ ...saved, audio: saved.audio.map(({ blob, ...file }) => ({ ...file, type: blob.type })) });
+});
+
 async function fixture(role: 'owner' | 'editor') {
   const clip = { id: 'line', trackId: 't', audioId: 'a', label: 'Voice', start: 2, offset: 1, duration: 2,
     sourceDuration: 7, gain: .5, fadeIn: .25, fadeOut: .75 };
@@ -54,7 +59,7 @@ afterEach(() => {
 it('opens the verified timeline and author drafts and shares verification across simultaneous clips', async () => {
   const hashes = saved.audio.map(f => vi.spyOn(f.blob, 'arrayBuffer'));
   const result = await open();
-  expect(Object.keys(result).sort()).toEqual(['checkedAt', 'drafts', 'etag', 'load', 'project']);
+  expect(Object.keys(result).sort()).toEqual(['checkedAt', 'drafts', 'etag', 'load', 'project', 'recovery']);
   expect(result.drafts).toEqual(saved.drafts);
   expect(result.etag).toBe(saved.etag);
   expect(result.checkedAt).toBe(checkedAt);

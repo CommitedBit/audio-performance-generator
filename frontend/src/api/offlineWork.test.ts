@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { newId } from '../lib/id';
 import { submission } from './drafts';
+import { documentFor } from './library';
+import type { RecoveryPackage } from './packageIntegrity';
 import {
-  acknowledgeWork, decideMove, hasWork, OfflineWorkError, readWork, writeWork,
+  acknowledgeWork, decideMove, hasWork, OfflineWorkError, readRecovery, readWork, writeWork,
   type MoveDecision, type OfflineWork, type WorkBase,
 } from './offlineWork';
 
@@ -10,7 +12,7 @@ const disk = vi.hoisted(() => ({ open: vi.fn(), put: vi.fn() }));
 vi.mock('idb-keyval', async importOriginal => ({ ...await importOriginal(), createStore: disk.open }));
 
 const signal = new AbortController().signal;
-const clip = { id: 'line', trackId: 'voice', audioId: 'a', blobId: 'sea:a', projectId: 'sea',
+const clip = { id: 'line', label: 'Line', trackId: 'voice', audioId: 'a', blobId: 'sea:a', projectId: 'sea',
   start: 3, offset: 1, duration: 5, sourceDuration: 8, gain: 1, fadeIn: 0, fadeOut: 0 };
 const settings = { model: 'local', voice: '', seconds: null };
 const base: WorkBase = {
@@ -356,6 +358,90 @@ const second: MoveDecision = {
 const newer: MoveDecision = {
   ...choice, saved: 7, revision: 6, etag: '"6-' + 'd'.repeat(64) + '"', use: 'mine', requestId: newId(),
 };
+
+const recovery: RecoveryPackage = {
+  format: 1, accountId: base.accountId, projectId: base.ref.id, role: base.ref.role, checkedAt: 100,
+  revision: base.ref.revision, etag: base.etag, integrity: base.ref.integrity, drafts: base.drafts,
+  document: documentFor(positions.project),
+  audio: [{ audioId: 'a', bytes: 384044, duration: 8, sha256: 'c'.repeat(64), type: 'audio/wav' }],
+};
+const recoverable = { ...positions, recovery };
+
+it('commits the recovery metadata with the exact queue and keeps it across edits and choices', async () => {
+  const incoming = structuredClone(recovery);
+  const saving = writeWork({ ...positions, recovery: incoming }, queue, undefined, signal);
+  incoming.drafts.voice[0].text = 'Later';
+  incoming.audio[0].type = 'changed';
+  const first = await saving;
+  expect(disk.put).toHaveBeenCalledOnce();
+  expect(rows.get(key)).toEqual({ format: 3, accountId: 'ada', projectId: 'sea', generation: first,
+    integrity: base.ref.integrity, revision: 3, etag: base.etag, work: queue, recovery });
+  expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
+  expect(await readRecovery('bea', 'sea', signal)).toBeUndefined();
+  expect(await readRecovery('ada', 'lake', signal)).toBeUndefined();
+  const changed = await writeWork(positions, queue, first, signal);
+  expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
+  const chosen = await decideMove(positions, changed, choice, signal);
+  expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
+  const last = await decideMove(recoverable, chosen, newer, signal);
+  expect(rows.get(key)).toMatchObject({ format: 3, generation: last, recovery });
+  expect(await readWork(positions, signal)).toMatchObject({ generation: last, work: queue, decisions: [newer] });
+  await expect(acknowledgeWork(positions, chosen, signal)).rejects.toThrow(OfflineWorkError);
+  expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
+  await acknowledgeWork(positions, last, signal);
+  expect(await readRecovery('ada', 'sea', signal)).toBeUndefined();
+});
+
+it('keeps legacy formats readable and adds recovery only on an authorized next write', async () => {
+  const first = await writeWork(positions, queue, undefined, signal);
+  expect(rows.get(key)).toMatchObject({ format: 1 });
+  expect(await readRecovery('ada', 'sea', signal)).toBeUndefined();
+  const original = rows.get(key);
+  await expect(writeWork(recoverable, queue, newId(), signal)).rejects.toThrow(OfflineWorkError);
+  expect(rows.get(key)).toBe(original);
+  beforeCommit = async () => { throw new DOMException('full', 'QuotaExceededError'); };
+  await expect(writeWork(recoverable, queue, first, signal)).rejects.toThrow(/free space/i);
+  expect(rows.get(key)).toBe(original);
+  beforeCommit = async () => {};
+  await writeWork(recoverable, queue, first, signal);
+  expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
+  rows.set(key, original);
+  const chosen = await decideMove(positions, first, choice, signal);
+  expect(rows.get(key)).toMatchObject({ format: 2 });
+  expect(await readRecovery('ada', 'sea', signal)).toBeUndefined();
+  const last = await decideMove(recoverable, chosen, second, signal);
+  expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
+  expect(await readWork(positions, signal)).toMatchObject({ generation: last, decisions: [choice, second] });
+});
+
+it('refuses media and a recovery base from another download before recording any work', async () => {
+  const lake = { projectId: 'lake', document: documentFor({ ...positions.project, id: 'lake' }) };
+  for (const patch of [{ accountId: 'bea' }, lake, { revision: 4, etag: '"4-' + 'a'.repeat(64) + '"' }, { role: 'owner' },
+    { etag: '"3-' + 'c'.repeat(64) + '"' }, { integrity: 'd'.repeat(64) },
+    { audio: [{ ...recovery.audio[0], blob: new Blob(['private']) }] }]) {
+    const invalid = { ...recovery, ...patch } as RecoveryPackage;
+    await expect(writeWork({ ...positions, recovery: invalid }, queue, undefined, signal)).rejects.toThrow(OfflineWorkError);
+  }
+  expect(disk.put).not.toHaveBeenCalled();
+});
+
+it('withholds damaged or unbound recovery rows and preserves them on failed reads and writes', async () => {
+  const generation = await writeWork(recoverable, queue, undefined, signal);
+  const saved = rows.get(key) as object;
+  for (const patch of [{ format: 4 }, { format: 1 }, { recovery: undefined }, { extra: true },
+    { accountId: 'bea' }, { projectId: 'lake' }, { generation: 'x' }, { revision: 5 },
+    { integrity: 'c'.repeat(64) }, { etag: '"3-' + 'c'.repeat(64) + '"' }, { decisions: [] },
+    { recovery: { ...recovery, accountId: 'bea' } }, { recovery: { ...recovery, audio: [] } }]) {
+    const damaged = { ...saved, ...patch };
+    rows.set(key, damaged);
+    await expect(readRecovery('ada', 'sea', signal)).rejects.toThrow(OfflineWorkError);
+    await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(writeWork(recoverable, queue, generation, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(decideMove(recoverable, generation, choice, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(acknowledgeWork(positions, generation, signal)).rejects.toThrow(OfflineWorkError);
+    expect(rows.get(key)).toBe(damaged);
+  }
+});
 
 it('persists one choice per clip and refreshes only the disputed edit without rewriting the queue', async () => {
   const original = await writeWork(positions, queue, undefined, signal);
