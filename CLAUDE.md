@@ -115,6 +115,12 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   incomplete after acknowledging the work and skip the manifest.
   Viewer and Listener rows may report retained work without reading
   any private content. Never redirect a queue to a copy or new login.
+- Bind withdrawal to the approval ID through its opaque tag. Identical
+  WAVs and story versions can be approved twice. Check rights and the
+  tag under the writer lock. Keep the old approval until a replacement
+  commits. Both approval and withdrawal invalidate pending previews in
+  that same transaction. Reject a preview if its approval baseline changed
+  during rendering.
 - A Listener receives only the approved WAV. Never render the live story,
   open its sources or use a pending preview to satisfy a listen request.
   Poll only approval metadata. Verify the exact audio outside the read

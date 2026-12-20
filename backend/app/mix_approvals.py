@@ -11,7 +11,7 @@ from . import catalog, sessions
 
 
 class Conflict(RuntimeError):
-    """The requested preview is no longer the one this session can approve."""
+    """The requested preview or approval is no longer current."""
 
 
 class ExpiredSession(Conflict):
@@ -139,3 +139,21 @@ def fetch_audio(db: sqlite3.Connection, project: str) -> tuple[str, str, bytes] 
 def verify_audio(wav: bytes, digest: str) -> None:
     if _checksum(wav) != digest:
         raise catalog.CatalogError("Stored mix changed")
+
+
+def approval_tag(db: sqlite3.Connection, project: str) -> str | None:
+    current = published(db, project)
+    if current is None:
+        return None
+    # Reapproving the same WAV must invalidate an older withdrawal request.
+    return f'"mix-{hashlib.sha256(current[0].encode()).hexdigest()}"'
+
+
+def withdraw(db: sqlite3.Connection, actor: str, project: str, token: str, tag: str) -> None:
+    _session(db, actor, token)
+    current = approval_tag(db, project)
+    if current is None or current != tag:
+        raise Conflict
+    # Invalidate every outstanding replacement under the same writer lock.
+    db.execute("DELETE FROM approved_mixes WHERE project_id=?", (project,))
+    db.execute("DELETE FROM mix_previews WHERE project_id=?", (project,))

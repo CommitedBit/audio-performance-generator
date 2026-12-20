@@ -3,20 +3,21 @@ import { parseVersion } from './library';
 
 export type MixScope = { accountId: string; id: string; signal: AbortSignal };
 type Version = ReturnType<typeof parseVersion>;
+export type Approval = Version & { tag: string };
 export type Preview = Version & { preview: string; sha256: string; blob: Blob };
 export class MixError extends Error {}
 
 const digest = /^[a-f0-9]{64}$/;
 
 async function request(
-  { accountId, id, signal }: MixScope, action: 'approval' | 'preview' | 'approve' | 'listen' | 'listen/status',
+  { accountId, id, signal }: MixScope, action: 'approval' | 'preview' | 'approve' | 'withdraw' | 'listen' | 'listen/status',
   ifMatch?: string, mix?: Preview,
 ) {
   signal.throwIfAborted();
   if (!/^[\w-]{1,64}$/.test(id) || typeof currentSession !== 'object' || currentSession.id !== accountId) {
     throw new MixError('access');
   }
-  const method = action === 'preview' || action === 'approve' ? 'POST' : 'GET';
+  const method = action === 'preview' || action === 'approve' || action === 'withdraw' ? 'POST' : 'GET';
   const response = await accountRequest(`projects/${id}/mix/${action}`, method,
     undefined, signal, accountId, { projectId: id, ifMatch, mix });
   signal.throwIfAborted();
@@ -28,14 +29,27 @@ async function request(
   return response;
 }
 
+// Even approving the very same WAV a second time creates a new publication.
+// A timeline ETag or content digest cannot identify what the user saw.
+function approval(response: Response, version: string): Approval {
+  const tag = response.headers.get('X-Story-Approval-Tag');
+  if (!tag || !/^"mix-[a-f0-9]{64}"$/.test(tag)) throw new MixError('unavailable');
+  return { ...parseVersion(version), tag };
+}
+
+function unapproved(response: Response) {
+  if (response.headers.has('X-Story-Approval-Tag')) throw new MixError('unavailable');
+  return null;
+}
+
 async function receipt(response: Response, signal: AbortSignal) {
   const { approved } = await response.json();
   signal.throwIfAborted();
-  if (approved === null) return null;
+  if (approved === null) return unapproved(response);
   if (typeof approved?.version !== 'string' || typeof approved.sha256 !== 'string' || !digest.test(approved.sha256)) {
     throw new MixError('unavailable');
   }
-  return { ...parseVersion(approved.version), sha256: approved.sha256 as string };
+  return { ...approval(response, approved.version), sha256: approved.sha256 as string };
 }
 
 export async function mixStatus(scope: MixScope) {
@@ -61,7 +75,8 @@ export async function previewMix(scope: MixScope, etag: string) {
   if (Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('') !== sha256) {
     throw new MixError('unavailable');
   }
-  return { approved: shared === null ? null : parseVersion(shared), audio: { ...version, preview, sha256, blob } };
+  return { approved: shared === null ? unapproved(response) : approval(response, shared),
+    audio: { ...version, preview, sha256, blob } };
 }
 
 export async function approveMix(scope: MixScope, preview: Preview) {
@@ -70,6 +85,11 @@ export async function approveMix(scope: MixScope, preview: Preview) {
   const approved = await receipt(response, scope.signal);
   if (approved?.etag !== preview.etag || approved.sha256 !== preview.sha256) throw new MixError('unavailable');
   return approved;
+}
+
+export async function withdrawMix(scope: MixScope, current: Approval) {
+  const response = await request(scope, 'withdraw', current.tag);
+  if (await receipt(response, scope.signal) !== null) throw new MixError('unavailable');
 }
 
 export function isPublishedMix(value: unknown): value is { sha256: string } {

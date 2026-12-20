@@ -32,7 +32,15 @@ const button = (name: string) => [...host.querySelectorAll('button')].find(b => 
 const audio = () => host.querySelector('audio')!;
 const click = (name: string) => act(async () => button(name).click());
 const check = () => act(async () => { window.dispatchEvent(new Event('focus')); });
-const approved = (n: number | null) => Response.json({ approved: n === null ? null : { version: tag(n), sha256 } });
+const publication = (digit = 'a') => '"mix-' + digit.repeat(64) + '"';
+const approvalHeader = 'X-Story-Approval-Tag';
+function approved(n: number | null, current: string | null = n === null ? null : publication()) {
+  return Response.json({ approved: n === null ? null : { version: tag(n), sha256 } },
+    { headers: current === null ? {} : { [approvalHeader]: current } });
+}
+const baseline = (n: number, current = publication()) => ({
+  'X-Story-Approved-Version': tag(n), [approvalHeader]: current,
+});
 const denied = (status: number) => new Response('sensitive server text', { status });
 function wav(headers: Record<string, string> = {}, body = bytes, status = 200) {
   return new Response(body, { status, headers: { 'Content-Type': 'audio/wav', 'X-Story-Version': tag(1),
@@ -236,7 +244,7 @@ it('never confirms a receipt for a different version', async () => {
 
 it('keeps an uncertain approval visible without reporting the old status if the recheck fails', async () => {
   request.mockResolvedValueOnce(approved(3))
-    .mockResolvedValueOnce(wav({ 'X-Story-Approved-Version': tag(3) }))
+    .mockResolvedValueOnce(wav(baseline(3)))
     .mockRejectedValueOnce(new Error('lost response'))
     .mockResolvedValueOnce(denied(503));
   await mount();
@@ -285,7 +293,8 @@ it('rejects a late approval after leaving and reopening the same project', async
 
 it('never turns a mismatched digest into an approval receipt', async () => {
   await preview();
-  request.mockResolvedValueOnce(Response.json({ approved: { version: tag(1), sha256: 'b'.repeat(64) } }))
+  request.mockResolvedValueOnce(Response.json({ approved: { version: tag(1), sha256: 'b'.repeat(64) } },
+    { headers: { [approvalHeader]: publication() } }))
     .mockResolvedValueOnce(approved(null));
   await click('Approve version 1 for Listeners');
   expect(section()?.textContent).toContain('Approval unconfirmed.');
@@ -304,7 +313,7 @@ it.each([401, 403])('hides the player and status after a %i approval response', 
 
 it('uses the approval baseline returned with audio and retires it when another person approves', async () => {
   request.mockResolvedValueOnce(approved(null))
-    .mockResolvedValueOnce(wav({ 'X-Story-Approved-Version': tag(1) }))
+    .mockResolvedValueOnce(wav(baseline(1)))
     .mockResolvedValueOnce(approved(2));
   await mount();
   await click('Preview version 1');
@@ -339,4 +348,249 @@ it('periodically rechecks an Editor grant and stops showing the preview on loss'
   } finally {
     vi.useRealTimers();
   }
+});
+
+const withdraw = (n: number) => 'Withdraw version ' + n + ' from Listeners';
+async function shared() {
+  request.mockResolvedValueOnce(approved(3));
+  await mount();
+}
+async function replacement() {
+  await shared();
+  request.mockResolvedValueOnce(wav(baseline(3)));
+  await click('Preview version 1');
+}
+
+it.each(['owner', 'editor'] as const)('lets an authorized %s withdraw the exact shared mix on an empty timeline', async role => {
+  open(role);
+  store.setState(s => ({ project: { ...s.project, clips: [] } }));
+  await shared();
+  expect(button('Preview version 1').disabled).toBe(true);
+  expect(button(withdraw(3)).disabled).toBe(false);
+  request.mockResolvedValueOnce(approved(null));
+  await click(withdraw(3));
+  expect(request.mock.calls.map(([path]) => path)).toEqual([mix + 'approval', mix + 'withdraw']);
+  const init = request.mock.calls[1][1]!;
+  expect(init).toMatchObject({ method: 'POST', credentials: 'same-origin', mode: 'same-origin',
+    redirect: 'error', cache: 'no-store' });
+  expect(init.body).toBeUndefined();
+  expect([...new Headers(init.headers)]).toEqual([['if-match', publication()],
+    ['x-story-account', 'author'], ['x-story-project', 'river']]);
+  expect(section()?.textContent).toContain('No version approved.');
+  expect(section()?.textContent).toContain('Version 3 withdrawn from Listeners.');
+  expect(button(withdraw(3))).toBeUndefined();
+  expect(section()?.textContent).not.toContain(publication());
+  request.mockResolvedValueOnce(approved(4, publication('c')));
+  await check();
+  expect(section()?.textContent).not.toContain('withdrawn');
+  expect(button(withdraw(4))).toBeDefined();
+});
+
+it('uses the new approval tag after replacing an older mix', async () => {
+  await replacement();
+  expect(section()?.textContent).toContain('Approval will replace version 3 for Listeners.');
+  expect(button(withdraw(3))).toBeDefined();
+  request.mockResolvedValueOnce(approved(1, publication('c')));
+  await click('Approve version 1 for Listeners');
+  expect(section()?.textContent).toContain('Version 1 approved for Listeners.');
+  expect(button(withdraw(3))).toBeUndefined();
+  request.mockResolvedValueOnce(approved(null));
+  await click(withdraw(1));
+  expect(new Headers(request.mock.calls[3][1]?.headers).get('If-Match')).toBe(publication('c'));
+});
+
+it('can withdraw after a failed replacement render', async () => {
+  await shared();
+  request.mockResolvedValueOnce(denied(422));
+  await click('Preview version 1');
+  expect(section()?.textContent).toContain('Preview unavailable.');
+  expect(section()?.textContent).toContain('Version 3 approved for Listeners.');
+  expect(button(withdraw(3)).disabled).toBe(false);
+  expect(request.mock.calls.map(([path]) => path)).toEqual([mix + 'approval', mix + 'preview']);
+});
+
+it('keeps the shared mix and withdraw action when a replacement write fails', async () => {
+  await replacement();
+  request.mockResolvedValueOnce(denied(503)).mockResolvedValueOnce(approved(3));
+  await click('Approve version 1 for Listeners');
+  expect(section()?.textContent).toContain('Approval unconfirmed.');
+  expect(section()?.textContent).toContain('Version 3 approved for Listeners.');
+  expect(audio()).toBeNull();
+  expect(button(withdraw(3)).disabled).toBe(false);
+});
+
+it('withdraws during a slow render and discards its late response', async () => {
+  await shared();
+  const finish = later();
+  await click('Preview version 1');
+  expect(section()?.textContent).toContain('Preparing preview…');
+  expect(button(withdraw(3)).disabled).toBe(false);
+  request.mockResolvedValueOnce(approved(null));
+  await click(withdraw(3));
+  expect(request.mock.calls[1][1]?.signal?.aborted).toBe(true);
+  await act(async () => finish(wav(baseline(3))));
+  expect(request.mock.calls.map(([path]) => path)).toEqual([mix + 'approval', mix + 'preview', mix + 'withdraw']);
+  expect(section()?.textContent).toContain('No version approved.');
+  expect(make).not.toHaveBeenCalled();
+  expect(button('Approve version 1 for Listeners')).toBeUndefined();
+});
+
+it('drops a loaded preview before withdrawal and blocks competing writes and refreshes', async () => {
+  await replacement();
+  const finish = later();
+  const remove = button(withdraw(3));
+  act(() => { remove.click(); remove.click(); });
+  expect(audio()).toBeNull();
+  expect(revoke).toHaveBeenCalledOnce();
+  expect(pause).toHaveBeenCalled();
+  expect(button('Approve version 1 for Listeners')).toBeUndefined();
+  expect(button('Preview version 1').disabled).toBe(true);
+  expect(section()?.textContent).toContain('Withdrawing mix…');
+  await check();
+  expect(request).toHaveBeenCalledTimes(3);
+  await act(async () => finish(approved(null)));
+  expect(section()?.textContent).toContain('Version 3 withdrawn from Listeners.');
+});
+
+it('prevents withdrawal while a replacement is committing', async () => {
+  await replacement();
+  const finish = later();
+  await click('Approve version 1 for Listeners');
+  expect(button(withdraw(3)).disabled).toBe(true);
+  await click(withdraw(3));
+  expect(request).toHaveBeenCalledTimes(3);
+  await act(async () => finish(approved(1, publication('d'))));
+  expect(button(withdraw(1)).disabled).toBe(false);
+});
+
+it('withdraws the approval returned with the preview even after a same-version change', async () => {
+  await shared();
+  request.mockResolvedValueOnce(wav(baseline(3, publication('b')))).mockResolvedValueOnce(approved(null));
+  await click('Preview version 1');
+  await click(withdraw(3));
+  expect(new Headers(request.mock.calls[2][1]?.headers).get('If-Match')).toBe(publication('b'));
+});
+
+it('expires a preview on a new approval of the same bytes and version', async () => {
+  await replacement();
+  request.mockResolvedValueOnce(approved(3, publication('b')));
+  await check();
+  expect(audio()).toBeNull();
+  expect(revoke).toHaveBeenCalledOnce();
+  expect(section()?.textContent).toContain('This preview has expired.');
+  expect(button(withdraw(3))).toBeDefined();
+});
+
+it('refreshes a contested withdrawal without repeating it on a new publication', async () => {
+  await shared();
+  request.mockResolvedValueOnce(denied(409)).mockResolvedValueOnce(approved(3, publication('b')));
+  await click(withdraw(3));
+  expect(section()?.textContent).toContain('The approved mix changed. Check the current version before withdrawing.');
+  expect(section()?.textContent).not.toContain('withdrawn');
+  expect(request.mock.calls.map(([path]) => path)).toEqual([mix + 'approval', mix + 'withdraw', mix + 'approval']);
+  request.mockResolvedValueOnce(approved(null));
+  await click(withdraw(3));
+  expect(new Headers(request.mock.calls[3][1]?.headers).get('If-Match')).toBe(publication('b'));
+});
+
+it('never retries an unanswered withdrawal and shows the uncertain outcome through an outage', async () => {
+  await shared();
+  request.mockRejectedValueOnce(new Error('sensitive')).mockResolvedValueOnce(denied(503));
+  await click(withdraw(3));
+  expect(section()?.textContent).toContain('Withdrawal unconfirmed.');
+  expect(section()?.textContent).not.toMatch(/withdrawn|approved for Listeners|No version approved|sensitive/);
+  expect(button(withdraw(3))).toBeUndefined();
+  request.mockResolvedValueOnce(approved(null));
+  await click('Refresh approval');
+  expect(section()?.textContent).toContain('No version approved.');
+  expect(request.mock.calls.filter(([, o]) => o?.method === 'POST')).toHaveLength(1);
+});
+
+it.each([approved(3), approved(null, publication()), denied(500)])(
+  'never confirms withdrawal on an invalid receipt %#', async response => {
+    await shared();
+    request.mockResolvedValueOnce(response).mockResolvedValueOnce(approved(3));
+    await click(withdraw(3));
+    expect(section()?.textContent).toContain('Withdrawal unconfirmed.');
+    expect(section()?.textContent).not.toContain('withdrawn');
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+it.each([401, 403])('hides the panel on %i during withdrawal', async status => {
+  await replacement();
+  request.mockResolvedValueOnce(denied(status));
+  await click(withdraw(3));
+  expect(section()).toBeNull();
+  expect(revoke).toHaveBeenCalledOnce();
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
+it('never restores an old approval after withdrawal', async () => {
+  await shared();
+  const finish = later();
+  await check();
+  request.mockResolvedValueOnce(approved(null));
+  await click(withdraw(3));
+  expect(request.mock.calls[1][1]?.signal?.aborted).toBe(true);
+  await act(async () => finish(approved(3)));
+  expect(button(withdraw(3))).toBeUndefined();
+  expect(section()?.textContent).toContain('No version approved.');
+});
+
+it('ignores a late withdrawal after reopening', async () => {
+  await shared();
+  const finish = later();
+  await click(withdraw(3));
+  request.mockResolvedValueOnce(approved(4));
+  await act(async () => open());
+  expect(request.mock.calls[1][1]?.signal?.aborted).toBe(true);
+  await act(async () => finish(approved(null)));
+  expect(button(withdraw(4))).toBeDefined();
+  expect(section()?.textContent).not.toContain('withdrawn');
+});
+
+it.each([null, 'W/' + publication(), publication('B'), publication('z'), tag(1), '"mix-123"'])(
+  'blocks an approval without a strong publication tag %#', async current => {
+    await shared();
+    request.mockResolvedValueOnce(approved(3, current));
+    await check();
+    expect(section()?.textContent).toContain('Approval status unavailable.');
+    expect(button(withdraw(3))).toBeUndefined();
+  });
+
+it.each<Record<string, string>>([{ 'X-Story-Approved-Version': tag(3) }, { [approvalHeader]: publication() }, baseline(3, tag(3))])(
+  'rejects an inconsistent preview baseline %#', async headers => {
+    await shared();
+    request.mockResolvedValueOnce(wav(headers));
+    await click('Preview version 1');
+    expect(audio()).toBeNull();
+    expect(section()?.textContent).toContain('Preview unavailable.');
+  });
+
+it('does not confirm approval with an absent publication tag', async () => {
+  await preview();
+  request.mockResolvedValueOnce(approved(1, null)).mockResolvedValueOnce(approved(null));
+  await click('Approve version 1 for Listeners');
+  expect(section()?.textContent).toContain('Approval unconfirmed.');
+  expect(section()?.textContent).not.toContain('Version 1 approved');
+});
+
+it('refreshes immediately when another approver withdraws while rendering', async () => {
+  await shared();
+  request.mockResolvedValueOnce(denied(409)).mockResolvedValueOnce(approved(null));
+  await click('Preview version 1');
+  expect(request.mock.calls.map(([path]) => path)).toEqual([mix + 'approval', mix + 'preview', mix + 'approval']);
+  expect(section()?.textContent).toContain('No version approved.');
+  expect(section()?.textContent).toContain('This preview has expired.');
+  expect(button(withdraw(3))).toBeUndefined();
+  expect(audio()).toBeNull();
+});
+
+it('clears a ready preview when another approver withdraws', async () => {
+  await replacement();
+  request.mockResolvedValueOnce(approved(null));
+  await check();
+  expect(section()?.textContent).toContain('No version approved.');
+  expect(button('Approve version 1 for Listeners')).toBeUndefined();
+  expect(revoke).toHaveBeenCalledOnce();
 });

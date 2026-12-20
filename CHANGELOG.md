@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners and individually authorized Editors can withdraw a Listener mix
+  even during a replacement preview. A failed replacement keeps the old
+  recording available. A stale tab cannot withdraw a newer approval.
 - Listeners can play the approved mix online from Shared projects.
   The player checks the audio and current access. Private previews,
   separate recordings and later edits stay out of playback.

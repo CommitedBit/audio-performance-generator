@@ -1,18 +1,34 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { accountSignal, onAccessPaused, pausePlayback } from '../api/accountScope';
-import { approveMix, MixError, mixStatus, previewMix, type Preview } from '../api/mixes';
+import { approveMix, MixError, mixStatus, previewMix, withdrawMix, type Approval, type Preview } from '../api/mixes';
 import projects, { type ProjectState } from '../store/useProjectStore';
 import './ListenerMix.css';
 
 type Server = NonNullable<ProjectState['server']>;
-type Action = { kind: 'preview'; etag: string } | { kind: 'approve'; audio: Preview };
+type Action =
+  | { kind: 'preview'; etag: string }
+  | { kind: 'approve'; audio: Preview }
+  | { kind: 'withdraw'; current: Approval };
 type Panel = {
-  approved?: { etag: string; revision: number } | null;
+  approved?: Approval | null;
+  notice?: string;
   audio?: Preview;
   pending?: Action['kind'];
   error?: string;
 };
 const expired = 'This preview has expired. Preview the saved version again.';
+
+function failure(action: Action, reason: string) {
+  if (action.kind === 'withdraw') {
+    return reason === 'expired'
+      ? 'The approved mix changed. Check the current version before withdrawing.'
+      : 'Withdrawal unconfirmed. Check the approved version before trying again.';
+  }
+  if (reason === 'expired') return expired;
+  if (action.kind === 'approve') return 'Approval unconfirmed. Check the approved version before trying again.';
+  return reason === 'changed' ? 'The timeline changed. Preview the latest saved version.'
+    : 'Preview unavailable. Check the saved recordings and try again.';
+}
 
 function Player({ audio }: { audio: Preview }) {
   const player = useRef<HTMLAudioElement>(null);
@@ -55,14 +71,16 @@ export default function ListenerMix({ server, canPreview }: { server: Server; ca
     const visit = new AbortController();
     const session = accountSignal();
     let pending: AbortController | undefined;
-    let writing = false;
+    let active: Action['kind'] | undefined;
     function retire() {
       visit.abort();
       setPanel(undefined);
     }
     async function run(action?: Action) {
-      if (writing || visit.signal.aborted) return;
-      writing = !!action;
+      // A slow render must never hold up withdrawal. Keep actual changes
+      // serialized and let only the most recent request update this visit.
+      if (visit.signal.aborted || (active && !(active === 'preview' && action?.kind === 'withdraw'))) return;
+      active = action?.kind;
       pending?.abort();
       pending = new AbortController();
       const signal = AbortSignal.any([pending.signal, visit.signal, session]);
@@ -74,14 +92,22 @@ export default function ListenerMix({ server, canPreview }: { server: Server; ca
           if (action.kind === 'preview') {
             const next = await previewMix(scope, action.etag);
             if (!signal.aborted) setPanel(next);
+          } else if (action.kind === 'withdraw') {
+            await withdrawMix(scope, action.current);
+            if (!signal.aborted) setPanel({ approved: null,
+              notice: 'Version ' + action.current.revision + ' withdrawn from Listeners.' });
           } else {
             const approved = await approveMix(scope, action.audio);
             if (!signal.aborted) setPanel({ approved });
           }
         } else {
           const approved = await mixStatus(scope);
-          if (!signal.aborted) setPanel(p => p?.audio && p.approved?.etag !== approved?.etag
-            ? { approved, error: expired } : { ...p, approved });
+          if (!signal.aborted) setPanel(p => {
+            if (p?.approved?.tag === approved?.tag && p?.approved?.etag === approved?.etag) {
+              return { ...p, approved };
+            }
+            return { approved, error: p?.audio ? expired : p?.error };
+          });
         }
       } catch (e) {
         if (signal.aborted) return;
@@ -96,16 +122,13 @@ export default function ListenerMix({ server, canPreview }: { server: Server; ca
           setPanel(p => p && { error: p.error });
           return;
         }
-        // Approval is single use. Even a missing reply can mean the server accepted it.
-        refresh = action.kind === 'approve';
-        const error = reason === 'expired' ? expired : reason === 'changed'
-          ? 'The timeline changed. Preview the latest saved version.'
-          : refresh ? 'Approval unconfirmed. Check the approved version before trying again.'
-          : 'Preview unavailable. Check the saved recordings and try again.';
-        setPanel(p => p && { approved: refresh ? undefined : p.approved, error });
+        // A conflict can supersede a render in progress. A lost reply can
+        // mean a write succeeded. Read back the status without retrying.
+        refresh = action.kind !== 'preview' || reason === 'expired';
+        setPanel(p => p && { approved: refresh ? undefined : p.approved, error: failure(action, reason) });
       } finally {
         if (!signal.aborted) {
-          writing = false;
+          active = undefined;
           if (refresh) void run();
         }
       }
@@ -126,7 +149,7 @@ export default function ListenerMix({ server, canPreview }: { server: Server; ca
   }, [id, accountId, liveVisit]);
 
   if (!panel) return null;
-  const { approved, audio, pending, error } = panel;
+  const { approved, audio, pending, error, notice } = panel;
   return (
     <section className="panel listener-mix" aria-label="Listener mix">
       <div className="row">
@@ -135,6 +158,10 @@ export default function ListenerMix({ server, canPreview }: { server: Server; ca
           <div role="status" className="muted">{approved === undefined ? 'Approval status unavailable.' : approved
             ? `Version ${approved.revision} approved for Listeners.` : 'No version approved.'}</div>
         </div>
+        {approved && <button type="button" key={approved.tag} disabled={pending === 'approve' || pending === 'withdraw'}
+          onClick={() => send.current?.({ kind: 'withdraw', current: approved })}>
+          Withdraw version {approved.revision} from Listeners
+        </button>}
         {approved === undefined
           ? <button type="button" onClick={() => send.current?.()}>Refresh approval</button>
           : <button type="button" disabled={!canPreview || !!pending}
@@ -142,10 +169,13 @@ export default function ListenerMix({ server, canPreview }: { server: Server; ca
               Preview version {server.revision}
             </button>}
       </div>
-      {pending && <div role="status">{pending === 'preview' ? 'Preparing preview…' : 'Approving mix…'}</div>}
+      {notice && <div role="status">{notice}</div>}
+      {pending && <div role="status">{pending === 'preview' ? 'Preparing preview…'
+        : pending === 'withdraw' ? 'Withdrawing mix…' : 'Approving mix…'}</div>}
       {audio && <div className="row">
         <div>
           <strong>Preview of version {audio.revision}</strong>
+          {approved && <div className="muted">Approval will replace version {approved.revision} for Listeners.</div>}
           {audio.etag !== server.etag && <div className="warn">The timeline is now version {server.revision}.</div>}
         </div>
         <Player audio={audio} />
