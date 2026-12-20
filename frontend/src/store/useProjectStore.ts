@@ -45,6 +45,7 @@ export interface ProjectState {
     mergeEdits?: boolean;
     appendTakes?: boolean;
     liveVisit?: symbol;
+    watchRole?: boolean;
     activity?: boolean;
     liveStopped?: 'denied' | 'diverged';
     placement?: Placement;

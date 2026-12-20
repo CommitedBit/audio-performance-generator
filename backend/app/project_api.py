@@ -71,17 +71,22 @@ def _library(db: sqlite3.Connection, actor: str, project: str | None = None) -> 
         {"actor": actor, "project": project},
     )
     projects = [dict(row) for row in rows]
-    # A library hint only. The write transaction checks the role and grant
-    # again because either can change while the copy form is open.
-    if any(p["role"] == "editor" for p in projects) and db.execute("PRAGMA user_version").fetchone()[0] >= 11:
-        permitted = {r[0] for r in db.execute(
-            "SELECT g.project_id FROM editor_grants g JOIN projects p ON p.id = g.project_id "
-            "JOIN accounts a ON a.id = g.account_id WHERE a.kind = 'full' AND g.account_id = ? "
-            "AND g.permission = 'copy' AND g.grantor_id = p.owner_id", (actor,),
+    # Show only live grants from this project's current owner. Guest
+    # Editors can receive offline access but never permission to copy.
+    if any(p["role"] == "editor" for p in projects):
+        copy_available = db.execute("PRAGMA user_version").fetchone()[0] >= 11
+        permitted = {tuple(r) for r in db.execute(
+            "SELECT g.project_id, g.permission FROM editor_grants g JOIN projects p ON p.id = g.project_id "
+            "JOIN accounts a ON a.id = g.account_id WHERE g.account_id = ? AND g.grantor_id = p.owner_id "
+            "AND (g.permission = 'offline' OR (g.permission = 'copy' AND a.kind = 'full'))", (actor,),
         )}
         for item in projects:
-            if item["role"] == "editor" and item["id"] in permitted:
+            if item["role"] != "editor":
+                continue
+            if copy_available and (item["id"], "copy") in permitted:
                 item["canCopy"] = True
+            if (item["id"], "offline") in permitted:
+                item["canDownload"] = True
     return projects
 
 
@@ -204,6 +209,7 @@ def _command(
                     headers["X-Story-Activity"] = "1"
                     headers["X-Story-Merge"] = "1"
                     headers["X-Story-Append"] = "1"
+                    headers["X-Story-Watch"] = "1"
             else:
                 if project_id is not None and not match:
                     return error(428, "Open the project before saving.")
@@ -325,16 +331,21 @@ def _live_read(request: Request, project: str) -> Response:
             values = request.headers.getlist("x-story-since")
             if request.query_params or len(values) > 1:
                 raise ValueError
-            if not values:
+            watch = request.headers.getlist("x-story-watch")
+            if watch and (len(watch) != 1 or watch[0] not in ("owner", "editor", "viewer")):
+                raise ValueError
+            if not values and not watch:
                 return error(428, "Open the project before following changes.")
-            snapshot = story_documents.changed_story(db, project, values[0])
+            # A tab with a pending edit can follow access changes without
+            # requesting a snapshot it cannot yet safely apply.
+            snapshot = story_documents.changed_story(db, project, values[0]) if values else None
             headers = {**NO_STORE, "X-Story-Role": role, "X-Story-Live": "1"}
             if snapshot is None:
                 return Response(status_code=204, headers=headers)
             raw, tag = snapshot
             return Response(raw, media_type="application/json", headers={
                 **headers, "X-Story-Edits": "1", "X-Story-Activity": "1", "X-Story-Merge": "1",
-                "X-Story-Append": "1", "ETag": tag,
+                "X-Story-Append": "1", "X-Story-Watch": "1", "ETag": tag,
             })
     except PermissionError:
         return error(403, "Action unavailable")
@@ -366,7 +377,9 @@ async def _disconnected(request: Request, delay: float) -> bool:
 @router.get(_STORY + "/live")
 async def project_live(request: Request, project_id: str) -> Response:
     deadline = monotonic() + LIVE_WAIT
-    role = None
+    # Use the previous role only to wake immediately on changes between
+    # polls. The catalog supplies both authority and the returned role.
+    role = request.headers.get("x-story-watch")
     while True:
         reply = await run_in_threadpool(_live_read, request, project_id)
         remaining = deadline - monotonic()

@@ -11,11 +11,12 @@ function ready(state: ProjectState) {
     !pendingEdits.length && project === server.clean && (!phase || phase === 'done' || phase === 'failed');
 }
 
-// Only the mounted editor follows a shared story. A private draft has
-// its own writer and may remain dirty while the timeline advances.
-export function useLiveProject() {
+// Writers and playback outlive navigation. Keep checking access during
+// edits and away from the editor without fetching a replacement timeline.
+export function useLiveProject(inEditor: boolean) {
   const server = store(s => s.server);
-  const enabled = store(ready);
+  const followTimeline = store(ready) && inEditor;
+  const enabled = followTimeline || !!(server?.liveVisit && server.watchRole && !server.liveStopped);
   const [retrying, setRetrying] = useState<ProjectState['server']>();
 
   useEffect(() => {
@@ -28,12 +29,12 @@ export function useLiveProject() {
     // An aborted fetch may still finish parsing. Recheck the exact
     // acknowledged snapshot and any newer local work before installing it.
     const current = () => !controller.signal.aborted && !scope.aborted &&
-      store.getState().server === server && ready(store.getState());
+      store.getState().server === server && (!followTimeline || ready(store.getState()));
     const follow = async () => {
       if (!current()) return;
       let update: Awaited<ReturnType<typeof waitForProject>>;
       try {
-        update = await waitForProject(server, controller.signal);
+        update = await waitForProject(server, controller.signal, !followTimeline);
       } catch {
         if (!current()) return;
         setRetrying(server);
@@ -52,7 +53,7 @@ export function useLiveProject() {
       pausePlayback();
       if (!current()) return;
       if (update === 'denied' || update === 'diverged') {
-        store.setState({ server: { ...server, liveStopped: update }, playing: false });
+        store.setState({ server: { ...server, liveStopped: update }, playing: false, gesture: undefined });
         return;
       }
       const selected = store.getState().selectedClipId;
@@ -64,6 +65,6 @@ export function useLiveProject() {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [enabled, server]);
-  return enabled && retrying === server;
+  }, [enabled, followTimeline, server]);
+  return followTimeline && retrying === server;
 }

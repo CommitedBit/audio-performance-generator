@@ -796,6 +796,15 @@ still on screen. Keep the tab open. The editor checks again automatically.
 After a change in access or a server restore that invalidates your
 version, check **Projects** before reopening.
 
+On a server with role updates, the tab keeps checking access during
+a drag, a stalled save and visits to other pages. When the tab learns
+your role changed, playback stops and the story and private drafts
+disappear. Unsaved changes stay hidden in this tab until you discard
+them. A request that reached the server before the change may already
+have saved. Reopen from **Projects** to see what was saved. A Viewer
+can play shared recordings but cannot edit. A Listener cannot open
+the timeline or play its individual recordings.
+
 The browser uses same-origin HTTPS through the existing `/api/` proxy.
 Each `GET /api/v1/projects/{id}/live` waits up to eight seconds for a
 change. Forward the session cookie and the `X-Story-Account`,
@@ -804,6 +813,13 @@ complete quoted ETag of the confirmed story. Keep responses uncached.
 The supplied nginx configuration already forwards these headers and
 allows sufficient time. No separate port or upgrade handshake is needed.
 Receiving the exact same story again keeps playback running.
+
+When a story response includes `X-Story-Watch: 1`, also forward the
+browser's `X-Story-Watch` request header. It carries the last known
+role. A request with that header alone in place of the cursor checks
+access without sending story content. A disconnected tab can learn
+about a role change only after contact resumes. Revocation cannot
+recall audio already delivered.
 
 For **Retry save** on an editor that supports merging, forward
 `X-Story-Recover: 1` with the original `X-Story-Base` on
@@ -845,9 +861,11 @@ kill may leave a private `.play-*` file there.
 **Close project** returns to the personal editor. Personal generation
 and its scratch timeline remain separate from the server project.
 An empty story starts with three tracks. Adding project takes is pending.
-**Downloaded** lists only visible projects
-with a completed, verified download receipt for this account on this
-device. The download installer and offline reopening are pending. Playing
+**Downloaded** requires a verified download receipt for this account
+and device. Refreshing Projects also checks that you own the project
+or have the Editor role and the current Owner's offline grant
+(`canDownload` in the library). Guests can qualify. The download
+installer and offline reopening are pending. Playing
 a recording online never creates such a receipt.
 
 The library uses `GET /v1/projects?view=library`. Rows include

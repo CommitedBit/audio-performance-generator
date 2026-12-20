@@ -11,7 +11,9 @@ import type { Take } from './privateTakes';
 import { draftEditNumber, hasPendingDrafts } from '../store/useDrafts';
 import type { Project as Timeline, Track, Clip } from '../types/timeline';
 
-export type LibraryProject = Project & { updatedAt: number | null; revision: number | null; canCopy?: boolean };
+export type LibraryProject = Project & {
+  updatedAt: number | null; revision: number | null; canCopy?: boolean; canDownload?: boolean;
+};
 type RecordValue = Record<string, unknown>;
 
 function record(value: unknown): value is RecordValue {
@@ -33,6 +35,7 @@ function project(value: unknown): value is Project {
 
 function row(value: unknown): value is LibraryProject {
   if (!record(value) || (value.canCopy !== undefined && typeof value.canCopy !== 'boolean')) return false;
+  if (value.canDownload !== undefined && typeof value.canDownload !== 'boolean') return false;
   const { revision, updatedAt } = value;
   if (!project(value)) return false;
   if (value.role === 'listener') return revision === null && updatedAt === null;
@@ -184,6 +187,7 @@ export async function openProject(item: LibraryProject, signal: AbortSignal): Pr
   const project = timeline(data, item.id);
   const server = { accountId: actor.id, id: item.id, clean: project, ...version(response),
     liveVisit: response.headers.get('X-Story-Live') === '1' ? Symbol() : undefined,
+    watchRole: response.headers.get('X-Story-Watch') === '1',
     activity: response.headers.get('X-Story-Activity') === '1',
     mergeEdits: response.headers.get('X-Story-Merge') === '1',
     appendTakes: response.headers.get('X-Story-Append') === '1',
@@ -204,10 +208,14 @@ export async function openProject(item: LibraryProject, signal: AbortSignal): Pr
   return true;
 }
 
-export async function waitForProject(server: NonNullable<ProjectState['server']>, signal: AbortSignal) {
+export async function waitForProject(
+  server: NonNullable<ProjectState['server']>, signal: AbortSignal, accessOnly = false,
+) {
   const response = await accountRequest(`projects/${server.id}/live`, 'GET', undefined, signal,
-    server.accountId, { projectId: server.id, since: server.etag });
+    server.accountId, { projectId: server.id, since: accessOnly ? undefined : server.etag,
+      watchRole: server.watchRole ? server.role : undefined });
   if (response.status === 403) return 'denied';
+  if (accessOnly && response.status !== 204) invalid();
   if (response.status === 412) return 'diverged';
   if (response.status !== 200 && response.status !== 204) invalid();
   const role = response.headers.get('X-Story-Role');
@@ -225,6 +233,7 @@ export async function waitForProject(server: NonNullable<ProjectState['server']>
   if (next.revision < server.revision || (next.revision === server.revision && server.revision !== 0)) invalid();
   const project = timeline(await response.json(), server.id);
   return { project, server: { ...server, ...next, clean: project,
+    watchRole: server.watchRole || response.headers.get('X-Story-Watch') === '1',
     mergeEdits: response.headers.get('X-Story-Merge') === '1',
     appendTakes: response.headers.get('X-Story-Append') === '1',
     activity: response.headers.get('X-Story-Activity') === '1' } };
@@ -398,7 +407,8 @@ function applyPosition(server: NonNullable<ProjectState['server']>, choice: Posi
 
 export async function choosePosition(choice: PositionChoice, use: 'mine' | 'saved') {
   const { server, project } = store.getState();
-  if (!server || server.position !== choice || choice.checking || server.accountId !== account().id) return;
+  if (!server || server.liveStopped || server.position !== choice || choice.checking ||
+    server.accountId !== account().id) return;
   const scope = accountSignal();
   // Claim before the read. Even a double click can only authorize one change.
   const checking = { ...server, position: { ...choice, checking: true, error: undefined } };
@@ -472,7 +482,8 @@ function comparePosition(state: ProjectState, snapshot: Timeline, next: ReturnTy
 export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<void> {
   const { project, server, pendingEdits } = store.getState();
   if (server?.position) return;
-  if (!server || server.accountId !== account().id || server.role === 'viewer' || project.id !== server.id ||
+  if (!server || server.liveStopped || server.accountId !== account().id || server.role === 'viewer' ||
+    project.id !== server.id ||
     (retry && retry.sent.id !== server.id)) {
     throw new Error('You need editing access to save.');
   }
@@ -616,7 +627,7 @@ export async function placeTake(
 ) {
   const { project, server, saving, saveError } = store.getState();
   if (visit.aborted || typeof currentSession !== 'object' || currentSession.id !== author ||
-    !server || server.accountId !== author || server.id !== projectId || project.id !== projectId ||
+    !server || server.liveStopped || server.accountId !== author || server.id !== projectId || project.id !== projectId ||
     !id(projectId) || !id(take.audioId) || server.role === 'viewer' || saving || saveError ||
     project !== server.clean || project.clips.some(c => c.audioId === take.audioId)) return;
   if (retry) {
@@ -672,7 +683,7 @@ export async function placeTake(
 export async function projectAudio(projectId: string, audioId: string, signal?: AbortSignal) {
   const scope = accountSignal();
   const server = store.getState().server;
-  if (!server || server.accountId !== account().id || server.id !== projectId || !id(audioId)) {
+  if (!server || server.liveStopped || server.accountId !== account().id || server.id !== projectId || !id(audioId)) {
     throw new RecordingError('access');
   }
   const response = await accountRequest(`audio/${audioId}`, 'GET', undefined, signal, server.accountId, { projectId });
@@ -694,5 +705,10 @@ export async function projectAudio(projectId: string, audioId: string, signal?: 
   }
   scope.throwIfAborted();
   signal?.throwIfAborted();
+  const current = store.getState().server;
+  if (!current || current.liveStopped || current.liveVisit !== server.liveVisit ||
+    current.id !== projectId || current.role !== server.role || current.accountId !== server.accountId) {
+    throw new RecordingError('access');
+  }
   return blob;
 }

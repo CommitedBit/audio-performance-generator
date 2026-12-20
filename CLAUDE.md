@@ -130,8 +130,15 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   The gateway checks current access and reads in one read-only snapshot
   per check. Release the connection and worker before waiting. Listen for
   disconnects during the wait because a zero-time check can miss them
-  through the gateway middleware. Only story changes wake this reader.
+  through the gateway middleware. Access changes can also wake this reader.
   Private drafts and unplaced takes must never appear in its response.
+- With `X-Story-Watch: 1`, send the previous role on the next live
+  request. The hint never grants access. Omit the cursor during a
+  gesture, an unconfirmed save or navigation. A role-only reply cannot
+  install a timeline. Stop the visit on denial or role mismatch and
+  invalidate the writers before a late reply can drain queued edits.
+  Recheck the original session and recording link after copying audio,
+  and the project generation permission after waiting on a worker.
 - On `X-Story-Activity: 1` keep movement previews separate from live
   saves. Share only an existing clip ID, start and duration for a clean
   version. The gateway supplies the name and checks both users' current

@@ -185,7 +185,10 @@ function Library({ account, downloaded }: Downloads & { account: Account }) {
   const label = projectLabels(rows ?? []);
   const query = search.trim().toLocaleLowerCase();
   const visible = (rows ?? []).filter(row => {
-    if (tab === 'Downloaded') return row.role !== 'listener' && downloaded?.has(row.id);
+    if (tab === 'Downloaded') {
+      if (server?.id === row.id && server.liveStopped) return false;
+      return downloaded?.has(row.id) && (row.role === 'owner' || (row.role === 'editor' && row.canDownload));
+    }
     return tab === 'Owned' ? row.role === 'owner' : row.role !== 'owner';
   }).filter(row => row.title.toLocaleLowerCase().includes(query)).sort((a, b) => {
     const recent = sort === 'recent' ? (edited(b) ?? -1) - (edited(a) ?? -1) : 0;
