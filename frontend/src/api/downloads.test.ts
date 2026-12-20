@@ -165,6 +165,22 @@ async function synced() {
   return { original, response, latest, changes };
 }
 
+it.each(['stage', 'publish'])('detaches disk files before replacing their backing row at %s', async step => {
+  const { original, response } = await synced();
+  disk.putAttempt.mockClear();
+  queue(response);
+  await refreshSyncedDownload(row, original, 4, 'sync/gen', accountSignal());
+  const staged = disk.putAttempt.mock.calls[0][0].candidate as Package;
+  const published = disk.put.mock.calls[0][0] as Package;
+  for (const [i, file] of staged.audio.entries()) {
+    if (step === 'stage') expect(file.blob).not.toBe(original.audio[i].blob);
+    // Publishing the in-memory file avoids a dependency on the temporary
+    // row whose IndexedDB files are deleted in the same transaction.
+    if (step === 'publish') expect(published.audio[i].blob).toBe(file.blob);
+    expect(await file.blob.text()).toBe('abc');
+  }
+});
+
 it('rebuilds the download from the confirmed timeline, private variants and existing recordings', async () => {
   const { original, response, changes, latest } = await synced();
   queue(response);

@@ -136,7 +136,9 @@ async function save(value: Package, token: string, signal: AbortSignal) {
     if (state.attempt?.token !== token || state.attempt.candidate?.integrity !== candidate.integrity) {
       throw new DownloadError(interrupted);
     }
-    return { publish: verified };
+    // The readback proves the staged contents. Publish the matching
+    // in-memory files so removing the temporary row cannot unlink them.
+    return { publish: candidate };
   });
 }
 
@@ -149,6 +151,12 @@ function requireSameManifest(first: Manifest, last: Manifest) {
   if (last.etag !== first.etag || last.checkedAt < first.checkedAt ||
       JSON.stringify(first.document) !== JSON.stringify(last.document) ||
       JSON.stringify(first.audio) !== JSON.stringify(last.audio)) throw new DownloadError(changed, false);
+}
+
+// WebKit may unlink files when a package or its staging row is
+// replaced. Detach the checked bytes before writing either key.
+async function detached(file: Package['audio'][number], signal: AbortSignal) {
+  return new Blob([await verifyRecording(file, signal)], { type: file.blob.type });
 }
 
 // Repair only the old, sealed base. Adopting the new document here would
@@ -183,10 +191,7 @@ export async function repairDownload(
     if (file && 'blob' in file && file.blob instanceof Blob && file.blob.size === source.bytes &&
         ['audio/wav', 'audio/mpeg'].includes(file.blob.type.split(';')[0])) {
       try {
-        // WebKit may unlink a file when its original row is replaced.
-        // Detach the verified bytes before overwriting that same key.
-        const bytes = await verifyRecording(file, signal);
-        audio.push({ ...source, blob: new Blob([bytes], { type: file.blob.type }) });
+        audio.push({ ...source, blob: await detached(file, signal) });
         continue;
       } catch {
         signal.throwIfAborted();
@@ -212,12 +217,13 @@ export async function refreshSyncedDownload(
   }
   const latest = await manifest(item, original.accountId, signal, revision);
   const files = new Map(original.audio.map(file => [file.audioId, file]));
-  const audio = latest.audio.map(source => {
+  const audio: Package['audio'] = [];
+  for (const source of latest.audio) {
     const file = files.get(source.audioId);
     if (!file || file.bytes !== source.bytes || file.sha256 !== source.sha256 ||
         file.duration !== source.duration) throw new DownloadError(changed, false);
-    return { ...source, blob: file.blob };
-  });
+    audio.push({ ...source, blob: await detached(file, signal) });
+  }
   await save({ ...latest, audio, format: 1, projectId: item.id }, token, signal);
 }
 
