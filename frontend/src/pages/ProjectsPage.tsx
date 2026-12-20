@@ -5,6 +5,7 @@ import { inspectionSignal } from '../api/accountScope';
 import { syncOffline, type OfflineChoice, type Selection, type SyncResult } from '../api/offlineSync';
 import { DownloadError, downloadProject, inspectDownloads } from '../api/downloads';
 import { hasPendingDrafts } from '../store/useDrafts';
+import ApprovedMix from '../components/ApprovedMix';
 import EditorAvailability from '../components/EditorAvailability';
 import OfflineDeadline from '../components/OfflineDeadline';
 import { editorWindow } from '../api/offlineLibrary';
@@ -573,7 +574,9 @@ function Library({ account }: { account: Account }) {
                           Save the timeline in Editor before copying.
                         </span>}
                       </div>
-                      {row.role !== 'listener' && (
+                      {row.role === 'listener' ? (
+                        <ApprovedMix accountId={account.id} id={row.id} label={name} />
+                      ) : (
                         <div className="projects-actions">
                           {row.role === 'owner' && (
                             <button disabled={busy || !canReplace(row)} aria-label={'Rename ' + name}

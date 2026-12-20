@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Listeners can play the approved mix online from Shared projects.
+  The player checks the audio and current access. Private previews,
+  separate recordings and later edits stay out of playback.
 - Owners and individually authorized Editors can preview a saved
   version and approve the exact audio for Listeners. The editor shows
   which version is approved even as the timeline changes. Requires

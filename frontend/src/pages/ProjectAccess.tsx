@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { accountRequest, type Project } from '../api/accounts';
+import { isPublishedMix } from '../api/mixes';
+import ApprovedMix from '../components/ApprovedMix';
 import Permissions from './Permissions';
 
 const trackLabels = { voice: 'Voice', sfx: 'SFX', music: 'Music' };
 type Track = { id: string; type: keyof typeof trackLabels; name: string };
 type Member = { id: string; login: string; role: Exclude<Project['role'], 'owner'> };
-type Details = Project & { actions: string[]; mix: null; timelineUnavailable?: boolean; tracks?: Track[]; members?: Member[] };
+type Details = Project & { actions: string[]; mix: unknown; timelineUnavailable?: boolean; tracks?: Track[]; members?: Member[] };
 type Change = { path: 'tracks' | 'members'; body: Record<string, string> };
 
 type Props = {
@@ -84,7 +86,9 @@ export default function ProjectAccess({ id, label, accountId, onUpdate, onDenied
       <button type="button" disabled={busy} onClick={() => update()}>Refresh access</button>
       {error && <p role="alert" className="error">{error}</p>}
       <p role="status">{busy ? 'Checking access…' : notice}</p>
-      {details?.actions.includes('listen') && details.mix === null && <p>No approved mix yet.</p>}
+      {details?.actions.includes('listen') && (details.mix === null ? <p>No approved mix yet.</p>
+        : isPublishedMix(details.mix) ? <ApprovedMix key={id} id={id} label={label} accountId={accountId} />
+        : <p role="alert">Approved mix unavailable. Refresh access.</p>)}
       {(details?.role === 'owner' || details?.role === 'editor') && (
         <>
           <button type="button" aria-expanded={permissionsOpen} onClick={() => setPermissionsOpen(!permissionsOpen)}>

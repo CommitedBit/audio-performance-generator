@@ -9,18 +9,20 @@ export class MixError extends Error {}
 const digest = /^[a-f0-9]{64}$/;
 
 async function request(
-  { accountId, id, signal }: MixScope, action: 'approval' | 'preview' | 'approve',
+  { accountId, id, signal }: MixScope, action: 'approval' | 'preview' | 'approve' | 'listen' | 'listen/status',
   ifMatch?: string, mix?: Preview,
 ) {
   signal.throwIfAborted();
   if (!/^[\w-]{1,64}$/.test(id) || typeof currentSession !== 'object' || currentSession.id !== accountId) {
     throw new MixError('access');
   }
-  const response = await accountRequest(`projects/${id}/mix/${action}`, action === 'approval' ? 'GET' : 'POST',
+  const method = action === 'preview' || action === 'approve' ? 'POST' : 'GET';
+  const response = await accountRequest(`projects/${id}/mix/${action}`, method,
     undefined, signal, accountId, { projectId: id, ifMatch, mix });
   signal.throwIfAborted();
+  if (response.status === 404 && action === 'listen') throw new MixError('missing');
   if ([401, 403, 404].includes(response.status)) throw new MixError('access');
-  if (response.status === 409) throw new MixError('expired');
+  if (response.status === 409) throw new MixError(action === 'listen' ? 'changed' : 'expired');
   if (response.status === 412) throw new MixError('changed');
   if (response.status !== 200) throw new MixError('unavailable');
   return response;
@@ -68,4 +70,57 @@ export async function approveMix(scope: MixScope, preview: Preview) {
   const approved = await receipt(response, scope.signal);
   if (approved?.etag !== preview.etag || approved.sha256 !== preview.sha256) throw new MixError('unavailable');
   return approved;
+}
+
+export function isPublishedMix(value: unknown): value is { sha256: string } {
+  return !!value && typeof value === 'object' && Object.keys(value).length === 1 && 'sha256' in value &&
+    typeof value.sha256 === 'string' && digest.test(value.sha256);
+}
+
+function privateResponse(response: Response) {
+  if (!response.headers.get('Cache-Control')?.split(',').some(part => part.trim().toLowerCase() === 'no-store') ||
+      response.headers.has('Content-Range')) throw new MixError('unavailable');
+}
+
+export async function publishedMix(scope: MixScope) {
+  const response = await request(scope, 'listen/status');
+  privateResponse(response);
+  const data = await response.json();
+  scope.signal.throwIfAborted();
+  if (!data || Object.keys(data).length !== 1 || (data.mix !== null && !isPublishedMix(data.mix))) {
+    throw new MixError('unavailable');
+  }
+  if (!data.mix) throw new MixError('missing');
+  return data.mix.sha256 as string;
+}
+
+// A Listener receives the plain stereo PCM file. Extra chunks can contain
+// private metadata, and a decoder may silently accept a truncated recording.
+function completeWave(data: ArrayBuffer) {
+  const view = new DataView(data);
+  const size = data.byteLength;
+  return size > 44 && size % 4 === 0 && view.getUint32(0) === 0x52494646 && // RIFF
+    view.getUint32(4, true) === size - 8 && view.getUint32(8) === 0x57415645 && // WAVE
+    view.getUint32(12) === 0x666d7420 && view.getUint32(16, true) === 16 && // fmt
+    view.getUint16(20, true) === 1 && view.getUint16(22, true) === 2 &&
+    view.getUint32(24, true) === 44100 && view.getUint32(28, true) === 176400 &&
+    view.getUint16(32, true) === 4 && view.getUint16(34, true) === 16 &&
+    view.getUint32(36) === 0x64617461 && view.getUint32(40, true) === size - 44; // data
+}
+
+export async function listenToMix(scope: MixScope, expected: string) {
+  const response = await request(scope, 'listen');
+  privateResponse(response);
+  if (response.headers.get('X-Story-Mix-SHA256') !== expected) throw new MixError('changed');
+  const blob = await response.blob();
+  scope.signal.throwIfAborted();
+  if (blob.type.split(';')[0] !== 'audio/wav') throw new MixError('unavailable');
+  const data = await blob.arrayBuffer();
+  if (!completeWave(data)) throw new MixError('unavailable');
+  const hash = await crypto.subtle.digest('SHA-256', data);
+  scope.signal.throwIfAborted();
+  if (Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('') !== expected) {
+    throw new MixError('unavailable');
+  }
+  return blob;
 }

@@ -1,4 +1,4 @@
-"""Render one saved revision and approve only the private preview returned to that session."""
+"""Render privately, approve the selected preview and deliver only the approved performance."""
 from __future__ import annotations
 
 import hashlib
@@ -10,20 +10,79 @@ import threading
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 
-from . import catalog, grants, mix_approvals, mixdown, records, sessions, story_audio, story_documents
+from . import catalog, grants, mix_approvals, mixdown, records, roles, sessions, story_audio, story_documents
 from .session_api import COOKIE, NO_STORE, configuration, error
 
 _mix_slot = threading.Lock()
+# Bound concurrent BLOB reads and verification. A ten-minute WAV alone is over 100 MB.
+_listen_slots = threading.BoundedSemaphore(2)
 
 
-def _approver(db: sqlite3.Connection, request: Request, project: str) -> str | Response:
+def _actor(db: sqlite3.Connection, request: Request, project: str) -> str | Response:
     identity = sessions.current_in(db, request.cookies.get(COOKIE))
     if not identity or request.headers.getlist("x-story-account") != [identity["id"]]:
         return error(401, "Sign in required")
     if request.headers.getlist("x-story-project") != [project] or not records.valid_project_id(project):
         raise PermissionError
-    grants.require(db, identity["id"], project, "approveMix")
     return identity["id"]
+
+
+def _approver(db: sqlite3.Connection, request: Request, project: str) -> str | Response:
+    actor = _actor(db, request, project)
+    if isinstance(actor, str):
+        grants.require(db, actor, project, "approveMix")
+    return actor
+
+
+def _listener(db: sqlite3.Connection, request: Request, project: str) -> str | Response:
+    actor = _actor(db, request, project)
+    if isinstance(actor, str):
+        roles.require(db, actor, project, "listen")
+    return actor
+
+
+def listen(request: Request, project_id: str, *, metadata: bool) -> Response:
+    path = configuration(request)
+    if isinstance(path, Response):
+        return path
+    acquired = False
+    try:
+        with catalog.connect(path, read_only=True) as db:
+            actor = _listener(db, request, project_id)
+            if isinstance(actor, Response):
+                return actor
+            if request.scope["query_string"] or "range" in request.headers:
+                return error(400, "Expected a complete recording")
+            if metadata:
+                current = mix_approvals.published(db, project_id)
+                return JSONResponse({"mix": {"sha256": current[1]} if current else None}, headers=NO_STORE)
+            acquired = _listen_slots.acquire(blocking=False)
+            if not acquired:
+                return error(429, "Please try again shortly")
+            approved = mix_approvals.fetch_audio(db, project_id)
+            if approved is None:
+                return error(404, "No approved mix")
+
+        # Let writers proceed during verification. A change of session, membership
+        # or approval in the meantime must prevent delivery of the old recording.
+        key, digest, wav = approved
+        mix_approvals.verify_audio(wav, digest)
+        with catalog.connect(path, read_only=True) as db:
+            member = _listener(db, request, project_id)
+            if isinstance(member, Response):
+                return member
+            if mix_approvals.published(db, project_id) != (key, digest):
+                return error(409, "Approved mix changed")
+        return Response(wav, media_type="audio/wav", headers={
+            **NO_STORE, "X-Story-Mix-SHA256": digest, "X-Content-Type-Options": "nosniff",
+        })
+    except PermissionError:
+        return error(403, "Action unavailable")
+    except (catalog.CatalogError, sqlite3.Error, OSError, ValueError):
+        return error(503, "Mix unavailable")
+    finally:
+        if acquired:
+            _listen_slots.release()
 
 
 def _recording_error(source: str) -> Response:

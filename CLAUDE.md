@@ -115,6 +115,11 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   incomplete after acknowledging the work and skip the manifest.
   Viewer and Listener rows may report retained work without reading
   any private content. Never redirect a queue to a copy or new login.
+- A Listener receives only the approved WAV. Never render the live story,
+  open its sources or use a pending preview to satisfy a listen request.
+  Poll only approval metadata. Verify the exact audio outside the read
+  transaction, then recheck the session, membership, approval ID and
+  digest together before delivery. Keep this player out of offline storage.
 - A fresh library check writes a random token separate from the
   directory marker. Recheck it when publishing, even if a prior
   sign-out left no marker to remove. An older response can retire a
