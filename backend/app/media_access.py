@@ -7,7 +7,9 @@ import os
 import re
 import secrets
 import sqlite3
+import tempfile
 import time
+from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.datastructures import MutableHeaders
 from starlette.routing import get_route_path
 
-from . import catalog, grants, records, roles, session_api, sessions, storage
+from . import catalog, grants, records, roles, session_api, sessions, storage, story_audio
 from .auth import api_key_middleware
 from .config import get_settings
 from .session_api import error
@@ -93,6 +95,8 @@ def record_audio(actor: Actor, source_id: str) -> None:
 
 
 class _Recording(FileResponse):
+    cleanup: ExitStack | None = None
+
     async def __call__(self, scope, receive, send):
         # Starlette replaces FileResponse entirely on malformed and unsatisfiable
         # ranges. Apply the policy to the final headers, including 400 and 416.
@@ -103,10 +107,35 @@ class _Recording(FileResponse):
                 headers["X-Content-Type-Options"] = "nosniff"
             await send(message)
 
-        await super().__call__(scope, receive, private_send)
+        with self.cleanup or nullcontext():
+            await super().__call__(scope, receive, private_send)
 
 
-def _audio(db: sqlite3.Connection, actor: Actor, source: str) -> Response:
+def _verified_audio(attachment: story_audio.Attachment) -> Response:
+    # FileResponse reopens its path. Serve ranges from the verified bytes even
+    # if the source changes after inspection. Keep the owner-only copy private
+    # until delivery finishes or the client disconnects.
+    with ExitStack() as cleanup:
+        snapshot = cleanup.enter_context(
+            tempfile.NamedTemporaryFile(dir=get_settings().data_dir, prefix=".play-", mode="wb")
+        )
+        try:
+            suffix, digest = attachment.verify(snapshot)
+        except FileNotFoundError:
+            return error(404, "unknown audio id")
+        except ValueError:
+            return error(422, "recording damaged")
+        snapshot.flush()
+        headers = {"ETag": f'"{digest}"'}
+        if attachment.pin:
+            headers["X-Story-Audio-SHA256"] = digest
+        response = _Recording(snapshot.name, media_type="audio/wav" if suffix == ".wav" else "audio/mpeg",
+                              headers=headers)
+        response.cleanup = cleanup.pop_all()
+        return response
+
+
+def _audio(db: sqlite3.Connection, actor: Actor, source: str) -> Response | story_audio.Attachment:
     args = (source, actor.account_id)
     if actor.project_id is None:
         row = db.execute(
@@ -116,12 +145,19 @@ def _audio(db: sqlite3.Connection, actor: Actor, source: str) -> Response:
     else:
         role = roles.require(db, actor.account_id, actor.project_id, "readTimeline")
         row = db.execute(
-            "SELECT 1 FROM media m WHERE m.kind='audio' AND m.source_id=? AND ("
+            "SELECT m.id FROM media m WHERE m.kind='audio' AND m.source_id=? AND ("
             "(m.owner_id=? AND ? AND EXISTS (SELECT 1 FROM private_takes t WHERE t.media_id=m.id "
             "AND t.project_id=?)) OR EXISTS (SELECT 1 FROM project_audio p WHERE p.media_id=m.id "
             "AND p.project_id=?))", (*args, role in ("owner", "editor"), actor.project_id, actor.project_id),
         ).fetchone()
     if row and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", source):
+        if actor.project_id is not None:
+            try:
+                saved = story_audio.attachment(db, actor.project_id, source, row[0])
+            except ValueError:
+                return error(422, "recording damaged")
+            if saved is not None:
+                return saved
         # Legacy metadata includes private prompts and is not a trusted MIME source.
         for suffix, mime in ((".wav", "audio/wav"), (".mp3", "audio/mpeg")):
             path = get_settings().audio_dir / (source + suffix)
@@ -239,12 +275,17 @@ def _check(request: Request, path: Path, internal: bool) -> Actor | Response | N
         # Return denials inside the transaction so a consumed relay stays
         # spent even when the requester just lost their membership.
         try:
-            return _access(db, actor, route, request.method)
+            result = _access(db, actor, route, request.method)
         except PermissionError:
             return error(403, "Access denied")
 
+    # Reading a large WAV must not hold the catalog's exclusive writer reservation.
+    return _verified_audio(result) if isinstance(result, story_audio.Attachment) else result
 
-def _access(db: sqlite3.Connection, actor: Actor, route: str, method: str) -> Actor | Response:
+
+def _access(
+    db: sqlite3.Connection, actor: Actor, route: str, method: str,
+) -> Actor | Response | story_audio.Attachment:
     if route.startswith("/v1/audio/") and method == "GET":
         return _audio(db, actor, route.removeprefix("/v1/audio/"))
     if route.startswith("/v1/storage") or (method == "DELETE" and not route.startswith("/v1/jobs/")):

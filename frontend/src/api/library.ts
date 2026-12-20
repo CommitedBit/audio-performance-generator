@@ -1,6 +1,7 @@
 import { createStore, get } from 'idb-keyval';
 import { accountRequest, currentSession, type Project } from './accounts';
 import { accountSignal, pausePlayback } from './accountScope';
+import { RecordingError } from '../engine/ClipAudioError';
 import store from '../store/useProjectStore';
 import type { Project as Timeline, Track, Clip } from '../types/timeline';
 
@@ -266,11 +267,25 @@ export async function projectAudio(projectId: string, audioId: string, signal?: 
   const scope = accountSignal();
   const server = store.getState().server;
   if (!server || server.accountId !== account().id || server.id !== projectId || !id(audioId)) {
-    throw new Error('Open this project again to play its recordings.');
+    throw new RecordingError('access');
   }
   const response = await accountRequest(`audio/${audioId}`, 'GET', undefined, signal, server.accountId, { projectId });
-  if (response.status !== 200) throw new Error('A recording is missing or no longer shared.');
+  if (response.status === 401 || response.status === 403) throw new RecordingError('access');
+  if (response.status === 422 || response.status === 206) throw new RecordingError('damaged');
+  if (response.status !== 200) throw new RecordingError('unavailable');
   const blob = await response.blob();
+  if (!blob.size || !['audio/wav', 'audio/mpeg'].includes(blob.type.split(';')[0])) {
+    throw new RecordingError('damaged');
+  }
+  // Older projects acquire a digest on their next verified save. Check the
+  // bytes we actually received before handing them to a permissive decoder.
+  const expected = response.headers.get('X-Story-Audio-SHA256');
+  if (expected !== null) {
+    if (!/^[a-f0-9]{64}$/.test(expected)) throw new RecordingError('damaged');
+    const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+    const actual = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+    if (actual !== expected) throw new RecordingError('damaged');
+  }
   scope.throwIfAborted();
   signal?.throwIfAborted();
   return blob;

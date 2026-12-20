@@ -1,5 +1,6 @@
 import type { Clip } from '../types/timeline';
 import { scheduleClip } from './schedule';
+import { ClipAudioError, decodeClip } from './ClipAudioError';
 
 /** A clip's audio, from wherever it is kept. Rejects when it cannot be had. */
 export type LoadAudio = (clip: Clip) => Promise<Blob>;
@@ -48,13 +49,15 @@ export class AudioEngine {
    * Call it straight from the Play click, with no await before it: it resumes
    * the context, and browsers only allow that during a user gesture.
    */
-  async play(clips: Clip[]): Promise<void> {
+  async play(clips: Clip[], onReady?: () => void): Promise<void> {
     const ctx = this.context();
     // Before the first await, so still inside the gesture. Never resumed, a
     // context made outside one stayed suspended, and Play was silent with no
     // error anywhere.
     void ctx.resume();
     this.stop();
+    // A prior decode cannot tell us if this recording is still intact or shared.
+    if (clips.some(clip => clip.projectId)) this.clearDecodedAudio();
 
     let end = () => {};
     const ended = new Promise<void>(resolve => (end = resolve));
@@ -74,9 +77,13 @@ export class AudioEngine {
       if (!buffers || this.current !== playback) return;
 
       const t0 = ctx.currentTime + START_LEAD;
-      let remaining = 0;
-      clips.forEach((clip, i) => {
+      const plans = clips.map((clip, i) => {
         const plan = scheduleClip(clip, t0, buffers[i].duration);
+        if (!plan && clip.projectId) throw new ClipAudioError(clip, 'damaged');
+        return plan;
+      });
+      let remaining = 0;
+      plans.forEach((plan, i) => {
         if (!plan) return;
         // A GainNode per clip carries its level and fades.
         const gain = ctx.createGain();
@@ -94,7 +101,10 @@ export class AudioEngine {
         remaining += 1;
         playback.voices.push({ source, gain });
       });
-      if (remaining > 0) await ended;
+      if (remaining > 0) {
+        onReady?.();
+        await ended;
+      }
     } finally {
       if (this.current === playback) this.stop();
     }
@@ -127,9 +137,7 @@ export class AudioEngine {
   private buffer(ctx: AudioContext, clip: Clip): Promise<AudioBuffer> {
     let buffer = this.buffers.get(clip.blobId);
     if (!buffer) {
-      buffer = this.loadAudio(clip)
-        .then(blob => blob.arrayBuffer())
-        .then(data => ctx.decodeAudioData(data));
+      buffer = decodeClip(ctx, clip, () => this.loadAudio(clip));
       this.buffers.set(clip.blobId, buffer);
       // A failure is not remembered, so the next Play tries again: the
       // server it had to be fetched from may be back by then.

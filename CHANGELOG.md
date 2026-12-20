@@ -53,6 +53,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   existing audio and voice files untouched.
 
 ### Fixed
+- A saved story keeps its clip positions when a recording is missing or
+  damaged. Play identifies the affected clips and waits for a complete
+  set of recordings. Restore the original file and press Play again.
 - Gateways mounted under an ASGI prefix now handle invitations, projects
   and voice permissions after sign-in. Mounted gateway and model service
   health probes work when a service key is configured.

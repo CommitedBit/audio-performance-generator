@@ -115,7 +115,13 @@ _ACTIVITY = {
     "project_activity": """project_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}projects"(id),
         updated_at INTEGER NOT NULL CHECK (typeof(updated_at) = 'integer' AND updated_at >= 0)""",
 }
-_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY, _ACTIVITY)
+# Never infer a historical fingerprint from whatever happens to be on disk at upgrade.
+_RECORDINGS = {
+    "recording_hashes": """media_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}media"(id) ON DELETE CASCADE,
+        suffix TEXT NOT NULL CHECK (suffix IN ('.wav', '.mp3')),
+        sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^a-f0-9]*')""",
+}
+_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY, _ACTIVITY, _RECORDINGS)
 
 
 class CatalogError(RuntimeError):
@@ -124,6 +130,14 @@ class CatalogError(RuntimeError):
 
 def _prefix(group: int, version: int) -> str:
     return "" if group <= version else f"_saved_v{group}_"
+
+
+def installed_table(db: sqlite3.Connection, group: int, table: str) -> str | None:
+    """Read parked integrity constraints even during a schema rollback."""
+    if table not in _GROUPS[group - 1]:
+        raise CatalogError("Unknown catalog table")
+    name = _prefix(group, db.execute("PRAGMA user_version").fetchone()[0]) + table
+    return name if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone() else None
 
 
 def history_prefix(db: sqlite3.Connection) -> str | None:

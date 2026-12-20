@@ -370,3 +370,123 @@ describe('runPlayback', () => {
     expect(play).toHaveBeenCalledOnce();
   });
 });
+
+describe('saved project recordings', () => {
+  const one = clip({ id: 'first', blobId: 'p:a', projectId: 'p', audioId: 'a', sourceDuration: 10 });
+  const two = clip({ id: 'second', blobId: 'p:b', projectId: 'p', audioId: 'b', start: 3,
+    offset: 1, duration: 2, sourceDuration: 10 });
+  const wav = (duration: number) => new Blob([String(duration)], { type: 'audio/wav' });
+
+  async function attempt(engine: AudioEngine, ready: () => void, clips = [one, two]) {
+    // Settle even an incorrect partial performance so the test can report its sources.
+    const result = engine.play(clips, ready).then(() => null, error => error);
+    await settle();
+    finishAll();
+    return result;
+  }
+
+  it.each([
+    ['unavailable', async () => { throw new Error('private/path.wav'); }],
+    ['damaged', async () => wav(NaN)],
+    ['damaged', async () => new Blob(['Infinity'], { type: 'audio/mpeg' })],
+    ['damaged', async () => wav(0)],
+    ['damaged', async () => wav(0.8)],
+    ['damaged', async () => wav(5)],
+    ['damaged', async () => wav(11)],
+    ['damaged', async () => new Blob([])],
+  ] as const)('blocks an %s source before any scheduling and retries after exact repair (%#)', async (reason, fault) => {
+    let repaired = false;
+    const load = vi.fn(async (c: Clip) => c === two && !repaired ? fault() : wav(10));
+    const engine = new AudioEngine(load);
+    const ready = vi.fn();
+    const error = await attempt(engine, ready);
+    expect(ctx().sources).toHaveLength(0);
+    expect(ready).not.toHaveBeenCalled();
+    expect(error).toMatchObject({ name: 'ClipAudioError', clip: two, reason });
+    expect(String(error)).not.toContain('private/path');
+    repaired = true;
+    expect(await attempt(engine, ready)).toBeNull();
+    expect(load).toHaveBeenCalledTimes(4);
+    expect(ready).toHaveBeenCalledOnce();
+    expect(ctx().sources.map(s => s.started?.when)).toEqual([0.1, 3.1]);
+  });
+
+  it('attributes native decoder failure to the right clip without showing its details', async () => {
+    const decoder = vi.spyOn(FakeContext.prototype, 'decodeAudioData').mockRejectedValueOnce(
+      new DOMException('sensitive filename', 'EncodingError'));
+    try {
+      const ready = vi.fn();
+      const error = await attempt(new AudioEngine(tenSeconds), ready, [two]);
+      expect(error).toMatchObject({ reason: 'damaged', clip: two });
+      expect(String(error)).not.toContain('sensitive filename');
+      expect(ready).not.toHaveBeenCalled();
+      expect(ctx().sources).toHaveLength(0);
+    } finally {
+      decoder.mockRestore();
+    }
+  });
+
+  it('revalidates a previously decoded project recording on every play, once per source', async () => {
+    const load = vi.fn(async () => wav(10));
+    const engine = new AudioEngine(load);
+    const repeated = [one, { ...one, id: 'third', start: 1 }];
+    const ready = vi.fn(() => expect(ctx().sources).toHaveLength(2));
+    expect(await attempt(engine, ready, repeated)).toBeNull();
+    expect(load).toHaveBeenCalledTimes(1);
+    load.mockRejectedValueOnce(new Error('offline'));
+    expect(await attempt(engine, ready, repeated)).toMatchObject({ clip: one, reason: 'unavailable' });
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(ready).toHaveBeenCalledOnce();
+    expect(ctx().sources).toHaveLength(2);
+  });
+
+  it('never silently drops a saved trim outside a decoded MP3', async () => {
+    const engine = new AudioEngine(async c => new Blob([c === two ? '1' : '10'], { type: 'audio/mpeg' }));
+    const ready = vi.fn();
+    expect(await attempt(engine, ready)).toMatchObject({ clip: two, reason: 'damaged' });
+    expect(ctx().sources).toHaveLength(0);
+    expect(ready).not.toHaveBeenCalled();
+  });
+
+  it('checks every placement even when two trims share one decode', async () => {
+    const load = vi.fn(async () => new Blob(['9.976'], { type: 'audio/mpeg' }));
+    const engine = new AudioEngine(load);
+    const ready = vi.fn();
+    const last = { ...one, id: 'tail', offset: 9.99, duration: 0.01 };
+    expect(await attempt(engine, ready, [one, last])).toMatchObject({ clip: last, reason: 'damaged' });
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(ctx().sources).toHaveLength(0);
+    expect(ready).not.toHaveBeenCalled();
+  });
+
+  it('allows one resampled WAV frame and ordinary MP3 encoder padding', async () => {
+    const decode = vi.spyOn(FakeContext.prototype, 'decodeAudioData').mockImplementation(async data => ({
+      duration: Number(new TextDecoder().decode(data)), sampleRate: 24000,
+    }));
+    try {
+      const engine = new AudioEngine(async c => c === one ? wav(10 - 1 / 24000) : new Blob(['9.976'], { type: 'audio/mpeg' }));
+      const ready = vi.fn();
+      expect(await attempt(engine, ready)).toBeNull();
+      expect(ready).toHaveBeenCalledOnce();
+      expect(ctx().sources).toHaveLength(2);
+      const shorter = new AudioEngine(async () => wav(10 - 2 / 24000));
+      expect(await attempt(shorter, ready, [one])).toMatchObject({ clip: one, reason: 'damaged' });
+      expect(ctx().sources).toHaveLength(2);
+    } finally {
+      decode.mockRestore();
+    }
+  });
+
+  it('never announces readiness when stopped during a load', async () => {
+    let release!: (blob: Blob) => void;
+    const engine = new AudioEngine(() => new Promise(resolve => { release = resolve; }));
+    const ready = vi.fn();
+    const done = engine.play([one], ready);
+    engine.stop();
+    release(wav(10));
+    await done;
+    await settle();
+    expect(ready).not.toHaveBeenCalled();
+    expect(ctx().sources).toHaveLength(0);
+  });
+});

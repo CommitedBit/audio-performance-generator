@@ -10,6 +10,7 @@ import sqlite3
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -24,12 +25,12 @@ URL = BASE + "/" + ID
 
 
 @pytest.fixture
-def studio(tmp_path, monkeypatch):
+def studio(tmp_path, monkeypatch, request):
     path = tmp_path / "projects.db"
     monkeypatch.setenv("STORY_CATALOG", str(path))
     monkeypatch.setenv("STORY_ORIGIN", ORIGIN)
     monkeypatch.setenv("API_KEY", "service-only")
-    catalog.migrate(path)
+    catalog.migrate(path, **getattr(request, "param", {}))
     audio = io.BytesIO()
     with wave.open(audio, "wb") as out:
         out.setparams((1, 2, 16000, 0, "NONE", ""))
@@ -107,6 +108,245 @@ def test_roundtrip_roles_and_media(studio):
     }).status_code == 200
     assert s.send("editor").status_code == 403
     assert s.send("editor", "PUT", URL, s.doc, match).status_code == 403
+
+
+AUDIO_HASH = "X-Story-Audio-SHA256"
+SCOPED = {"X-Story-Project": ID}
+
+
+def _play(studio, *, actor="viewer", **headers):
+    url = "/api/v1/audio/" + studio.sources["owner"]
+    return studio.send(actor, url=url, headers={**SCOPED, **headers})
+
+
+@pytest.mark.parametrize("damage", ["missing", "truncated", "ambiguous", "changed", "wrong_length", "linked", "directory_link"])
+def test_attached_audio_rechecked_after_play_and_restorable(studio, damage, tmp_path):
+    s = studio
+    match = s.create()
+    path = storage.audio_path(s.sources["owner"])
+    data = path.read_bytes()
+    assert _play(s).content == data
+    if damage == "missing":
+        path.unlink()
+    elif damage == "truncated":
+        path.write_bytes(data[:-2])
+    elif damage == "ambiguous":
+        path.with_suffix(".mp3").write_bytes(b"second file")
+    elif damage == "changed":
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    elif damage == "wrong_length":
+        path.write_bytes(data[:24] + (8000).to_bytes(4, "little") + data[28:])
+    elif damage == "directory_link":
+        path.parent.symlink_to(path.parent.rename(tmp_path / "elsewhere"), target_is_directory=True)
+    else:
+        (tmp_path / "duplicate").hardlink_to(path)
+
+    for headers in ({}, {"Range": "bytes=0-15"}):
+        reply = _play(s, **headers)
+        assert reply.status_code == (404 if damage == "missing" else 422)
+        assert AUDIO_HASH not in reply.headers and reply.headers["x-content-type-options"] == "nosniff"
+        assert reply.json()["detail"] == ("unknown audio id" if damage == "missing" else "recording damaged")
+    assert s.send("editor", "PUT", URL, s.doc, match).status_code == 400
+    assert s.send("viewer").json() == s.doc
+    assert s.send("owner").headers["etag"] == match["If-Match"]
+    with catalog.connect(s.path) as db:
+        assert not db.execute("SELECT * FROM story_versions").fetchall()
+    if damage == "directory_link":
+        path.parent.unlink()
+        (tmp_path / "elsewhere").rename(path.parent)
+    path.with_suffix(".mp3").unlink(missing_ok=True)
+    (tmp_path / "duplicate").unlink(missing_ok=True)
+    path.write_bytes(data)
+    restored = _play(s)
+    assert restored.content == data
+    assert restored.headers[AUDIO_HASH] == hashlib.sha256(data).hexdigest()
+    assert s.send("editor", "PUT", URL, s.doc, match).status_code == 200
+
+
+def test_range_rechecks_even_the_tail_of_a_large_wav(studio):
+    s = studio
+    path = storage.audio_path(s.sources["owner"])
+    with wave.open(str(path), "wb") as out:
+        out.setparams((1, 2, 16000, 0, "NONE", ""))
+        out.writeframes(b"\x10\x00\xef\xff" * (8000 * 36))
+    for clip in s.doc["project"]["clips"]:
+        clip["sourceDuration"] = 36
+    s.create()
+    data = path.read_bytes()
+    assert _play(s).content == data
+    assert _play(s, Range="bytes=-5").content == data[-5:]
+    path.write_bytes(data[:-1] + b"x")
+    assert _play(s, Range="bytes=0-9").status_code == 422
+
+
+def test_attached_audio_pin_ranges_and_delivery_race(studio, monkeypatch):
+    from app import media_access
+
+    s = studio
+    s.create()
+    path = storage.audio_path(s.sources["owner"])
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    full = _play(s)
+    assert full.headers.get(AUDIO_HASH) == digest and full.headers["content-type"] == "audio/wav"
+    for interval, status in (("bytes=1-5", 206), ("bytes=0-2,9-10", 206), ("bytes=x", 400), ("bytes=999999-", 416)):
+        reply = _play(s, Range=interval, **{"If-Range": full.headers["etag"]})
+        assert reply.status_code == status and reply.headers["x-content-type-options"] == "nosniff"
+        assert reply.headers.get(AUDIO_HASH) == (digest if status == 206 else None)
+        if interval == "bytes=1-5":
+            assert reply.content == data[1:6]
+
+    # Reopening the source path after validating it could deliver unverified bytes.
+    original = media_access._Recording.__call__
+    snapshots = []
+
+    async def replace(response, *args, **kwargs):
+        snapshots.append(Path(response.path))
+        assert snapshots[-1].stat().st_mode & 0o077 == 0
+        path.write_bytes(b"x" * len(data))
+        return await original(response, *args, **kwargs)
+
+    monkeypatch.setattr(media_access._Recording, "__call__", replace)
+    assert _play(s).content == data
+    assert snapshots and all(not temp.exists() for temp in snapshots)
+    assert _play(s).status_code == 422
+    assert not list(path.parent.parent.glob(".play-*"))
+
+
+async def test_attached_audio_disconnect_cleans_up_snapshot(studio):
+    from app import media_access, story_audio
+
+    s = studio
+    s.create()
+    with catalog.connect(s.path) as db:
+        mid = db.execute("SELECT media_id FROM project_audio").fetchone()[0]
+        attachment = story_audio.attachment(db, ID, s.sources["owner"], mid)
+    response = media_access._verified_audio(attachment)
+    temp = Path(response.path)
+    assert temp.exists()
+
+    async def disconnect(message):
+        raise ConnectionError
+
+    with pytest.raises(ConnectionError):
+        await response({"type": "http", "method": "GET", "headers": []}, None, disconnect)
+    assert not temp.exists()
+
+
+def test_attached_audio_does_not_inspect_files_before_authorization(studio, monkeypatch):
+    from app import legacy_inventory
+
+    s = studio
+    s.create()
+    with catalog.connect(s.path) as db:
+        db.execute("DELETE FROM memberships WHERE role='viewer'")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unauthorized request inspected a private file")
+
+    monkeypatch.setattr(legacy_inventory, "_inspect", unexpected)
+    for who, code in ((None, 401), ("other", 403), ("listener", 403), ("viewer", 403)):
+        reply = _play(s, actor=who)
+        assert reply.status_code == code and AUDIO_HASH not in reply.headers
+
+
+def test_pin_survives_park_reattachment_and_upgrade(studio):
+    s = studio
+    match = s.create()
+    path = storage.audio_path(s.sources["owner"])
+    data = path.read_bytes()
+    hash_ = hashlib.sha256(data).hexdigest()
+    path.write_bytes(data[:-2] + b"\x01\x02")
+    for level in (10, 7, 11):
+        catalog.migrate(s.path, level)
+        assert _play(s).status_code == 422
+        if level >= 10:
+            assert s.send("editor", "PUT", URL, s.doc, match).status_code == 400
+    other = copy.deepcopy(s.doc)
+    other["project"]["id"] = "other"
+    assert s.send("owner", "POST", BASE, other).status_code == 400
+    empty = copy.deepcopy(s.doc)
+    empty["project"]["clips"] = []
+    cleared = s.send("editor", "PUT", URL, empty, match)
+    assert cleared.status_code == 200 and _play(s).status_code == 404
+    match = {"If-Match": cleared.headers["etag"]}
+    assert s.send("owner", "PUT", URL, s.doc, match).status_code == 400
+    path.write_bytes(data)
+    assert s.send("owner", "PUT", URL, s.doc, match).status_code == 200
+    assert _play(s).headers[AUDIO_HASH] == hash_
+
+
+@pytest.mark.parametrize("studio", [{"target": 10}], indirect=True)
+def test_legacy_document_duration_checks_and_first_pin(studio):
+    s = studio
+    tag = s.create()
+    path = storage.audio_path(s.sources["owner"])
+    data = path.read_bytes()
+    for version in (10, 11):
+        catalog.migrate(s.path, version)
+        assert AUDIO_HASH not in _play(s).headers
+        path.write_bytes(data[:24] + (8000).to_bytes(4, "little") + data[28:])
+        assert _play(s).status_code == 422
+        path.write_bytes(data)
+        assert _play(s).content == data
+    assert s.send("editor", "PUT", URL, s.doc, tag).status_code == 200
+    assert _play(s).headers[AUDIO_HASH] == hashlib.sha256(data).hexdigest()
+
+
+def test_attached_mp3_keeps_its_type_and_hash(studio):
+    s = studio
+    source = s.sources["owner"]
+    path = storage.audio_path(source)
+    path = path.rename(path.with_suffix(".mp3"))
+    # 125 frames of 1,152 samples at 48 kHz = three seconds.
+    frame = b"\xff\xfb\x94\x00" + bytes(380)
+    data = frame * 125
+    path.write_bytes(data)
+    for clip in s.doc["project"]["clips"]:
+        clip["sourceDuration"] = 3
+    s.create()
+    response = _play(s)
+    assert response.content == data and response.headers["content-type"] == "audio/mpeg"
+    assert response.headers.get(AUDIO_HASH) == hashlib.sha256(data).hexdigest()
+    path.write_bytes(data[:-1] + b"x")
+    assert _play(s).status_code == 422
+    path.write_bytes(data[:-1])
+    assert _play(s).status_code == 422
+    path.write_bytes(data)
+    assert _play(s).content == data
+
+
+def test_linked_recording_must_match_the_saved_format_and_document(studio):
+    s = studio
+    s.create()
+    with catalog.connect(s.path) as db:
+        db.execute("UPDATE recording_hashes SET suffix='.mp3'")
+    assert _play(s).status_code == 422
+    with catalog.connect(s.path) as db:
+        db.execute("UPDATE recording_hashes SET suffix='.wav'")
+        db.execute("UPDATE story_documents SET body=?", (b"{}",))
+    assert _play(s).status_code == 422
+
+
+def test_failed_write_rolls_back_new_pin(studio, monkeypatch):
+    s = studio
+    real = sqlite3.connect
+
+    def interrupt(*args, **kwargs):
+        db = real(*args, **kwargs)
+        db.set_authorizer(lambda action, table, *_: sqlite3.SQLITE_DENY
+                          if action == sqlite3.SQLITE_INSERT and table == "story_documents" else sqlite3.SQLITE_OK)
+        return db
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", interrupt)
+        assert s.send("owner", "POST", BASE, s.doc).status_code == 503
+    with catalog.connect(s.path) as db:
+        for table in ("projects", "story_documents", "project_audio", "recording_hashes"):
+            assert not db.execute(f"SELECT * FROM {table}").fetchall()
+    s.create()
+    with catalog.connect(s.path) as db:
+        assert db.execute("SELECT COUNT(*) FROM recording_hashes").fetchone()[0] == 1
 
 
 def test_title_only_compatibility_and_rename(studio):

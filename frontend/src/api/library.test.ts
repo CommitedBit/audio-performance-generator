@@ -53,7 +53,7 @@ it('lists, creates and opens using only the active account on this origin', asyn
 });
 
 it('opens a demoted viewer read-only and requests the recording in the right story', async () => {
-  send.mockResolvedValueOnce(response(doc, 'viewer')).mockResolvedValueOnce(new Response('wav'));
+  send.mockResolvedValueOnce(response(doc, 'viewer')).mockResolvedValueOnce(recording('wav'));
   await openProject(row, signal());
   const { project, server, updateClip, moveClip, addClip } = store.getState();
   expect(server?.role).toBe('viewer');
@@ -462,4 +462,57 @@ it('does not apply a same-story reopen overtaken by an outgoing save', async () 
   expect(await openProject(row, signal())).toBe(false);
   expect(store.getState().project).toBe(sent);
   expect(store.getState().server?.clean).toBe(sent);
+});
+
+async function openedRecording() {
+  send.mockResolvedValueOnce(response());
+  await openProject(row, signal());
+  return store.getState().project.clips[0];
+}
+
+function recording(body: string, hash?: string, type = 'audio/wav') {
+  const headers = new Headers({ 'Content-Type': type });
+  if (hash !== undefined) headers.set('X-Story-Audio-SHA256', hash);
+  return new Response(body, { headers });
+}
+
+it.each([[403, 'access'], [404, 'unavailable'], [422, 'damaged'], [503, 'unavailable'], [206, 'damaged']] as const)(
+  'classifies recording response %i without exposing server data', async (status, reason) => {
+    const clip = await openedRecording();
+    send.mockResolvedValueOnce(new Response('private sentinel', { status }));
+    await expect(loadClipAudio(clip)).rejects.toMatchObject({ reason });
+    expect(store.getState().project.clips).toEqual([clip]);
+  });
+
+it('validates the delivered bytes, media type and hash and permits exact repair', async () => {
+  const clip = await openedRecording();
+  const hash = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+  for (const item of [recording('abc', 'not-a-hash'), recording('xyz', hash), recording(''),
+    recording('abc', hash, 'text/html'), recording('abc', ''), recording('abc', hash + '0')]) {
+    send.mockResolvedValueOnce(item);
+    await expect(loadClipAudio(clip)).rejects.toMatchObject({ reason: 'damaged' });
+  }
+  send.mockResolvedValueOnce(recording('abc', hash));
+  expect(await (await loadClipAudio(clip)).text()).toBe('abc');
+  send.mockResolvedValueOnce(recording('legacy', undefined, 'audio/mpeg'));
+  expect(await (await loadClipAudio(clip)).text()).toBe('legacy');
+});
+
+it('discards recording bytes if the account changes or Stop arrives during validation', async () => {
+  const clip = await openedRecording();
+  const hash = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+  for (const cause of ['stop', 'account']) {
+    const ctrl = new AbortController();
+    const spy = vi.spyOn(crypto.subtle, 'digest').mockImplementationOnce(async () => {
+      if (cause === 'account') resetAccountScope();
+      else ctrl.abort();
+      return Uint8Array.from(hash.match(/../g)!, hex => parseInt(hex, 16)).buffer;
+    });
+    try {
+      send.mockResolvedValueOnce(recording('abc', hash));
+      await expect(loadClipAudio(clip, ctrl.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    } finally {
+      spy.mockRestore();
+    }
+  }
 });

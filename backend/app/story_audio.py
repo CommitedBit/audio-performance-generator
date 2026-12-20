@@ -1,13 +1,17 @@
-"""Validate story recordings inside the caller's authorized catalog transaction."""
+"""Check saved recording references and deliver the exact bytes attached to the story."""
 from __future__ import annotations
 
+import errno
+import hashlib
 import io
 import math
 import os
 import sqlite3
 import wave
+from dataclasses import dataclass
+from typing import BinaryIO
 
-from . import legacy_inventory
+from . import catalog, legacy_inventory, story_format
 from .config import get_settings
 from .providers.base import mp3_duration
 
@@ -30,34 +34,99 @@ def _wav_duration(header: bytes, size: int) -> float:
         return frames / rate
 
 
-def _duration(folder: int, source: str) -> float:
-    # Match the two formats served by media_access. A glob would take the
-    # first of two conflicting payloads and scan the entire library per clip.
+@dataclass(frozen=True)
+class Attachment:
+    source: str
+    duration: float
+    pin: tuple[str, str] | None
+
+    def verify(self, snapshot: BinaryIO | None = None) -> tuple[str, str]:
+        """Hash exactly the bytes checked for timing and, for playback, copied for delivery."""
+        try:
+            folder = os.open(get_settings().audio_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                suffix, duration, digest = _read(folder, self.source, snapshot)
+            finally:
+                os.close(folder)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError("Invalid recording") from None
+            raise
+        except (EOFError, RuntimeError, wave.Error, legacy_inventory._Invalid):
+            raise ValueError("Invalid recording") from None
+        if not math.isclose(self.duration, duration, rel_tol=0, abs_tol=1e-9):
+            raise ValueError("Incorrect recording duration")
+        if self.pin and self.pin != (suffix, digest):
+            raise ValueError("Recording changed")
+        return suffix, digest
+
+
+def _read(folder: int, source: str, snapshot: BinaryIO | None) -> tuple[str, float, str]:
     candidates = []
     for suffix in (".wav", ".mp3"):
-        name = source + suffix
         try:
-            os.stat(name, dir_fd=folder, follow_symlinks=False)
+            os.stat(source + suffix, dir_fd=folder, follow_symlinks=False)
         except FileNotFoundError:
             continue
-        candidates.append(name)
+        candidates.append(suffix)
+    if not candidates:
+        raise FileNotFoundError
     if len(candidates) != 1:
-        raise ValueError
-    name = candidates[0]
+        raise ValueError("Ambiguous recording")
+    suffix = candidates[0]
+    name = source + suffix
     info = legacy_inventory._inspect(name, folder)
+    digest = hashlib.sha256()
     with legacy_inventory._open(name, folder, file=info) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
-        if name.endswith(".wav"):
-            return _wav_duration(stream.read(_WAV_HEADER), info.st_size)
-        if info.st_size > _MAX_MP3:
-            raise ValueError
-        return mp3_duration(stream.read(info.st_size), strict=True)
+        if suffix == ".wav":
+            chunk = stream.read(_WAV_HEADER)
+            duration = _wav_duration(chunk, info.st_size)
+        else:
+            if info.st_size > _MAX_MP3:
+                raise ValueError("Recording too large")
+            chunk = stream.read(info.st_size)
+            duration = mp3_duration(chunk, strict=True)
+        while chunk:
+            digest.update(chunk)
+            if snapshot is not None:
+                snapshot.write(chunk)
+            chunk = stream.read(1024 * 1024)
+    return suffix, duration, digest.hexdigest()
 
 
-def resolve(db: sqlite3.Connection, actor_id: str, project_id: str, clips: list[dict]) -> set[str]:
+def _pin(db: sqlite3.Connection, table: str | None, media: str) -> tuple[str, str] | None:
+    if table is None:
+        return None
+    row = db.execute(f"SELECT suffix, sha256 FROM {table} WHERE media_id=?", (media,)).fetchone()
+    return (row[0], row[1]) if row else None
+
+
+def attachment(db: sqlite3.Connection, project: str, source: str, media: str) -> Attachment | None:
+    """Called after authorization. Private takes and old bare links have no saved timeline."""
+    if not db.execute("SELECT 1 FROM project_audio WHERE project_id=? AND media_id=?", (project, media)).fetchone():
+        return None
+    table = catalog.installed_table(db, 8, "story_documents")
+    if table is None:
+        return None
+    row = db.execute(f"SELECT body FROM {table} WHERE project_id=?", (project,)).fetchone()
+    pin = _pin(db, catalog.installed_table(db, 11, "recording_hashes"), media)
+    if row is None and pin is None:
+        return None
+    if row is not None:
+        data = story_format.decode(row[0])["project"]
+        for clip in data["clips"]:
+            if data["id"] == project and clip["audioId"] == source:
+                return Attachment(source, clip["sourceDuration"], pin)
+    raise ValueError("Inconsistent recording link")
+
+
+def resolve(
+    db: sqlite3.Connection, actor_id: str, project_id: str, clips: list[dict], *, attach: bool = False,
+) -> set[str]:
     """Return distinct catalog IDs. Authorize the entire edit before accessing the filesystem."""
-    sources = {clip["audioId"] for clip in clips}
-    media = set()
-    for source in sources:
+    durations = {clip["audioId"]: clip["sourceDuration"] for clip in clips}
+    media = {}
+    for source in durations:
         row = db.execute(
             "SELECT m.id FROM media m JOIN accounts a ON a.id=m.owner_id "
             "LEFT JOIN private_takes t ON t.media_id=m.id "
@@ -68,21 +137,20 @@ def resolve(db: sqlite3.Connection, actor_id: str, project_id: str, clips: list[
         ).fetchone()
         if not row:
             raise PermissionError("Recording unavailable")
-        media.add(row[0])
-    if not media:
-        return media
-    try:
-        folder = os.open(get_settings().audio_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            durations = {source: _duration(folder, source) for source in sources}
-        finally:
-            os.close(folder)
-    except (OSError, EOFError, RuntimeError, ValueError, wave.Error, legacy_inventory._Invalid):
-        raise ValueError("Invalid recording") from None
+        media[source] = row[0]
     for clip in clips:
-        if not math.isclose(clip["sourceDuration"], durations[clip["audioId"]], rel_tol=0, abs_tol=1e-9):
-            raise ValueError("Incorrect recording duration")
-    return media
+        if clip["sourceDuration"] != durations[clip["audioId"]]:
+            raise ValueError("Inconsistent recording duration")
+    hashes = catalog.installed_table(db, 11, "recording_hashes")
+    for source, mid in media.items():
+        pin = _pin(db, hashes, mid)
+        try:
+            suffix, digest = Attachment(source, durations[source], pin).verify()
+        except OSError:
+            raise ValueError("Invalid recording") from None
+        if attach and hashes == "recording_hashes" and pin is None:
+            db.execute("INSERT INTO recording_hashes VALUES (?,?,?)", (mid, suffix, digest))
+    return set(media.values())
 
 
 def linked(db: sqlite3.Connection, project_id: str, clips: list[dict]) -> bool:
