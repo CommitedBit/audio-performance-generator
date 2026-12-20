@@ -160,7 +160,8 @@ export default function Timeline() {
       // introduce a rounding difference when subtracting the offset.
       if (ev.type === 'pointerup' && moved && ev.clientX !== clientX &&
           useProjectStore.getState().project === editing) {
-        updateClip(clip.id, patchAt(ev.clientX));
+        // An earlier save may have advanced the revision during the drag.
+        updateClip(clip.id, patchAt(ev.clientX), server?.revision);
       }
     };
 

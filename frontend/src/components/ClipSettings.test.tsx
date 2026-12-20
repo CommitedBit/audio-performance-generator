@@ -164,3 +164,26 @@ it('hides controls on Viewer, local and empty timelines', () => {
   act(() => store.setState({ server: { ...server, role: 'owner' }, project: { ...story, clips: [] } }));
   expect(host.querySelector('input,select')).toBeNull();
 });
+
+it('keeps the revision of the first keystroke when a previous save finishes during typing', () => {
+  const gain = field('Gain');
+  act(() => store.setState({ server: { ...server, revision: 2 } }));
+  type(gain, '0.4');
+  act(() => store.setState({ server: { ...server, revision: 3 } }));
+  type(gain, '0.42');
+  expect(store.getState().pendingEdits).toEqual([]);
+  act(() => gain.blur());
+  expect(store.getState().pendingEdits).toMatchObject([
+    { kind: 'gain', before: 0.875, after: 0.42, baseRevision: 2 },
+  ]);
+});
+
+it('does not reuse the starting revision of an abandoned field edit', () => {
+  const gain = field('Gain');
+  type(gain, '0.4');
+  press(gain, 'Escape');
+  act(() => store.setState({ server: { ...server, revision: 2 } }));
+  type(gain, '0.25');
+  press(gain, 'Enter');
+  expect(store.getState().pendingEdits).toMatchObject([{ kind: 'gain', baseRevision: 2, after: 0.25 }]);
+});

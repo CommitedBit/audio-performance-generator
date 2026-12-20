@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- The saved project editor tracks moves, trims, gain and fades separately
+  while a save is pending. Retrying a save preserves each edit's identity.
+  Concurrent changes still require review.
 - Owners and Editors can choose approved voices for private dialogue.
   Local Chatterbox checks the specific reference before synthesis, even
   after a queue wait. Revoking approval leaves previous recordings playable.

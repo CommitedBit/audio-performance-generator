@@ -718,6 +718,12 @@ else changed the story, the editor keeps your edits in this tab and
 stops saving. Review your changes before reopening the story. Confirming
 a reopen discards unsaved edits. A save already sent may still finish.
 
+The tab tracks each change until the server confirms the save that
+included it. For example, moving a clip and shortening its end count as
+two edits, even when they go into the same save. These records live only
+in the open editor. They do not provide offline recovery or merge changes
+from another editor.
+
 **If a recording needs repair**, keep the project open. Play checks every
 source before starting the story. The alert identifies a track, time and
 clip. The editor marks all uses of the affected recording and keeps their

@@ -62,6 +62,17 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   Chatterbox 0.1.7 replaces `conds` during cloning. Restore it even when
   decoding fails or the next account's built-in request can use that clone.
 
+- For saved timelines, `store/timelineEdits.ts` records one scalar change
+  per intent. Keep `app/timeline_edits.py` in sync. Each record has an
+  `editId` (lowercase UUIDv4), `projectId`, `clipId`, `baseRevision`
+  (nonnegative safe integer at gesture start), `kind`, `before` and `after`.
+  `move` uses timeline start. `trimStart` uses source offset, which also
+  shifts start and shortens or extends duration. `trimEnd` uses duration
+  alone. A right handle returns unchanged fields that must never undo a
+  concurrent move. Times including `fadeIn` and `fadeOut` use seconds.
+  `gain` is a multiplier. Acknowledge only the prefix in a confirmed
+  snapshot. These records stay in memory, outside the story and its PUT.
+
 ## Invariants: don't break these, and know why they exist
 
 - **Three dependency sets.** Chatterbox, ACE-Step and Stable Audio 3 pin
