@@ -11,6 +11,7 @@ type Props = {
   kind: DraftKind;
   label: string;
   draft: ReturnType<typeof useDrafts>;
+  onReady: () => void;
 };
 
 type Notice = {
@@ -47,7 +48,7 @@ function choice(models: ModelsResponse, kind: DraftKind, value: DraftValue): Gen
   return options;
 }
 
-export default function PrivateGeneration({ project, author, kind, label, draft }: Props) {
+export default function PrivateGeneration({ project, author, kind, label, draft, onReady }: Props) {
   const { models, account, expired, error, refresh } = useModels();
   const { signal: visit } = draft;
   const active = useRef<AbortController | null>(null);
@@ -101,8 +102,11 @@ export default function PrivateGeneration({ project, author, kind, label, draft 
         const phase = job.status === 'queued' ? 'Queued' : 'Generating';
         setLast({ visit, busy: true, text: phase + ' · ' + label, cancel: () => void cancel(job) });
       });
-      if (result.status === 'done') finish('Private take ready.');
-      else if (result.status === 'cancelled') finish('Queued generation cancelled.');
+      if (signal.aborted) return;
+      if (result.status === 'done') {
+        finish('Private take ready.');
+        onReady();
+      } else if (result.status === 'cancelled') finish('Queued generation cancelled.');
       else finish('Generation failed. Your draft is unchanged.', true);
     } catch {
       finish('Generation unconfirmed. Check the original project before starting another take.', true);

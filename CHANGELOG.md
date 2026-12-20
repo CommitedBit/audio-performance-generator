@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners and Editors can return to their own completed takes on another
+  device. Open the original project to preview a recording without changing
+  the timeline or the current draft.
 - Owners and Editors can generate a private take from a saved draft.
   Leaving the editor keeps accepted work running. Use Cancel generation
   to stop a queued take. Running work reports that it cannot be stopped.

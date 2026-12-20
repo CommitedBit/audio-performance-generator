@@ -13,6 +13,7 @@ from . import (
     catalog,
     drafts,
     invitations,
+    media_access,
     permission_api,
     project_access,
     records,
@@ -20,6 +21,7 @@ from . import (
     sessions,
     story_documents,
     story_format,
+    takes,
 )
 from .session_api import COOKIE, NO_STORE, configuration, error, json_fields
 
@@ -169,6 +171,73 @@ def _command(
         if route == ACCEPT and fields is not None and fields.keys() == {"code"}:
             return JSONResponse(invitations.redeem(db, fields["code"], actor_id=actor), headers=NO_STORE)
         raise ValueError("invalid request")
+
+
+def _takes(request: Request, project: str, source: str | None) -> Response:
+    path = configuration(request)
+    if isinstance(path, Response):
+        return path
+
+    def lookup() -> Response | takes.Preview:
+        with catalog.connect(path) as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] < 13:
+                raise catalog.CatalogError("Private takes unavailable")
+            identity = sessions.current_in(db, request.cookies.get(COOKIE))
+            if not identity or request.headers.getlist("x-story-account") != [identity["id"]]:
+                return error(401, "Sign in required")
+            if request.headers.getlist("x-story-project") != [project]:
+                raise PermissionError
+            actor = identity["id"]
+            query = request.query_params
+            if source is None:
+                before = query.getlist("before")
+                if query and (set(query) != {"before"} or len(before) != 1):
+                    raise ValueError
+                result = takes.page(db, actor, project, before[0] if before else None)
+                if result is not None:
+                    return JSONResponse(result, headers=NO_STORE)
+            else:
+                if query:
+                    raise ValueError
+                preview = takes.preview(db, actor, project, source)
+                if preview is not None:
+                    return preview
+            return error(404, "Unknown take")
+
+    try:
+        selected = lookup()
+        if isinstance(selected, Response):
+            return selected
+
+        def recheck(mime: str) -> Response | None:
+            # Copying a long recording can outlast sign-out, revocation or
+            # placement. Recheck after copying, before releasing any bytes.
+            current = lookup()
+            if isinstance(current, Response):
+                return current
+            if current != selected:
+                return error(404, "Unknown take")
+            if mime != selected.mime:
+                return error(422, "recording damaged")
+            return None
+
+        return media_access._verified_audio(selected.audio, recheck=recheck)
+    except PermissionError:
+        return error(403, "Action unavailable")
+    except ValueError:
+        return error(400, "Invalid request")
+    except (sqlite3.Error, catalog.CatalogError, OSError):
+        return error(503, "Private takes unavailable")
+
+
+@router.get(_STORY + "/takes")
+def private_takes(request: Request, project_id: str) -> Response:
+    return _takes(request, project_id, None)
+
+
+@router.get(_STORY + "/takes/{audio_id}")
+def preview_take(request: Request, project_id: str, audio_id: str) -> Response:
+    return _takes(request, project_id, audio_id)
 
 
 @router.get(_DRAFTS)

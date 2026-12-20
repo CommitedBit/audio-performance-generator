@@ -2,6 +2,7 @@ import { useState } from 'react';
 import useDrafts, { type DraftKind } from '../store/useDrafts';
 import projects from '../store/useProjectStore';
 import PrivateGeneration from './PrivateGeneration';
+import PrivateTakes from './PrivateTakes';
 import './PrivateDrafts.css';
 
 const kinds = [
@@ -22,6 +23,7 @@ const messages = {
 
 export default function PrivateDrafts() {
   const [kind, setKind] = useState<DraftKind>('voice');
+  const [completed, setCompleted] = useState(0);
   const draft = useDrafts(kind);
   const server = projects(s => s.server);
   const editable = ['empty', 'saved', 'saving', 'save-error'].includes(draft.status);
@@ -52,9 +54,12 @@ export default function PrivateDrafts() {
       )}
       {/* Even reopening the same story must drop a half-typed duration. */}
       <DraftEditor key={editable ? kind : 'unavailable'} kind={kind} draft={draft} editable={editable} />
-      {server && server.role !== 'viewer' && draft.status !== 'denied' &&
+      {server && server.role !== 'viewer' && draft.status !== 'denied' && <>
         <PrivateGeneration project={server.id} author={server.accountId}
-          draft={draft} kind={kind} label={kinds.find(([id]) => id === kind)![1]} />}
+          draft={draft} kind={kind} label={kinds.find(([id]) => id === kind)![1]}
+          onReady={() => setCompleted(value => value + 1)} />
+        <PrivateTakes project={server.id} author={server.accountId} visit={draft.signal} completed={completed} />
+      </>}
     </section>
   );
 }

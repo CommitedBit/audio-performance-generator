@@ -35,6 +35,11 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   request. Abort retires the watcher. Only the explicit cancel action can
   send DELETE. An uncertain POST or DELETE must never trigger an automatic
   repeat. Keep late results away from the timeline and private drafts.
+- `backend/app/takes.py` ties each completed job to its requester, original
+  project and exact private recording. Exclude current and historical
+  timeline references. Recheck access after copying the file. The browser
+  verifies the snapshot digest and plays it through `engine/TakePreview.ts`.
+  Keep previews out of the timeline cache so each play checks access again.
 
 ## Invariants: don't break these, and know why they exist
 
