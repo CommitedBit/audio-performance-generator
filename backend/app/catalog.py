@@ -110,7 +110,12 @@ _HISTORY = {
         PRIMARY KEY (project_id, revision, media_id),
         FOREIGN KEY (project_id, revision) REFERENCES "{history}story_versions"(project_id, revision)""",
 }
-_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY)
+# Existing projects have no trustworthy edit time. Leave them undated until their next change.
+_ACTIVITY = {
+    "project_activity": """project_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}projects"(id),
+        updated_at INTEGER NOT NULL CHECK (typeof(updated_at) = 'integer' AND updated_at >= 0)""",
+}
+_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY, _ACTIVITY)
 
 
 class CatalogError(RuntimeError):

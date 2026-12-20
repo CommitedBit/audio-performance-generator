@@ -455,6 +455,12 @@ writers, preserve a private copy of the catalog and media, and run
 the current document. It cannot recover older edits discarded before the
 upgrade.
 
+Version ten adds project edit dates and enables the Projects library.
+Upgrade all account services together. Existing stories show an unknown
+edit date until their next change. Downgrading to nine parks the edit
+dates and disables the library and its title-change command. The current
+code still records edits to a parked activity table.
+
 Downgrading to eight parks the history. The current gateway can still
 open documents but refuses full saves and track renames on saved stories
 until version nine is active again. Downgrading to seven also parks
@@ -637,6 +643,40 @@ browser supplies the displayed account ID in `X-Story-Account` to prevent
 accidental changes after another tab switches users. Only the session
 cookie establishes identity. The catalog stores a digest of each code.
 
+### Projects in the browser
+
+Sign in and choose **Projects** next to **Editor**. Full accounts can
+create a private story with **New project**. Use **Owned** and **Shared**
+to switch between your stories and invitations you have accepted. Search
+by title or sort alphabetically or by most recent edit. **Refresh** checks
+the current account's access again. Owners can rename a project here.
+
+Choose **Open** to load the server timeline and check your current role.
+Owners and Editors can move and trim clips. Choose **Save changes** before
+leaving. If the story changed on the server, keep the editor open to
+review your unsaved work. Reopening the server version discards local
+changes after confirmation. Viewers can play the timeline. Listeners
+see no timeline, revision or edit date. The last approved mix will be
+available when mix delivery is implemented.
+
+**Close project** returns to the personal editor. Personal generation
+and its scratch timeline remain separate from the server project.
+An empty story starts with three tracks. Adding project takes and
+automatic saving are pending. **Downloaded** lists only visible projects
+with a completed, verified download receipt for this account on this
+device. The download installer and offline reopening are pending. Playing
+a recording online never creates such a receipt.
+
+The library uses `GET /v1/projects?view=library`. Rows include
+`updatedAt` in Unix milliseconds and `revision` in addition to the
+ordinary summary. Unknown dates and hidden fields are null. Opening
+a timeline returns its current role in `X-Story-Role`. Owners rename with
+`POST /v1/projects/{project_id}/title` using three strings, `title`,
+`previousTitle` and `revision`. Send the open document's `ETag` as
+`If-Match` if updating an open copy. This also catches track changes
+before the first full save. A stale tag returns 412 and a changed title
+or revision returns 409. A successful rename returns a fresh row and tag.
+
 ### Saving a complete story through the gateway
 
 Use the same HTTPS origin and session cookie as sign-in. A full account can
@@ -721,8 +761,7 @@ requests from the creator. Keep legacy services on separate storage.
 
 These revisions accumulate in the catalog, including the full document
 for each edit. Monitor available disk space. Automatic expiry, naming,
-preview and restore are pending, as are the Projects library and editor
-autosave.
+preview, restore and editor autosave are pending.
 
 ### Project roles
 
@@ -826,15 +865,15 @@ older catalog blocks private media access.
   its creator within its original scope. Removal blocks new requests
   for that project, even with the recording ID.
 - A project recording becomes readable by an Owner, Editor or Viewer
-  only when explicitly attached to that timeline. This release step
-  defines the access check. The editor still works on a personal timeline.
+  only when explicitly attached to that timeline. The editor sends the
+  open story's ID in `X-Story-Project` when playing those recordings.
   Listener mixes are pending. The server refuses unregistered files,
   global storage reports and recording or sample deletion in account mode.
 - Full accounts can upload voice samples. Their names appear only in
   the uploader's library. Provider discovery omits clone and remote voice
   lists. The service checks local sample use against ownership or an
   individual project grant before synthesis. Keep this rehearsal local
-  until the voice picker and project timeline are connected.
+  until the voice picker and project generation are connected.
 
 ## Status
 

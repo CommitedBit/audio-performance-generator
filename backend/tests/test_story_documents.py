@@ -397,3 +397,233 @@ def test_legacy_file_deletion_cannot_unlink_account_media(studio, monkeypatch, m
     assert not storage.delete_audio(source)
     assert storage.audio_path(source).read_bytes() == s.audio.getvalue()
     assert storage.audio_meta(source) == metadata
+
+
+LIBRARY = BASE + "?view=library"
+TITLE = URL + "/title"
+RENAME = {"title": "  Dawn · 2  ", "previousTitle": "The Harbor", "revision": "1"}
+
+
+def library(s, who="owner"):
+    response = s.send(who, url=LIBRARY)
+    assert response.status_code == 200
+    return response.json()["projects"]
+
+
+def test_library_activity_is_private_and_tracks_real_edits(studio, monkeypatch):
+    s = studio
+    now = int(time.time()) + .125
+    monkeypatch.setattr(time, "time", lambda: now)
+    match = s.create()
+    first = {"id": ID, "title": "The Harbor", "role": "owner", "revision": 1, "updatedAt": int(now * 1000)}
+    assert library(s) == [first]
+    assert library(s, "other") == []
+    for role in ("editor", "viewer"):
+        assert library(s, role) == [dict(first, role=role)]
+
+    now += 4
+    new = s.send("owner", "POST", BASE, {"title": "Zither"}).json()
+    assert new == {"id": new["id"], "title": "Zither", "role": "owner"}
+    assert library(s) == [dict(new, updatedAt=int(now * 1000), revision=0), first]
+    assert s.send("owner", url=BASE).json()["projects"] == [
+        {"id": ID, "title": "The Harbor", "role": "owner"}, new,
+    ]
+    with catalog.connect(s.path) as db:
+        db.execute("INSERT INTO memberships VALUES (?,?,'listener')", (new["id"], s.ids["listener"]))
+    # Redacting timestamps alone would still leak edits through sort order.
+    public = [dict(row, role="listener", updatedAt=None, revision=None) for row in [first, new]]
+    assert library(s, "listener") == public
+
+    now += 4
+    s.doc["project"]["clips"][1]["gain"] = .5
+    saved = s.send("editor", "PUT", URL, s.doc, match)
+    assert saved.status_code == 200
+    assert library(s)[0] == dict(first, updatedAt=int(now * 1000), revision=2)
+    assert library(s, "listener") == public
+    now += 4
+    rename = {"trackId": "voice-2", "previousName": "Chorus", "name": "Ensemble"}
+    assert s.send("editor", "POST", URL + "/tracks", rename).status_code == 200
+    changed = dict(first, updatedAt=int(now * 1000), revision=3)
+    assert library(s)[0] == changed
+    now += 4
+    assert s.send("editor", "POST", URL + "/tracks", rename).status_code == 409
+    opened = s.send("owner")
+    noop = dict(rename, previousName="Ensemble")
+    assert s.send("owner", "POST", URL + "/tracks", noop).status_code == 200
+    assert library(s)[0] == changed
+    headers = {"If-Match": opened.headers["etag"]}
+    assert s.send("owner", "PUT", URL, opened.json(), headers).status_code == 200
+    assert library(s)[0]["updatedAt"] == changed["updatedAt"]
+
+
+def test_library_open_role_follows_current_access(studio):
+    s = studio
+    match = s.create()
+    for role in ("owner", "editor", "viewer"):
+        assert s.send(role).headers["X-Story-Role"] == role
+    s.doc["project"]["clips"][0]["gain"] = 1
+    saved = s.send("editor", "PUT", URL, s.doc, match)
+    assert saved.headers["X-Story-Role"] == "editor"
+    previous = "editor"
+    for next_role in ("viewer", "listener"):
+        change = {"accountId": s.ids["editor"], "previousRole": previous, "role": next_role}
+        assert s.send("owner", "POST", URL + "/members", change).status_code == 200
+        opened = s.send("editor")
+        if next_role == "viewer":
+            assert opened.headers["X-Story-Role"] == "viewer"
+            assert opened.headers["etag"] == saved.headers["etag"] and opened.content == saved.content
+        else:
+            assert opened.status_code == 403 and "X-Story-Role" not in opened.headers
+        previous = next_role
+
+
+def test_library_rename_keeps_snapshot_links_and_missing_audio(studio, monkeypatch):
+    s = studio
+    tag = s.create()
+    original = s.send("owner").content
+    storage.audio_path(s.sources["owner"]).unlink()
+    now = int(time.time()) + 5
+    monkeypatch.setattr(time, "time", lambda: now)
+    result = s.send("owner", "POST", TITLE, RENAME)
+    assert result.status_code == 200
+    expected = {"id": ID, "title": "Dawn · 2", "role": "owner", "revision": 2, "updatedAt": now * 1000}
+    assert result.json() == expected == library(s)[0]
+    assert result.headers["X-Story-Role"] == "owner"
+    now += 1
+    noop = {"title": "Dawn · 2", "previousTitle": "Dawn · 2", "revision": "2"}
+    assert s.send("owner", "POST", TITLE, noop).json() == expected
+    reopened = s.send("viewer")
+    s.doc["project"]["name"] = expected["title"]
+    assert reopened.json() == s.doc
+    assert result.headers["etag"] == reopened.headers["etag"] != tag["If-Match"]
+    assert s.send("owner", "PUT", URL, s.doc, tag).status_code == 412
+    with catalog.connect(s.path) as db:
+        assert [tuple(row) for row in db.execute("SELECT project_id, revision, body FROM story_versions")] == [
+            (ID, 1, original),
+        ]
+        mid = db.execute("SELECT id FROM media WHERE source_id=?", (s.sources["owner"],)).fetchone()[0]
+        assert [tuple(row) for row in db.execute("SELECT * FROM project_audio")] == [(ID, mid)]
+        assert [tuple(row) for row in db.execute("SELECT * FROM version_audio")] == [(ID, 1, mid)]
+
+
+def test_library_legacy_track_and_title_changes(studio, monkeypatch):
+    s = studio
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    new = s.send("owner", "POST", BASE, {"title": "Old"}).json()
+    path = BASE + "/" + new["id"]
+    now += 1
+    change = {"trackId": "track-voice", "previousName": "Voice", "name": "Lead"}
+    assert s.send("owner", "POST", path + "/tracks", change).status_code == 200
+    assert library(s) == [dict(new, updatedAt=now * 1000, revision=0)]
+    before = s.send("owner", url=path)
+    now += 1
+    body = {"title": "New", "previousTitle": "Old", "revision": "0"}
+    renamed = s.send("owner", "POST", path + "/title", body)
+    assert renamed.json() == dict(new, title="New", updatedAt=now * 1000, revision=0)
+    reopened = s.send("owner", url=path)
+    assert reopened.headers["etag"] == renamed.headers["etag"] != before.headers["etag"]
+    assert reopened.json()["project"]["tracks"][0]["name"] == "Lead"
+    assert s.send("owner", "POST", path + "/title", body).status_code == 409
+    now += 1
+    noop = s.send("owner", "POST", path + "/title", dict(body, previousTitle="New"))
+    assert noop.json() == renamed.json() and noop.headers["etag"] == renamed.headers["etag"]
+
+
+def test_library_title_requires_exact_owner_and_fresh_row(studio):
+    s = studio
+    s.create()
+    for who in ("editor", "viewer", "listener", "other", None):
+        denied = s.send(who, "POST", TITLE, RENAME)
+        assert denied.status_code == (403 if who else 401)
+        assert "Harbor" not in denied.text
+    assert s.send("owner", "POST", TITLE, RENAME, {"X-Story-Account": s.ids["other"]}).status_code == 401
+    for edit in ({"revision": "0"}, {"previousTitle": "Old"}):
+        assert s.send("owner", "POST", TITLE, {**RENAME, **edit}).status_code == 409
+    for edit in ({"revision": 1}, {"revision": "01"}, {"revision": "-1"}, {"actor": "owner"},
+                 {"title": "x" * 161}, {"title": " "}, {"title": "a\x00b"}):
+        assert s.send("owner", "POST", TITLE, {**RENAME, **edit}).status_code == 400
+    assert s.send("owner").json() == s.doc
+
+    def rename(name):
+        return s.send("owner", "POST", TITLE, dict(RENAME, title=name))
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(rename, ["One", "Two"]))
+    assert sorted(r.status_code for r in results) == [200, 409]
+    winner = next(r.json() for r in results if r.status_code == 200)
+    assert library(s) == [winner] and winner["revision"] == 2
+
+
+def test_library_parked_metadata_and_old_projects(studio, monkeypatch):
+    s = studio
+    s.create()
+    before = library(s)[0]
+    catalog.migrate(s.path, 9)
+    assert s.send("owner", url=LIBRARY).status_code == 503
+    assert s.send("owner", "POST", TITLE, RENAME).status_code == 503
+    assert s.send("owner").json() == s.doc
+    with catalog.connect(s.path) as db:
+        db.execute("INSERT INTO projects VALUES ('older', ?, 'Before upgrade')", (s.ids["owner"],))
+    for version in (7, 4, 9, 10, 10):
+        catalog.migrate(s.path, version)
+    assert library(s) == [before, {"id": "older", "title": "Before upgrade", "role": "owner",
+                                  "revision": 0, "updatedAt": None}]
+
+    # A legacy write during rollback must not revive the original timestamp on upgrade.
+    catalog.migrate(s.path, 9)
+    now = int(time.time()) + 10
+    monkeypatch.setattr(time, "time", lambda: now)
+    rename = {"trackId": "voice-2", "previousName": "Chorus", "name": "New track"}
+    assert s.send("editor", "POST", URL + "/tracks", rename).status_code == 200
+    catalog.migrate(s.path)
+    assert library(s)[0] == dict(before, revision=2, updatedAt=now * 1000)
+
+
+def test_library_activity_failure_rolls_back_rename(studio, monkeypatch):
+    s = studio
+    s.create()
+    before = s.path.read_bytes()
+    real = sqlite3.connect
+
+    def interrupt(*args, **kwargs):
+        db = real(*args, **kwargs)
+
+        def authorize(action, table, *unused):
+            if table == "project_activity" and action in (sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_INSERT):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(authorize)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", interrupt)
+    assert s.send("owner", "POST", TITLE, RENAME).status_code == 503
+    assert s.path.read_bytes() == before
+
+
+def test_library_open_rename_checks_snapshot_even_at_revision_zero(studio):
+    s = studio
+    new = s.send("owner", "POST", BASE, {"title": "Old"}).json()
+    path = BASE + "/" + new["id"]
+    original = s.send("owner", url=path)
+    track = {"trackId": "track-voice", "previousName": "Voice", "name": "Changed elsewhere"}
+    assert s.send("owner", "POST", path + "/tracks", track).status_code == 200
+    current = s.send("owner", url=path)
+    assert library(s)[0]["revision"] == 0
+    body = {"title": "New", "previousTitle": "Old", "revision": "0"}
+    url = path + "/title"
+    for wrong in (original.headers["etag"], "*", ""):
+        assert s.send("owner", "POST", url, body, {"If-Match": wrong}).status_code == 412
+    tag = current.headers["etag"]
+    headers = [("Origin", ORIGIN), *s.cookies["owner"].items(), ("If-Match", tag), ("If-Match", tag)]
+    with TestClient(gateway.app, root_path="/api", base_url=ORIGIN) as client:
+        assert client.post(url, json=body, headers=headers).status_code == 412
+    assert s.send("owner", url=path).content == current.content
+
+    renamed = s.send("owner", "POST", url, body, {"If-Match": tag})
+    assert renamed.status_code == 200
+    opened = s.send("owner", url=path)
+    assert opened.headers["etag"] == renamed.headers["etag"] != tag
+    assert opened.json()["project"]["tracks"][0]["name"] == "Changed elsewhere"
+    assert s.send("owner", "POST", url, body, {"If-Match": tag}).status_code == 412

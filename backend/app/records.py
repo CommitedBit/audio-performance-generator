@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import time
 from typing import Literal
 from uuid import uuid4
 
@@ -38,6 +39,21 @@ def valid_project_id(value: str) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) is not None
 
 
+def touch_project(db: sqlite3.Connection, project_id: str) -> None:
+    # Earlier APIs can still change a title-only project during rollback.
+    # Keep its parked timestamp accurate without requiring v10 to be installed.
+    table = "project_activity"
+    if db.execute("PRAGMA user_version").fetchone()[0] < 10:
+        table = "_saved_v10_project_activity"
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+            return
+    db.execute(
+        f"INSERT INTO {table} (project_id, updated_at) VALUES (?, ?) "
+        "ON CONFLICT (project_id) DO UPDATE SET updated_at=excluded.updated_at",
+        (project_id, int(time.time() * 1000)),
+    )
+
+
 def create_project(db: sqlite3.Connection, owner_id: str, title: str, *, project_id: str | None = None) -> str:
     _check_account_id(owner_id)
     _check_name(title)
@@ -53,6 +69,7 @@ def create_project(db: sqlite3.Connection, owner_id: str, title: str, *, project
     )
     if result.rowcount != 1:
         raise PermissionError("a full account is required to create a project")
+    touch_project(db, project_id)
     return project_id
 
 

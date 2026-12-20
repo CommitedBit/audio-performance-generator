@@ -29,10 +29,15 @@ onAccountChange(stopPrivateAudio);
 onAccessPaused(stopPrivateAudio);
 
 export default function Timeline() {
+  const readOnly = useProjectStore(s => s.server?.role === 'viewer');
   const project = useProjectStore(s => s.project);
   const rawClips = useProjectStore(s => s.project.clips);
   const clips = useMemo(() => orderedClips(rawClips), [rawClips]);
-  const updateClip = useProjectStore(s => s.updateClip);
+  const update = useProjectStore(s => s.updateClip);
+  function updateClip(id: string, patch: Partial<Clip>) {
+    // An old pointer-up can arrive after opening a story with the same clip IDs.
+    if (!readOnly && useProjectStore.getState().project === project) update(id, patch);
+  }
   const playing = useProjectStore(s => s.playing);
   const setPlaying = useProjectStore(s => s.setPlaying);
   const [error, setError] = useState<string | null>(null);
@@ -119,7 +124,7 @@ export default function Timeline() {
         </span>
       </div>
       {error && <p className="error">{error}</p>}
-      <div className="timeline">
+      <div className="timeline" data-readonly={readOnly}>
         {project.tracks.map(track => (
           <div key={track.id} className="track">
             <span className="track-label">{track.name}</span>
@@ -139,9 +144,10 @@ export default function Timeline() {
                     height: 48,
                     background: colors[track.type],
                   }}
-                  onPointerDown={e => handleMove(e, c.id, left)}
+                  onPointerDown={readOnly ? undefined : e => handleMove(e, c.id, left)}
                 >
                   {c.label && <span className="clip-label">{c.label}</span>}
+                  {!readOnly && <>
                   <div
                     className="left-handle"
                     style={{
@@ -168,6 +174,7 @@ export default function Timeline() {
                     }}
                     onPointerDown={e => handleTrim(e, c, 'right')}
                   />
+                  </>}
                 </div>
               );
             })}

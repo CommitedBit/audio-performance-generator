@@ -118,7 +118,8 @@ def test_repeated_installers_serialize(tmp_path):
     path = tmp_path / "catalog.db"
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(catalog.migrate, [path] * 8))
-    assert inspect(path) == (9, TABLES | {
+    assert inspect(path) == (10, TABLES | {
+        "project_activity",
         "story_versions", "version_audio",
         "private_takes", "project_audio", "media_relays", "legacy_import", "story_documents",
         "credentials", "sessions", "memberships", "invitations", "track_names", "editor_grants", "voice_grants",
@@ -127,7 +128,7 @@ def test_repeated_installers_serialize(tmp_path):
 
 def test_invalid_target_cannot_create_a_catalog(tmp_path):
     path = tmp_path / "catalog.db"
-    for target in (10, -1, True, 1.0):
+    for target in (11, -1, True, 1.0):
         with pytest.raises(ValueError):
             catalog.migrate(path, target=target)
     assert not path.exists()
