@@ -1,15 +1,16 @@
-"""Render an approver's selected revision without publishing it or saving another recording."""
+"""Render one saved revision and approve only the private preview returned to that session."""
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 
-from . import catalog, grants, mixdown, records, sessions, story_audio, story_documents
+from . import catalog, grants, mix_approvals, mixdown, records, sessions, story_audio, story_documents
 from .session_api import COOKIE, NO_STORE, configuration, error
 
 _mix_slot = threading.Lock()
@@ -51,7 +52,7 @@ def _mix(clips: list[dict], sources: dict[str, story_audio.Attachment], tag: str
     })
 
 
-def render(request: Request, project_id: str) -> Response:
+def render(request: Request, project_id: str, *, preview: bool = False) -> Response:
     path = configuration(request)
     if isinstance(path, Response):
         return path
@@ -62,6 +63,8 @@ def render(request: Request, project_id: str) -> Response:
                 return actor
             if request.scope["query_string"] or "range" in request.headers:
                 return error(400, "Expected a complete mix")
+            if preview and db.execute("PRAGMA user_version").fetchone()[0] < 17:
+                return error(503, "Mix approval unavailable")
             matches = request.headers.getlist("if-match")
             if not matches:
                 return error(428, "Project version required")
@@ -77,14 +80,70 @@ def render(request: Request, project_id: str) -> Response:
             return error(429, "Another mix is rendering. Try again shortly.")
         try:
             result = _mix(clips, sources, tag)
+            save = preview and result.status_code == 200
+            with catalog.connect(path, read_only=not save) as db:
+                current = _approver(db, request, project_id)
+                if isinstance(current, Response):
+                    return current
+                if save:
+                    # The baseline and pending audio must describe the same instant.
+                    # Keep the original tag even if the timeline has since advanced.
+                    token = request.cookies[COOKIE]
+                    handle = mix_approvals.preview(db, current, project_id, token, tag, result.body)
+                    result.headers["X-Story-Mix-Preview"] = handle
+                    approved = mix_approvals.status(db, project_id)
+                    if approved:
+                        result.headers["X-Story-Approved-Version"] = approved["version"]
+                return result
         finally:
             _mix_slot.release()
-        with catalog.connect(path, read_only=True) as db:
-            current = _approver(db, request, project_id)
-            return current if isinstance(current, Response) else result
+    except mix_approvals.ExpiredSession:
+        return error(401, "Sign in required")
     except PermissionError:
         return error(403, "Action unavailable")
     except ValueError:
         return error(422, "Mix unavailable")
     except (catalog.CatalogError, sqlite3.Error, OSError):
         return error(503, "Mix unavailable")
+
+
+def approval(request: Request, project_id: str) -> Response:
+    path = configuration(request)
+    if isinstance(path, Response):
+        return path
+    write = request.method == "POST"
+    try:
+        # Recheck the grant under the same writer lock as the actual approval.
+        # A request from a second tab cannot promote a different preview.
+        with catalog.connect(path, read_only=not write) as db:
+            actor = _approver(db, request, project_id)
+            if isinstance(actor, Response):
+                return actor
+            if request.scope["query_string"] or "range" in request.headers:
+                return error(400, "Unexpected mix parameters")
+            if db.execute("PRAGMA user_version").fetchone()[0] < 17:
+                return error(503, "Mix approval unavailable")
+            if write:
+                tags = request.headers.getlist("if-match")
+                handles = request.headers.getlist("x-story-mix-preview")
+                hashes = request.headers.getlist("x-story-mix-sha256")
+                if not tags:
+                    return error(428, "Preview version required")
+                if (len(tags) != 1 or len(handles) != 1 or len(hashes) != 1
+                        or not re.fullmatch("[0-9a-f]{32}", handles[0])
+                        or not re.fullmatch("[0-9a-f]{64}", hashes[0])):
+                    return error(400, "Expected one complete preview")
+                approved = mix_approvals.approve(
+                    db, actor, project_id, request.cookies[COOKIE], handles[0], tags[0], hashes[0],
+                )
+            else:
+                approved = mix_approvals.status(db, project_id)
+            return JSONResponse({"approved": approved}, headers=NO_STORE)
+    except mix_approvals.ExpiredSession:
+        return error(401, "Sign in required")
+    except mix_approvals.Conflict:
+        return error(409, "Preview changed. Preview again before approving.")
+    except PermissionError:
+        return error(403, "Action unavailable")
+    except (catalog.CatalogError, sqlite3.Error, OSError, ValueError):
+        return error(503, "Mix approval unavailable")

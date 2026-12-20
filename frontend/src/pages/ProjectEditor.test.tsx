@@ -32,6 +32,9 @@ beforeEach(async () => {
   takes.mockClear();
   vi.stubGlobal('fetch', (path: string, options?: RequestInit) => {
     if (path === '/api/v1/models' && (options?.method ?? 'GET') === 'GET') return discover();
+    if (path === '/api/v1/projects/river/mix/approval' && options?.method === 'GET') {
+      return Promise.resolve(new Response(null, { status: 403 }));
+    }
     if (path === '/api/v1/projects/river/takes' && options?.method === 'GET') return takes();
     if (path.startsWith('/api/v1/projects/river/drafts/') && options?.method === 'GET') {
       return Promise.resolve(Response.json({ drafts: [] }));

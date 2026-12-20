@@ -1,0 +1,8 @@
+.listener-mix { font-size: 14px; overflow-wrap: anywhere; }
+.listener-mix h2 { margin: 0; font-size: 1.05rem; }
+.listener-mix .row { margin: 0; }
+.listener-mix .row + .row { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.listener-mix .spacer { flex: 1 1 14rem; }
+.listener-mix audio { min-width: 0; max-width: 100%; flex: 1 1 18rem; height: 42px; }
+.listener-mix button { font-variant-numeric: tabular-nums; }
+.listener-mix .error { margin-top: 8px; }

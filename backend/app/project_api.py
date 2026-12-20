@@ -311,11 +311,22 @@ def _takes(request: Request, project: str, source: str | None) -> Response:
 
 
 @router.post(_STORY + "/mix")
+@router.post(_STORY + "/mix/preview")
 async def render_mix(request: Request, project_id: str) -> Response:
     async for chunk in request.stream():
         if chunk:
             return error(400, "Expected empty body")
-    return await run_in_threadpool(mix_api.render, request, project_id)
+    preview = get_route_path(request.scope).endswith("/preview")
+    return await run_in_threadpool(mix_api.render, request, project_id, preview=preview)
+
+
+@router.get(_STORY + "/mix/approval")
+@router.post(_STORY + "/mix/approve")
+async def mix_approval(request: Request, project_id: str) -> Response:
+    async for chunk in request.stream():
+        if chunk:
+            return error(400, "Expected empty body")
+    return await run_in_threadpool(mix_api.approval, request, project_id)
 
 
 @router.get(_STORY + "/download")

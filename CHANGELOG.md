@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners and individually authorized Editors can preview a saved
+  version and approve the exact audio for Listeners. The editor shows
+  which version is approved even as the timeline changes. Requires
+  catalog version seventeen.
 - Owners and individually authorized Editors can request a private
   stereo WAV of a saved revision from the gateway. Edits made during
   rendering stay out of that mix. A missing source stops the entire

@@ -26,17 +26,23 @@ export async function accountRequest(
   path: 'session' | 'projects' | 'voice-permissions' | ProjectPath | 'invitations' | 'invitations/accept' | LibraryPath,
   method: Method | 'PUT', body?: string, signal?: AbortSignal, accountId?: string,
   options?: { ifMatch?: string; projectId?: string; requestId?: string; since?: string; editBase?: string;
-    recoverEdit?: boolean; watchRole?: string; downloadTag?: string },
+    recoverEdit?: boolean; watchRole?: string; downloadTag?: string;
+    mix?: { preview: string; sha256: string } },
 ) {
   // A complete recording can be hundreds of MB. Keep interactive requests
   // on their shorter deadline while the server checks a download's files.
   const download = options?.downloadTag || /^projects\/[\w-]+\/download$/.test(path);
-  const deadline = AbortSignal.timeout(download ? 600_000 : 15_000);
+  const render = method === 'POST' && path.endsWith('/mix/preview');
+  const deadline = AbortSignal.timeout(download || render ? 600_000 : 15_000);
   const headers = new Headers();
   if (body) headers.set('Content-Type', 'application/json');
   // Reject a mutation if another tab has switched the session cookie.
   if (accountId) headers.set('X-Story-Account', accountId);
   if (options?.ifMatch) headers.set('If-Match', options.ifMatch);
+  if (options?.mix) {
+    headers.set('X-Story-Mix-Preview', options.mix.preview);
+    headers.set('X-Story-Mix-SHA256', options.mix.sha256);
+  }
   if (options?.editBase) headers.set('X-Story-Base', options.editBase);
   if (options?.recoverEdit) headers.set('X-Story-Recover', '1');
   if (options?.since) headers.set('X-Story-Since', options.since);
@@ -58,7 +64,9 @@ export async function accountRequest(
     scope.throwIfAborted();
     if (response.status === 401) expireAccount();
     // A project write can be the first response to reveal a lost role.
-    if (response.status === 403 && (
+    // A separate approval grant can be absent even with full editing and download rights.
+    const mixCheck = method === 'GET' && path === `projects/${options?.projectId}/mix/approval`;
+    if (response.status === 403 && !mixCheck && (
       (method === 'GET' && (options?.projectId || path.startsWith('projects/') || path === 'projects?view=library')) ||
       /^projects\/[\w-]+\/(edits|drafts\/(voice|music|sfx))$/.test(path))) {
       lockDownloads();
