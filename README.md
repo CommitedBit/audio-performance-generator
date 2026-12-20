@@ -745,6 +745,14 @@ Owners, Editors and Viewers can follow the timeline. Listeners cannot.
 Your unfinished draft and unplaced takes stay private. Adding a take to
 the timeline still shares its label and full recording.
 
+**Editing now** lists other Owners and Editors who have this version
+open. They can see your account name, which initially matches your
+login. While you move or trim a clip, they see a dashed outline with
+your name. Playback still uses the saved position. Release to apply the
+edit or press **Escape** to cancel. If you close the tab mid-drag,
+the outline disappears within a few seconds. Viewers and Listeners
+stay outside this activity list.
+
 An incoming change stops playback. Press **Play** to hear the new
 version. While you drag a clip, type a level, save or confirm placement,
 the editor waits before replacing the timeline. If two people change
@@ -763,6 +771,14 @@ change. Forward the session cookie and the `X-Story-Account`,
 complete quoted ETag of the confirmed story. Keep responses uncached.
 The supplied nginx configuration already forwards these headers and
 allows sufficient time. No separate port or upgrade handshake is needed.
+
+Temporary activity uses `POST /api/v1/projects/{id}/activity` with the
+same account and project headers and the current ETag in `If-Match`.
+Use one gateway process for collaborators. It keeps visits in memory
+and expires them after three seconds without a refresh. A restart clears
+the list. Open editors repopulate it automatically. Activity can drop
+out on a slow network or in a background tab. The list is advisory.
+It neither reserves a clip nor changes project history.
 
 ### Recording repairs
 

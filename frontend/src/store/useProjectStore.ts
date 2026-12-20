@@ -32,6 +32,7 @@ export interface ProjectState {
     clean: Project;
     editReceipts?: boolean;
     liveVisit?: symbol;
+    activity?: boolean;
     liveStopped?: 'denied' | 'diverged';
     placement?: Placement;
   };
