@@ -47,7 +47,7 @@ def issue(
 ) -> str:
     login = sessions.normalize_login(login)
     if project_id is not None or role is not None:
-        if not isinstance(project_id, str) or not re.fullmatch(r"[0-9a-f]{32}", project_id):
+        if not records.valid_project_id(project_id):
             raise ValueError("invalid project id")
         if role not in ("editor", "viewer", "listener"):
             raise ValueError("invalid project role")

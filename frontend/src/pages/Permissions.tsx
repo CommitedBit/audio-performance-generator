@@ -14,11 +14,15 @@ type Grants = { effective: Flags & { voices: string[] }; editors?: Editor[] } | 
 type Change = Record<string, string>;
 
 const validId = (id: string) => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id);
+// Saved stories can retain a hyphenated project ID. Accounts and voices
+// still use the catalog's fixed-length IDs.
+const projectIdPattern = '(?:[A-Za-z0-9_]|-){1,64}';
+const projectId = new RegExp('^' + projectIdPattern + '$');
 const validFlags = (flags: Flags) => permissions.every(([key]) => typeof flags?.[key] === 'boolean');
 const validEditor = (e: Editor) => validId(e.id) && typeof e.login === 'string' &&
   typeof e.full === 'boolean' && validFlags(e);
 const validVoice = (v: Voice) => validId(v.id) && typeof v.label === 'string' &&
-  Array.isArray(v.grants) && v.grants.every(g => validId(g.projectId) && validId(g.accountId));
+  Array.isArray(v.grants) && v.grants.every(g => typeof g.projectId === 'string' && projectId.test(g.projectId) && validId(g.accountId));
 
 type Props = {
   accountId: string;
@@ -161,7 +165,7 @@ function VoiceControls({ voice, update }: { voice: Voice; update: (body: Change)
         update({ voiceId: voice.id, projectId, accountId, enabled: 'true' });
       }}>
         <label>{label}
-          <input name="reference" aria-label={label} required pattern="[0-9a-f]{32}[.][0-9a-f]{32}"
+          <input name="reference" aria-label={label} required pattern={projectIdPattern + '[.][0-9a-f]{32}'}
             autoCapitalize="none" spellCheck={false} title="Paste the private reference from the Editor's project permissions." />
         </label>
         <button type="submit">Grant voice {voice.label}</button>

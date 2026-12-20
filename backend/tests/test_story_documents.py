@@ -1,0 +1,267 @@
+"""Complete story writes, membership checks and materialized audio links commit together."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import io
+import json
+import secrets
+import sqlite3
+import time
+import wave
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import catalog, gateway, records, storage
+
+ORIGIN = "https://story.test"
+BASE = "/api/v1/projects"
+ID = "ad4505c9-c24a-45f1-9fbf-610fddbaa747"
+URL = BASE + "/" + ID
+
+
+@pytest.fixture
+def studio(tmp_path, monkeypatch):
+    path = tmp_path / "projects.db"
+    monkeypatch.setenv("STORY_CATALOG", str(path))
+    monkeypatch.setenv("STORY_ORIGIN", ORIGIN)
+    monkeypatch.setenv("API_KEY", "service-only")
+    catalog.migrate(path)
+    audio = io.BytesIO()
+    with wave.open(audio, "wb") as out:
+        out.setparams((1, 2, 16000, 0, "NONE", ""))
+        out.writeframes(b"\x10\x00\xef\xff" * 8000)
+    ids, cookies, sources = {}, {}, {}
+    with catalog.connect(path) as db:
+        for role in ("owner", "editor", "viewer", "listener", "other"):
+            uid = ids[role] = records.create_account(db, role, kind="guest" if role == "editor" else "full")
+            db.execute("INSERT INTO credentials VALUES (?,?,?,?,?)", (uid, role, b"", b"", role == "other"))
+            token = secrets.token_urlsafe(32)
+            cookies[role] = {"Cookie": "__Host-story=" + token}
+            db.execute("INSERT INTO sessions VALUES (?,?,?)",
+                       (hashlib.sha256(token.encode()).digest(), uid, int(time.time()) + 600))
+            source = sources[role] = storage.save_audio(audio.getvalue())
+            records.register_media(db, uid, "audio", source)
+    clip = {
+        "id": "clip-1", "trackId": "track-music", "audioId": sources["owner"], "label": "Intro · scene 1",
+        "start": 0.25, "offset": 0.125, "duration": 0.875, "sourceDuration": 1,
+        "gain": 0.375, "fadeIn": 1.5, "fadeOut": 0.1,
+    }
+    doc = {"schemaVersion": 1, "project": {
+        "id": ID, "name": "The Harbor",
+        "tracks": [{"id": "track-music", "type": "music", "name": "Theme"},
+                   {"id": "voice-2", "type": "voice", "name": "Chorus"}],
+        "clips": [clip, {**clip, "id": "clip-2", "start": 3, "gain": 0}],
+    }}
+
+    def send(who, verb="GET", url=URL, body=None, headers=None, raw=None):
+        with TestClient(gateway.app, root_path="/api", base_url=ORIGIN) as client:
+            auth = {"Origin": ORIGIN, **cookies.get(who, {}), **(headers or {})}
+            response = client.request(verb, url, json=body, content=raw, headers=auth)
+            assert response.headers.get("cache-control") == "no-store"
+            return response
+
+    def create():
+        response = send("owner", "POST", BASE, doc)
+        assert response.status_code == 201 and response.json() == doc
+        with catalog.connect(path) as db:
+            for role in ("editor", "viewer", "listener"):
+                db.execute("INSERT INTO memberships VALUES (?,?,?)", (ID, ids[role], role))
+        return {"If-Match": response.headers["etag"]}
+
+    return SimpleNamespace(**locals())
+
+
+def test_roundtrip_roles_and_media(studio):
+    s = studio
+    match = s.create()
+    assert s.send("owner", "POST", BASE, s.doc).status_code == 409
+    assert s.send("owner", url=BASE).json()["projects"] == [{"id": ID, "title": "The Harbor", "role": "owner"}]
+    audio = "/api/v1/audio/" + s.sources["owner"]
+    for actor in ("owner", "editor", "viewer"):
+        opened = s.send(actor)
+        assert opened.status_code == 200 and opened.json() == s.doc
+        assert opened.headers["etag"] == match["If-Match"]
+        assert s.send(actor, url=audio, headers={"X-Story-Project": ID}).content == s.audio.getvalue()
+    for actor in ("listener", "other", None):
+        denied = s.send(actor, headers={"X-API-Key": "service-only"})
+        assert denied.status_code == (403 if actor else 401)
+        assert "The Harbor" not in denied.text
+        assert s.send(actor, url=audio, headers={"X-Story-Project": ID}).status_code in (401, 403)
+    for actor in ("viewer", "listener", "other"):
+        assert s.send(actor, "PUT", URL, s.doc, match).status_code == 403
+    assert s.send("owner", headers={"X-Story-Account": s.ids["other"]}).status_code == 401
+    assert s.send("owner", "PUT", URL, s.doc, {**match, "Origin": "null"}).status_code == 403
+    assert s.send("editor", "GET", URL + "/permissions").json()["role"] == "editor"
+    assert s.send("owner", "POST", "/api/v1/invitations", {
+        "kind": "project", "projectId": ID, "login": "another", "role": "viewer",
+    }).status_code == 201
+    assert s.send("owner", "POST", URL + "/permissions", {
+        "permission": "offline", "enabled": "true", "accountId": s.ids["editor"],
+    }).status_code == 200
+    assert s.send("owner", "POST", URL + "/members", {
+        "accountId": s.ids["editor"], "previousRole": "editor", "role": "remove",
+    }).status_code == 200
+    assert s.send("editor").status_code == 403
+    assert s.send("editor", "PUT", URL, s.doc, match).status_code == 403
+
+
+def test_title_only_compatibility_and_rename(studio):
+    s = studio
+    response = s.send("owner", "POST", BASE, {"title": "  River  "})
+    assert response.status_code == 201
+    path = BASE + "/" + response.json()["id"]
+    before = s.send("owner", url=path)
+    doc = before.json()
+    assert doc["project"]["name"] == "River" and doc["project"]["clips"] == []
+    assert len(doc["project"]["tracks"]) == 3
+    assert s.send("owner", "POST", path + "/tracks", {
+        "trackId": "track-voice", "previousName": "Voice", "name": "Dialogue",
+    }).status_code == 200
+    after = s.send("owner", url=path)
+    assert after.json()["project"]["tracks"][0]["name"] == "Dialogue"
+    assert after.headers["etag"] != before.headers["etag"]
+    doc = after.json()
+    doc["project"]["name"] = "River at dawn"
+    assert s.send("owner", "PUT", path, doc, {"If-Match": after.headers["etag"]}).json() == doc
+    assert s.send("owner", url=BASE).json()["projects"][0]["title"] == "River at dawn"
+    assert s.send("owner", url=path).json() == doc
+
+
+def test_existing_tracks_and_concurrent_save(studio):
+    s = studio
+    match = s.create()
+    rename = {"trackId": "voice-2", "previousName": "Chorus", "name": "Ensemble"}
+    changed = s.send("editor", "POST", URL + "/tracks", rename)
+    assert changed.status_code == 200
+    s.doc["project"]["tracks"][1]["name"] = "Ensemble"
+    assert changed.json()["tracks"] == s.doc["project"]["tracks"]
+    opened = s.send("owner")
+    assert opened.json() == s.doc
+    assert s.send("owner", "PUT", URL, s.doc).status_code == 428
+    assert s.send("owner", "PUT", URL, s.doc, match).status_code == 412
+    match = {"If-Match": opened.headers["etag"]}
+    renamed = copy.deepcopy(s.doc)
+    renamed["project"]["name"] = "New name"
+    assert s.send("editor", "PUT", URL, renamed, match).status_code == 403
+    renamed["project"]["id"] = "wrong-project"
+    assert s.send("owner", "PUT", URL, renamed, match).status_code == 400
+
+    def save(start):
+        edit = copy.deepcopy(s.doc)
+        edit["project"]["clips"][0]["start"] = start
+        return s.send("editor", "PUT", URL, edit, match)
+
+    with ThreadPoolExecutor(2) as pool:
+        replies = list(pool.map(save, (3, 7)))
+    assert sorted(r.status_code for r in replies) == [200, 412]
+    winner = next(r for r in replies if r.status_code == 200)
+    assert s.send("viewer").json() == winner.json()
+    assert winner.headers["etag"] != match["If-Match"]
+
+
+def test_bad_documents_and_unauthorized_audio_leave_no_trace(studio):
+    s = studio
+    payload = json.dumps(s.doc)
+    for raw in (
+        payload.replace('"schemaVersion": 1', '"schemaVersion": 2'),
+        payload.replace('"schemaVersion": 1', '"schemaVersion": 1, "schemaVersion": 1'),
+        payload.replace('"gain": 0.375', '"gain": NaN'),
+        payload.replace('"offset": 0.125', '"offset": 3'),
+        payload.replace('"clip-2"', '"clip-1"'),
+        payload.replace('"sourceDuration": 1', '"sourceDuration": 5'),
+        payload.replace('"tracks":', '"token": "private", "tracks":'),
+    ):
+        response = s.send("owner", "POST", BASE, raw=raw, headers={"Content-Type": "application/json"})
+        assert response.status_code == 400 and "private" not in response.text
+    assert s.send("owner", "POST", BASE, raw=b"x" * (1024 * 1024 + 1),
+                  headers={"Content-Type": "application/json"}).status_code == 413
+    assert s.send("owner", "POST", BASE, raw="text").status_code == 415
+    assert s.send("editor", "POST", BASE, s.doc).status_code == 403
+    for source in (s.sources["other"], "unregistered"):
+        denied = copy.deepcopy(s.doc)
+        denied["project"]["clips"][0]["audioId"] = source
+        assert s.send("owner", "POST", BASE, denied).status_code == 403
+    with catalog.connect(s.path) as db:
+        assert not db.execute("SELECT * FROM projects").fetchall()
+        assert not db.execute("SELECT * FROM project_audio").fetchall()
+    assert s.send("owner", "POST", BASE, s.doc).status_code == 201
+
+
+def test_attachment_replacement_rollback_and_restore(studio, monkeypatch):
+    s = studio
+    match = s.create()
+    changed = copy.deepcopy(s.doc)
+    changed["project"].update(name="Empty project", clips=[])
+    with catalog.connect(s.path) as db:
+        assert db.execute("SELECT count(*) FROM project_audio").fetchone()[0] == 1
+    real = sqlite3.connect
+
+    def interrupt(*args, **kwargs):
+        db = real(*args, **kwargs)
+
+        def authorize(action, table, *unused):
+            if action == sqlite3.SQLITE_UPDATE and table == "story_documents":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(authorize)
+        return db
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", interrupt)
+        assert s.send("owner", "PUT", URL, changed, match).status_code == 503
+    assert s.send("viewer").json() == s.doc
+    assert s.send("viewer", url=BASE).json()["projects"][0]["title"] == "The Harbor"
+    assert s.send("owner", "PUT", URL, changed, match).json() == changed
+    audio = "/api/v1/audio/" + s.sources["owner"]
+    assert s.send("viewer", url=audio, headers={"X-Story-Project": ID}).status_code == 404
+    assert s.send("owner", url=audio).content == s.audio.getvalue()
+
+
+def test_downgrade_and_damaged_links_fail_closed(studio):
+    s = studio
+    s.create()
+    catalog.migrate(s.path, 7)
+    assert s.send("owner").status_code == 503
+    assert s.send("owner", "POST", URL + "/tracks", {
+        "trackId": "track-music", "previousName": "Music", "name": "Renamed",
+    }).status_code == 503
+    catalog.migrate(s.path)
+    assert s.send("owner").json() == s.doc
+    with catalog.connect(s.path) as db:
+        db.execute("DELETE FROM project_audio")
+    assert s.send("viewer").status_code == 503
+
+
+@pytest.mark.parametrize("failure", ["parked", "broken", "lost"])
+def test_owner_can_still_revoke_when_timeline_unavailable(studio, failure):
+    s = studio
+    s.create()
+    if failure == "parked":
+        catalog.migrate(s.path, 7)
+    else:
+        with catalog.connect(s.path) as db:
+            if failure == "broken":
+                db.execute("UPDATE story_documents SET body=?", (b"{}",))
+            else:
+                db.execute("DELETE FROM story_documents")
+    access = s.send("owner", url=URL + "/access")
+    assert access.status_code == 200 and "tracks" not in access.json()
+    assert access.json()["members"] and access.json()["timelineUnavailable"]
+    assert s.send("owner", url=URL + "/tracks").status_code == 503
+    assert s.send("owner", "POST", URL + "/tracks", {
+        "trackId": "track-music", "previousName": "Music", "name": "New",
+    }).status_code == 503
+    outcome = s.send("owner", "POST", URL + "/members", {
+        "accountId": s.ids["editor"], "previousRole": "editor", "role": "remove",
+    })
+    assert outcome.status_code == 200 and all(m["role"] != "editor" for m in outcome.json()["members"])
+    assert s.send("editor", url="/api/v1/audio/" + s.sources["owner"],
+                  headers={"X-Story-Project": ID}).status_code == 403
+    catalog.migrate(s.path)
+    assert s.send("editor").status_code == 403
+    assert s.send("owner").status_code == (200 if failure == "parked" else 503)

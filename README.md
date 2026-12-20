@@ -421,7 +421,7 @@ Voice cloning: only clone a voice you have permission to use.
 
 The backend has an opt-in SQLite catalog for account, device, project and
 media identities. The running services do not initialize it or import existing
-files. The full timeline still needs integration.
+files. The gateway can save a full timeline through the projects API.
 
 For a disposable rehearsal, run this from `backend/` in the development environment.
 
@@ -448,6 +448,10 @@ and sessions. Version three adds invitations and project memberships.
 Version four adds shared track names. Version five adds individual Editor
 permissions. Version six adds private takes, project audio references and
 one-use worker tickets. Version seven adds a private import receipt.
+Version eight adds the current story document and revision. Downgrading
+to seven parks the document and disables full saves and opens. The
+existing audio links and membership rules remain active. Reapply eight
+before editing the timeline again.
 A downgrade to five parks the audio references,
 discards tickets and disables account media requests until re-upgrade.
 **Downgrading below five revokes all individual grants.**
@@ -580,7 +584,7 @@ Use separate browser profiles on a shared device.
 
 ### Invitations and private project records
 
-For a v2 through v5 test catalog, first stop all services and keep a private
+For a v2 through v7 test catalog, first stop all services and keep a private
 copy of the database. From `backend/` with the same `STORY_CATALOG` set,
 upgrade using the current migration code. Fresh administrator setup already
 installs the current schema.
@@ -624,6 +628,76 @@ to accept it. These routes use the same origin checks as sign-in. The
 browser supplies the displayed account ID in `X-Story-Account` to prevent
 accidental changes after another tab switches users. Only the session
 cookie establishes identity. The catalog stores a digest of each code.
+
+### Saving a complete story through the gateway
+
+Use the same HTTPS origin and session cookie as sign-in. A full account can
+start a private project with `POST /v1/projects`. The existing `{"title":"Harbor"}`
+form still returns a summary and allocates the ID. Opening that ID returns
+three tracks with the current server track names and an empty clip list
+until the first document save.
+
+Alternatively, send a complete JSON document to the same endpoint with a
+fresh stable ID, for example a new UUID. A successful create returns the
+whole document, HTTP 201 and a quoted `ETag`. A repeated ID returns 409
+and never replaces the existing story. The following example assumes the
+caller has a one-second personal recording registered as `take_1`.
+
+```json
+{
+  "schemaVersion": 1,
+  "project": {
+    "id": "ad4505c9-c24a-45f1-9fbf-610fddbaa747",
+    "name": "Harbor",
+    "tracks": [
+      {"id": "track-voice", "type": "voice", "name": "Narration"},
+      {"id": "track-sfx", "type": "sfx", "name": "Foley"},
+      {"id": "track-music", "type": "music", "name": "Music"}
+    ],
+    "clips": [
+      {
+        "id": "line-1", "trackId": "track-voice", "audioId": "take_1",
+        "label": "Opening line", "start": 0.5, "offset": 0.125,
+        "duration": 0.75, "sourceDuration": 1,
+        "gain": 0.8, "fadeIn": 0.05, "fadeOut": 0.1
+      }
+    ]
+  }
+}
+```
+
+- `GET /v1/projects/{project_id}` returns the current document and its
+  `ETag` to an Owner, Editor or Viewer. A Listener has no timeline access.
+- `PUT /v1/projects/{project_id}` replaces the document for an Owner or
+  Editor. Send the exact current tag in `If-Match` and keep the ID unchanged.
+  Only the Owner can change the project name. Keep the returned tag for the
+  next edit. A missing tag returns 428. A stale one returns 412. Preserve
+  the local edit and compare against a fresh GET before retrying.
+- Project, track, clip and recording IDs use 1–64 ASCII letters, digits,
+  underscores or hyphens. Track and clip IDs must each be unique within
+  their list. Supply at least one track. Project names are limited to 160
+  characters and track names to 80. Clip labels are shared text.
+- Supply all fields shown. Times are seconds and gain is linear. Values
+  must be finite and nonnegative. Each clip must have positive duration
+  within its source. Long fades survive trimming. Unknown fields, duplicate
+  keys and unsupported versions fail. Omit drafts, job state, browser keys,
+  credentials and recording bytes. Both the request and the saved UTF-8
+  JSON are limited to 1 MiB.
+- `audioId` identifies the source used in `/v1/audio/{audioId}`. A writer
+  can place a recording already attached to this story, their own private
+  take for this story, or their own personal recording as a full account.
+  Attaching it makes the full recording playable to project readers using
+  `X-Story-Project`. Removing its last clip unlinks that recording from
+  this timeline without deleting the file.
+- Writes check the recorded length against a PCM WAV header and file size
+  or complete Layer III frames. The WAV header must fit within 64 KiB and
+  each MP3 within 64 MiB. These checks do not decode the audio. Opening a
+  story checks its catalog links independently of local file availability.
+
+The gateway commits the title, current document and recording links together.
+If a stored timeline is unavailable, the Owner can still remove a member.
+This API stores the current revision. History, the Projects library and
+editor autosave are separate work.
 
 ### Project roles
 

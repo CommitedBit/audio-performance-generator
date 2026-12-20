@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 import sqlite3
 
+from .records import valid_project_id
+
 _ACTIONS = {
     "owner": ("manageMembers", "readTimeline", "editTimeline", "generate", "listen"),
     "editor": ("readTimeline", "editTimeline", "generate", "listen"),
@@ -27,7 +29,7 @@ def actions(role: str) -> list[str]:
 
 
 def require(db: sqlite3.Connection, actor_id: str, project_id: str, action: str) -> str:
-    if not _valid_id(actor_id) or not _valid_id(project_id):
+    if not _valid_id(actor_id) or not valid_project_id(project_id):
         raise PermissionError(_DENIED)
     row = db.execute(
         "SELECT CASE WHEN p.owner_id = ? THEN 'owner' ELSE m.role END "

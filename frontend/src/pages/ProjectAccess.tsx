@@ -5,7 +5,7 @@ import Permissions from './Permissions';
 const trackLabels = { voice: 'Voice', sfx: 'SFX', music: 'Music' };
 type Track = { id: string; type: keyof typeof trackLabels; name: string };
 type Member = { id: string; login: string; role: Exclude<Project['role'], 'owner'> };
-type Details = Project & { actions: string[]; mix: null; tracks?: Track[]; members?: Member[] };
+type Details = Project & { actions: string[]; mix: null; timelineUnavailable?: boolean; tracks?: Track[]; members?: Member[] };
 type Change = { path: 'tracks' | 'members'; body: Record<string, string> };
 
 type Props = {
@@ -95,7 +95,10 @@ export default function ProjectAccess({ id, label, accountId, onUpdate, onDenied
           )}
         </>
       )}
-      {canRead && (
+      {details?.timelineUnavailable && (
+        <p role="alert" className="error">Timeline unavailable. You can still manage access.</p>
+      )}
+      {canRead && !details?.timelineUnavailable && (
         <>
           <h3>Track names</h3>
           {details?.tracks?.map(track => {
