@@ -113,7 +113,7 @@ app.add_middleware(
 
 async def _get_json(client: httpx.AsyncClient, key: str, path: str, timeout: float | None = None) -> dict | None:
     try:
-        target, headers = await media_access.upstream_request(path)
+        target, headers = await media_access.upstream_request(path, service=key)
         r = await client.get(f"{UPSTREAMS[key]}{target}", timeout=timeout or DISCOVERY_TIMEOUT, headers=headers)
         r.raise_for_status()
         return r.json()
@@ -329,7 +329,7 @@ def _tag_job(service: str, payload: dict) -> dict:
 
 
 async def _forward(service: str, path: str, body: dict) -> JSONResponse:
-    target, headers = await media_access.upstream_request(path, "POST")
+    target, headers = await media_access.upstream_request(path, "POST", service=service)
     url = f"{UPSTREAMS[service]}{target}"
     try:
         async with httpx.AsyncClient() as client:
@@ -401,7 +401,7 @@ async def _proxy_job(method: str, job_id: str):
     service, real_id = _split_job_id(job_id)
     if media_access.current() and not re.fullmatch("[0-9a-f]{32}", real_id):
         raise HTTPException(404, "unknown job")
-    target, headers = await media_access.upstream_request(f"/v1/jobs/{real_id}", method)
+    target, headers = await media_access.upstream_request(f"/v1/jobs/{real_id}", method, service=service)
     url = f"{UPSTREAMS[service]}{target}"
     try:
         async with httpx.AsyncClient() as client:

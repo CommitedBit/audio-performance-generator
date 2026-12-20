@@ -17,6 +17,10 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
 
 - `backend/app/main.py`: a model service. Routes go to `registry.resolve`, then
   `JobQueue.submit`, which runs `_run_generation` on a thread.
+- `backend/app/generation_records.py`: claim a project request in the catalog
+  before dispatch. Only the first claimant submits work. Commit the private
+  take and completion together. Read history without repopulating the queue
+  or counting old work in process health.
 - `backend/app/gateway.py`: merges every upstream's `/v1/models` (cached for
   `MODELS_CACHE_SECONDS`) and routes each request to the owning service. It
   prefixes job ids `service:id` and serves audio straight off the shared volume.

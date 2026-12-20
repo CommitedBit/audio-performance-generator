@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Project speech, music and effects requests now keep private job history
+  across restarts. Clients can supply a request UUID to retry a lost
+  response without generating the same take twice.
 - Owners and individually authorized full-account Editors can make a
   private project copy. It keeps the saved timeline and full recordings
   after access to the original ends. Sharing and drafts stay behind.
