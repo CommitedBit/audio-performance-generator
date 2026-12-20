@@ -1,6 +1,7 @@
 """Complete story writes, membership checks and materialized audio links commit together."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import io
@@ -228,8 +229,11 @@ async def test_attached_audio_disconnect_cleans_up_snapshot(studio):
     async def disconnect(message):
         raise ConnectionError
 
+    # FileResponse can listen for client messages concurrently. Keep that
+    # channel idle so only the simulated write failure ends the response.
+    incoming = asyncio.Queue()
     with pytest.raises(ConnectionError):
-        await response({"type": "http", "method": "GET", "headers": []}, None, disconnect)
+        await response({"type": "http", "method": "GET", "headers": []}, incoming.get, disconnect)
     assert not temp.exists()
 
 
