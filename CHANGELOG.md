@@ -37,6 +37,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   existing audio and voice files untouched.
 
 ### Fixed
+- Gateways mounted under an ASGI prefix now handle invitations, projects
+  and voice permissions after sign-in. Mounted gateway and model service
+  health probes work when a service key is configured.
 - Switching accounts, signing out or detecting session expiry stops playback
   and clears the previous account's editor, decoded audio and voice lists.
   Returning tabs check the current session before showing private content.
