@@ -99,6 +99,11 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   that exact step for the normal comparison. Never invent the contents
   of a merged intermediate step. An equal live tag is idle only when
   the full document still matches the clean snapshot.
+- Follow the submitted parent tags when deciding which earlier edits
+  an author has acknowledged. A merged edit can cross changes from a
+  second tab on the same account. Those gaps must still be checked for
+  conflicts with the next gesture in the queue, including edits that
+  changed a value and changed it back.
 - For a historical edit base, verify the saved bytes and reconstruct
   every intervening receipt before applying a compatible change to
   the current document. Comparing only endpoints misses a competing

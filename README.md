@@ -736,7 +736,9 @@ it again. If a collaborator then moved your clip, their newer position
 stays in place. The editor checks the changes you made while waiting
 and sends compatible ones in order. Keep this tab open until they sync.
 Missing history or conflicting changes can still leave edits waiting
-for review. Offline recovery is still in development.
+for review. That includes another tab on your account changing a value
+and then restoring it while you had an edit waiting. Offline recovery
+is still in development.
 
 ### Live project updates
 

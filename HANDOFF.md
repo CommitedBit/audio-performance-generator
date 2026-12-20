@@ -259,8 +259,9 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     compatible receipts. Changes on separate clips can combine. On one
     clip, gain and fades can cross timing changes. A move can cross
     an end trim. Keep strict If-Match for older editors. A queued
-    gesture can predate its author's prior acknowledgement. The account
-    check does not distinguish devices. Retain the original request for
+    gesture can predate its author's prior acknowledgement. Another
+    device can use the same account. Check the actual receipt ancestry
+    when a queued edit crosses an earlier merge. Retain the request for
     retries. Retry save can recover an older receipt across verified
     edits. Test a lost acknowledgement, a later move of the same clip
     and a new local change together. Repeated live events leave playback

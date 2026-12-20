@@ -135,3 +135,54 @@ def test_valid_older_digest_cannot_hide_a_same_field_conflict(studio):
             json.dumps(fields, sort_keys=True, separators=(",", ":")).encode(), tag,
         ))
     recover(s, tag, MOVE, 412)
+
+
+def crossed_queue(s):
+    # A second device has its own session but the same account. Its edits
+    # are absent from the original tab's queue, even after a merged reply.
+    tag = s.create()["If-Match"]
+    with catalog.connect(s.path) as db:
+        db.execute("UPDATE sessions SET account_id=? WHERE account_id=?", (s.ids["editor"], s.ids["other"]))
+    s.ids["other"] = s.ids["editor"]
+    first = send(s, tag, MOVE)
+    a = send(s, first.headers["etag"], dict(EDIT, baseRevision=2), "other")
+    b = send(s, a.headers["etag"], gesture("trimEnd", 0.625, 0.875, baseRevision=3), "other")
+    last = send(s, b.headers["etag"], gesture(baseRevision=4), "other")
+    original = proven(s, tag, MOVE, first, last)
+    fade = send(s, original, gesture("fadeIn", 1.5, 0.5))
+    assert fade.headers["X-Story-Edit-Revision"] == "6"
+    return tag, first, fade.headers["etag"]
+
+
+def test_own_merged_receipt_does_not_acknowledge_skipped_same_login_edits(studio):
+    s = studio
+    tag, first, sixth = crossed_queue(s)
+    trim = gesture("trimEnd", 0.875, 0.5)
+    before = s.path.read_bytes()
+    recover(s, sixth, trim, 412)
+    assert s.path.read_bytes() == before
+
+    # The original tab can still depend on its own move and its own fade.
+    follow = gesture("move", 14, 18)
+    seventh = send(s, sixth, follow)
+    eighth = send(s, seventh.headers["etag"], gesture("fadeIn", 0.5, 0.2))
+    recover(s, eighth.headers["etag"], trim, 412)
+    proven(s, sixth, follow, seventh, eighth)
+    proven(s, tag, MOVE, first, eighth)
+
+
+def test_recovery_rejects_an_older_receipt_that_crossed_its_own_device_gap(studio):
+    s = studio
+    tag, first, sixth = crossed_queue(s)
+    fresh = gesture("trimEnd", 0.875, 0.5, baseRevision=6)
+    seventh = send(s, sixth, fresh)
+    eighth = send(s, seventh.headers["etag"], gesture("fadeOut", 0.1, 0.3, baseRevision=7))
+    proven(s, tag, MOVE, first, eighth)
+    # Reproduce the receipt a server would leave if it treated the same
+    # login's crossed edits as acknowledged before the queued trim.
+    old = dict(fresh, baseRevision=1)
+    with catalog.connect(s.path) as db:
+        db.execute("UPDATE timeline_edits SET intent=? WHERE revision=7",
+                   (json.dumps(old, sort_keys=True, separators=(",", ":")).encode(),))
+    recover(s, tag, MOVE, 412)
+    recover(s, sixth, old, 412)
