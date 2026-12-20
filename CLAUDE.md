@@ -79,6 +79,12 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
 - **`rng_scope`**: a seeded generation holds PyTorch's global RNG exclusively.
   **`gpu_slot`**: flock slots shared across containers (`GPU_LOCK_FILE`).
   Remote (cloud) jobs skip both and run in their own lane.
+- Use the same shared lock prefix and `MAX_CONCURRENT_JOBS` on every
+  worker sharing a GPU. The queue semaphore limits one process. Keep
+  its slot until the provider thread exits, even on task cancellation.
+  Preserve the request context when dispatching to the executor.
+  Live queue positions count only earlier queued jobs for the same
+  actor, service and lane. A failed cancellation must leave them intact.
 - **Stable Audio 3** shares one refcounted pipeline per checkpoint, with a
   call lock per pipeline and a build lock per checkpoint. `_SHARED_LOCK` guards
   bookkeeping only; never hold it across a build.

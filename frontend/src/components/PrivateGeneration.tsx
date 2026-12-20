@@ -23,6 +23,17 @@ type Notice = {
   error?: boolean;
 };
 
+function progressText(job: ProjectJob, label: string) {
+  if (job.status === 'queued') {
+    const ahead = job.queue_position;
+    return 'Queued · ' + label + (ahead ? ' · ' + ahead + ' of your requests ahead' : '');
+  }
+  const phase = job.message === 'waiting for the GPU' ? 'Waiting for the GPU'
+    : job.message === 'loading model' ? 'Loading model'
+    : job.message === 'saving' ? 'Saving' : 'Generating';
+  return phase + ' · ' + label;
+}
+
 function choice(
   models: ModelsResponse, kind: DraftKind, value: DraftValue, approved: ReturnType<typeof useApprovedVoices>,
 ): GenerateOptions | string {
@@ -114,8 +125,7 @@ export default function PrivateGeneration({ project, author, kind, label, draft,
     try {
       const result = await startTake(project, author, kind, options, signal, job => {
         if (signal.aborted || stopping || (job.status !== 'queued' && job.status !== 'running')) return;
-        const phase = job.status === 'queued' ? 'Queued' : 'Generating';
-        setLast({ visit, busy: true, text: phase + ' · ' + label, cancel: () => void cancel(job) });
+        setLast({ visit, busy: true, text: progressText(job, label), cancel: () => void cancel(job) });
       });
       if (signal.aborted) return;
       if (result.status === 'done') {

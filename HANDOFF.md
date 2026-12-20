@@ -244,6 +244,11 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     lock. The picker and timeline never submit a replacement automatically.
     A crash before the completion transaction may leave unregistered bytes.
     Personal and service-key jobs lose their history on restart.
+  - Queue counts cover the requester's earlier waiting jobs in this
+    project on one worker, service and lane. A poll on a different
+    worker can return a null position. The count cannot predict wait
+    time. Test shared GPU capacity with the same slot prefix and limit
+    on every worker. CPU contention tests leave real GPU behavior open.
   - A saved story can now generate a private take. Leaving ends observation.
     Explicit cancellation can stop queued work. The requester can reopen
     the original project on another device and preview completed takes
