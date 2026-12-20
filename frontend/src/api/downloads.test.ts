@@ -443,8 +443,10 @@ it('publishes only a freshly inspected download for this account and role', asyn
   expect(await status([{ ...row, role: 'editor' }, { ...row, role: 'viewer' }])).toEqual(new Map());
   expect((await status([{ ...row, title: 'Updated' }])).get(row.id)).toBe('incomplete');
   expect((await status([{ ...row, revision: 4 }])).get(row.id)).toBe('incomplete');
-  expect((await status([{ ...row, role: 'editor', canDownload: true }])).get(row.id)).toBe('incomplete');
-  expect(send).toHaveBeenCalledTimes(4);
+  queue(confirmed());
+  const listed = await listProjects(accountSignal());
+  expect((await status(listed)).get(row.id)).toBe('incomplete');
+  expect(send).toHaveBeenCalledTimes(5);
 });
 
 it.each(['legacy', 'missing', 'foreign', 'same size damage', 'bad timeline', 'wrong draft', 'cleared'])(
@@ -611,6 +613,60 @@ async function storedEditor() {
   return vi.spyOn(Date, 'now').mockReturnValue(instant);
 }
 
+it.each(['revoked','viewer','removed','regranted','offline','copy','legacy','owner mixed','another visit'])(
+  'keeps a superseded Editor list out of the download directory (%s)', async fault => {
+    const time = await storedEditor();
+    time.mockReturnValue(instant - 1);
+    const original = confirmed('150');
+    if (fault === 'legacy') original.headers.delete('X-Story-Checked-At');
+    queue(original);
+    const rows = await listProjects(accountSignal());
+    const cached = structuredClone(old);
+    const project = fault === 'viewer' ? { ...shared, role: 'viewer', canDownload: false } :
+      { ...shared, canDownload: fault === 'regranted' };
+    if (fault === 'offline') queue(new Response(null, { status: 503 }));
+    else queue(Response.json({ projects: fault === 'removed' ? [] : [project] }, { headers: confirmed('151').headers }));
+    if (fault === 'offline') await expect(listProjects(accountSignal())).rejects.toThrow();
+    else await listProjects(accountSignal());
+    if (fault === 'another visit') resetAccountScope();
+    const stale = fault === 'copy' ? structuredClone(rows) : rows;
+    if (fault === 'owner mixed') stale.unshift({ ...row, id: 'owned' });
+    const report = await status(stale);
+    expect(report.get(row.id)).toBe('unavailable');
+    expect(rememberDownloads).not.toHaveBeenCalled();
+    expect(permission).not.toHaveBeenCalled();
+    expect(old).toEqual(cached);
+  });
+
+it.each(['verify', 'write'])('cancels a superseded directory check during %s', async stage => {
+  const time = await storedEditor();
+  time.mockReturnValue(instant - 1);
+  queue(confirmed('150'), Response.json({ projects: [] }, { headers: confirmed('151').headers }));
+  const rows = await listProjects(accountSignal());
+  const withdraw = async () => { await listProjects(accountSignal()); };
+  if (stage === 'verify') permission.mockImplementationOnce(async () => { await withdraw(); return 150; });
+  else vi.mocked(rememberDownloads).mockImplementationOnce(async (_id, _entries, signal) => {
+    await withdraw();
+    signal.throwIfAborted();
+  });
+  await expect(status(rows)).rejects.toMatchObject({ name: 'AbortError' });
+  if (stage === 'verify') expect(rememberDownloads).not.toHaveBeenCalled();
+  else expect(vi.mocked(rememberDownloads).mock.calls[0][2].aborted).toBe(true);
+});
+
+it('publishes a newly granted download again only from the new list', async () => {
+  const time = await storedEditor();
+  time.mockReturnValue(instant - 1);
+  queue(confirmed('150'), Response.json({ projects: [] }, { headers: confirmed('151').headers }), confirmed('152'));
+  const previous = await listProjects(accountSignal());
+  await listProjects(accountSignal());
+  const latest = await listProjects(accountSignal());
+  expect((await status(latest)).get(row.id)).toEqual({ checkedAt: 152 });
+  expect((await status(previous)).get(row.id)).toBe('unavailable');
+  expect(rememberDownloads).toHaveBeenCalledOnce();
+  expect(permission).toHaveBeenCalledOnce();
+});
+
 it('renews an expired download using the server check time without replacing the project or its pending work', async () => {
   const time = await storedEditor();
   const original = structuredClone(old);
@@ -646,7 +702,14 @@ it.each(['future', 'legacy', 'negative', 'fraction', 'cacheable', 'injected', 'c
     const projects = await listProjects(new AbortController().signal);
     if (source === 'prior-session') resetAccountScope();
     clock.mockReturnValue(instant + 4000);
-    expect((await status(source === 'copy' ? [{ ...projects[0] }] : projects)).get(row.id)).toBe('paused');
+    const report = await status(source === 'copy' ? [{ ...projects[0] }] : projects);
+    if (source === 'copy' || source === 'prior-session') {
+      expect(report.get(row.id)).toBe('unavailable');
+      expect(permission).not.toHaveBeenCalled();
+      expect(rememberDownloads).not.toHaveBeenCalled();
+      return;
+    }
+    expect(report.get(row.id)).toBe('paused');
     expect(permission).toHaveBeenCalledWith(old, undefined, expect.any(AbortSignal));
     expect(rememberDownloads).toHaveBeenLastCalledWith(user.id, [], expect.any(AbortSignal));
   });
@@ -657,7 +720,11 @@ it('uses only a committed permission receipt and withholds one that failed to sa
   const rows = await listProjects(new AbortController().signal);
   permission.mockResolvedValueOnce(150).mockResolvedValueOnce(instant - 20);
   expect((await status(rows)).get(row.id)).toBe('paused');
-  expect((await status([shared])).get(row.id)).toEqual({ checkedAt: instant - 20 });
+  const local = confirmed();
+  local.headers.delete('X-Story-Checked-At');
+  queue(local);
+  expect((await status(await listProjects(accountSignal()))).get(row.id)).toEqual({ checkedAt: instant - 20 });
+  expect(permission).toHaveBeenLastCalledWith(old, undefined, expect.any(AbortSignal));
   expect(rememberDownloads).toHaveBeenLastCalledWith(user.id, [
     expect.objectContaining({ checkedAt: instant - 20 }),
   ], expect.any(AbortSignal));
@@ -670,7 +737,7 @@ it('only renews a matching, individually granted, verified Editor download', asy
   const [denied] = await list();
   expect((await status([{ ...denied, canDownload: false }])).size).toBe(0);
   const [changed] = await list();
-  expect((await status([{ ...changed, revision: 4 }])).get(row.id)).toBe('incomplete');
+  expect((await status([{ ...changed, revision: 4 }])).get(row.id)).toBe('unavailable');
   const rows = await list();
   vi.mocked(prepareEditor).mockResolvedValueOnce('failed');
   expect((await status(rows)).get(row.id)).toBe('unavailable');
@@ -695,9 +762,11 @@ it('withholds verified status at the seven-day Editor deadline', async () => {
   queue(reply({}, 'editor'), recording(), recording(), reply({}, 'editor'));
   await download(editor);
   const time = vi.spyOn(Date, 'now').mockReturnValue(150 + 7 * 86400000 - 1);
-  expect((await status([editor])).get(row.id)).toEqual({ checkedAt: 150 });
+  queue(confirmed('150'));
+  const listed = await listProjects(accountSignal());
+  expect((await status(listed)).get(row.id)).toEqual({ checkedAt: 150 });
   time.mockReturnValue(150 + 7 * 86400000);
-  expect((await status([editor])).get(row.id)).toBe('paused');
+  expect((await status(listed)).get(row.id)).toBe('paused');
 });
 
 it('ignores self-declared completion flags', async () => {

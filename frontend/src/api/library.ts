@@ -84,16 +84,28 @@ async function request(
 // An Editor may finish uploading after losing download permission.
 // Only a separate grant on the same checked row may extend offline use.
 type Confirmation = {
-  accountId: string; projectId: string; revision: number | null; checkedAt: number; scope: AbortSignal;
+  accountId: string; projectId: string; revision: number | null; checkedAt: number | undefined; scope: AbortSignal;
   role: LibraryProject['role']; canDownload?: boolean; shared: boolean;
 };
 let confirmations = new WeakMap<LibraryProject, Confirmation>();
+let listing = new AbortController();
 
-export function editCheck(item: LibraryProject, accountId: string) {
+function currentRow(item: LibraryProject, accountId: string) {
   const proof = confirmations.get(item);
   if (proof && !proof.scope.aborted && proof.accountId === accountId && proof.canDownload === item.canDownload &&
       proof.role === item.role && proof.projectId === item.id && proof.revision === item.revision &&
-      (!proof.shared || currentLibraryCheck())) return proof.checkedAt;
+      (!proof.shared || currentLibraryCheck())) return proof;
+}
+
+// A previously verified receipt can keep its original deadline. Only
+// the latest library can put an Editor's story back in the directory.
+export function downloadListing(items: LibraryProject[], accountId: string) {
+  if (items.some(item => item.role === 'editor' && item.canDownload && !currentRow(item, accountId))) return;
+  return listing.signal;
+}
+
+export function editCheck(item: LibraryProject, accountId: string) {
+  return currentRow(item, accountId)?.checkedAt;
 }
 
 export function offlineCheck(item: LibraryProject, accountId: string) {
@@ -103,7 +115,12 @@ export function offlineCheck(item: LibraryProject, accountId: string) {
 export async function listProjects(signal: AbortSignal): Promise<LibraryProject[]> {
   signal.throwIfAborted();
   const access = inspectionSignal();
+  // Cancel even an inspection already waiting for IndexedDB to commit.
+  // Same-page writes do not deliver a storage event to this window.
+  const previous = listing;
+  listing = new AbortController();
   const visit = confirmations = new WeakMap<LibraryProject, Confirmation>();
+  previous.abort();
   const shared = beginLibraryCheck(newId());
   const { data, response, actor, scope } = await request('projects?view=library', 'GET', signal);
   const headers = response.headers;
@@ -113,14 +130,12 @@ export async function listProjects(signal: AbortSignal): Promise<LibraryProject[
     new Set(data.projects.map(item => item.id)).size !== data.projects.length) invalid();
   const lifetime = AbortSignal.any([scope, access]);
   const raw = headers.get('X-Story-Checked-At') ?? '';
-  const checkedAt = Number(raw);
-  if (accountId === actor.id && /^[1-9]\d{0,15}$/.test(raw) && checkedAt <= Date.now() &&
-      headers.get('Cache-Control')?.split(',').some(s => s.trim().toLowerCase() === 'no-store')) {
-    for (const item of data.projects) {
-      if (item.role === 'owner' || item.role === 'editor') {
-        visit.set(item, { accountId, projectId: item.id, revision: item.revision, role: item.role,
-          canDownload: item.canDownload, shared, checkedAt, scope: lifetime });
-      }
+  const checkedAt = accountId === actor.id && /^[1-9]\d{0,15}$/.test(raw) && Number(raw) <= Date.now() &&
+    headers.get('Cache-Control')?.split(',').some(s => s.trim().toLowerCase() === 'no-store') ? Number(raw) : undefined;
+  for (const item of data.projects) {
+    if (item.role === 'owner' || item.role === 'editor') {
+      visit.set(item, { accountId: actor.id, projectId: item.id, revision: item.revision, role: item.role,
+        canDownload: item.canDownload, shared, checkedAt, scope: lifetime });
     }
   }
   // A newer check may fail. Even a superseded response can tell this

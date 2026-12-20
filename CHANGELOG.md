@@ -129,6 +129,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   existing audio and voice files untouched.
 
 ### Fixed
+- Refreshing Projects cancels older download checks in the same tab.
+  An earlier Editor grant can no longer put a withdrawn story back in
+  the offline list.
 - Projects can restore missing recordings while keeping unsynced edits
   and private drafts. New edits retain a copy of the original project
   details so they can sync even if the browser loses the download.

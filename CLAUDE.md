@@ -119,6 +119,10 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   directory marker. Recheck it when publishing, even if a prior
   sign-out left no marker to remove. An older response can retire a
   withdrawn directory. Only a current response may restore it.
+  In the same window a new list must cancel in-flight inspections,
+  including directory writes. Inspect an Editor download only with
+  the original row from that visit. This check is separate from a
+  valid server timestamp, which is required to extend the deadline.
 - Date an Editor's seven days from the server permission check. An
   account-bound library response supplies `X-Story-Checked-At` in
   milliseconds and `X-Story-Account`. Require the current session,

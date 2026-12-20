@@ -10,7 +10,7 @@ import { accountRequest, currentSession } from './accounts';
 import { validVariants, type DraftKind, type Variant } from './drafts';
 import { prepareEditor } from './editorShell';
 import { editorWindow, rememberDownloads, type Entry } from './offlineLibrary';
-import { documentFor, offlineCheck, timeline, version, type LibraryProject } from './library';
+import { documentFor, downloadListing, offlineCheck, timeline, version, type LibraryProject } from './library';
 import { permissionTime } from './offlineRenewal';
 
 type Recording = { audioId: string; bytes: number; duration: number; sha256: string };
@@ -255,7 +255,15 @@ export async function inspectDownloads(items: LibraryProject[], cancel: AbortSig
   const projects: Entry[] = [];
   if (typeof currentSession !== 'object') return results;
   const accountId = currentSession.id;
-  const signal = AbortSignal.any([cancel, accountSignal(), inspectionSignal()]);
+  cancel.throwIfAborted();
+  const listing = downloadListing(items, accountId);
+  // The directory is a full replacement. Even publishing its valid
+  // subset could discard newer grants from a superseding visit.
+  if (!listing) {
+    for (const item of items) if (eligible(item)) results.set(item.id, 'unavailable');
+    return results;
+  }
+  const signal = AbortSignal.any([cancel, accountSignal(), inspectionSignal(), listing]);
   let editor: Awaited<ReturnType<typeof prepareEditor>> | undefined;
   let unavailable = false;
   // A receipt flag can outlive its files. Rebuild readiness from this

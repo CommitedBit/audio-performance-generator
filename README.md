@@ -908,6 +908,8 @@ Projects is already open, choose **Refresh**. A successful check renews
 an eligible Editor's verified download automatically. Check the new date.
 The original files, edits and private drafts stay in place. A failed
 check or selecting **Downloaded** alone cannot extend access.
+A refresh cancels older checks in the same tab. If the Owner withdraws
+offline access, a previous list cannot reopen the download.
 
 At the deadline playback stops and the private editor closes. The
 browser keeps saved changes. To resume, reconnect and open Projects with
