@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 import time
 from uuid import uuid4
 
-from . import catalog, grants, records, roles, story_audio, story_format, takes
+from . import catalog, grants, records, roles, story_audio, story_format, takes, timeline_edits
 
 _DEFAULTS = {"track-voice": "Voice", "track-sfx": "SFX", "track-music": "Music"}
 
@@ -263,6 +264,51 @@ def place_take(
         "ON CONFLICT(media_id) DO UPDATE SET clip_id=excluded.clip_id", (take["id"], clip_id),
     )
     return result
+
+
+def commit_edit(
+    db: sqlite3.Connection, actor: str, project: str, fields: dict, match: list[str],
+) -> tuple[bytes, str, int]:
+    """The gateway holds the catalog writer from session check through receipt."""
+    roles.require(db, actor, project, "editTimeline")
+    edit = timeline_edits.validate(fields, project)
+    if len(match) != 1 or not re.fullmatch(r'"(?:0|[1-9][0-9]*)-[0-9a-f]{64}"', match[0]):
+        raise StaleRevision
+    key = (project, actor, edit["editId"])
+    intent = json.dumps(edit, sort_keys=True, separators=(",", ":")).encode()
+    receipt = db.execute(
+        "SELECT intent, parent_etag, revision FROM timeline_edits WHERE project_id=? AND actor_id=? AND edit_id=?",
+        key,
+    ).fetchone()
+    document, revision = _current(db, project)
+    if receipt:
+        if receipt["intent"] != intent or receipt["parent_etag"] != match[0]:
+            raise roles.ConflictError("Edit ID already used")
+        # A reply can disappear after commit. Never reapply the gesture or
+        # return an obsolete snapshot after another person has edited.
+        if receipt["revision"] > revision:
+            raise catalog.CatalogError("Missing committed revision")
+        return *_snapshot(document, revision), receipt["revision"]
+
+    base = edit["baseRevision"]
+    if not 1 <= base <= revision < 2**53 - 1 or match != [_snapshot(document, revision)[1]]:
+        raise StaleRevision
+    # A gesture may have begun before this editor's preceding saves were
+    # acknowledged. Never cross another writer or an untracked revision.
+    if base < revision and db.execute(
+        "SELECT COUNT(*) FROM timeline_edits WHERE project_id=? AND actor_id=? AND revision>? AND revision<=?",
+        (project, actor, base, revision),
+    ).fetchone()[0] != revision - base:
+        raise StaleRevision
+    clip = next((c for c in document["project"]["clips"] if c["id"] == edit["clipId"]), None)
+    if clip is None or not timeline_edits.apply(clip, edit):
+        raise StaleRevision
+    raw, tag = save(db, actor, document, project, match[0], from_editor=True)
+    db.execute(
+        "INSERT INTO timeline_edits (project_id, actor_id, edit_id, intent, parent_etag, revision) "
+        "VALUES (?,?,?,?,?,?)", (*key, intent, match[0], revision + 1),
+    )
+    return raw, tag, revision + 1
 
 
 def save(

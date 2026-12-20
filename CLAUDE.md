@@ -70,8 +70,18 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   shifts start and shortens or extends duration. `trimEnd` uses duration
   alone. A right handle returns unchanged fields that must never undo a
   concurrent move. Times including `fadeIn` and `fadeOut` use seconds.
-  `gain` is a multiplier. Acknowledge only the prefix in a confirmed
-  snapshot. These records stay in memory, outside the story and its PUT.
+  `gain` is a multiplier. Compute left trims from the stored offset and
+  keep the end handle's upper bound at least the minimum on both sides.
+  Otherwise, 1 minus 0.9 can generate an unsavable edit below 0.1.
+- On `X-Story-Edits: 1` at open, POST the oldest pending change to
+  `/v1/projects/{id}/edits` with the current ETag in `If-Match` and
+  account and project guards. Retry the identical request. The writer
+  transaction verifies access even on replay. It binds account, project
+  and ID to the normalized intent, parent ETag and committed revision.
+  Check `X-Story-Edit-Id`, `X-Story-Edit-Revision`, role, ETag revision
+  and the complete returned timeline before retiring one change. A replay
+  can return a newer current timeline with an older receipt. Stop on
+  divergence. Never retry a failed edit as a whole-document PUT.
 
 ## Invariants: don't break these, and know why they exist
 

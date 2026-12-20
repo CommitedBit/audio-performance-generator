@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { newId } from '../lib/id';
 import type { Take } from '../api/privateTakes';
 import type { Project, Clip, TrackType } from '../types/timeline';
-import { describeEdits, type TimelineEdit } from './timelineEdits';
+import { applyEdit, describeEdits, type TimelineEdit } from './timelineEdits';
 
 /** What a new clip knows of where its audio came from. */
 export type ClipSource = Pick<Clip, 'audioId' | 'label'>;
@@ -29,6 +29,7 @@ export interface ProjectState {
     revision: number;
     etag: string;
     clean: Project;
+    editReceipts?: boolean;
     placement?: Placement;
   };
   saving?: boolean;
@@ -94,8 +95,10 @@ const useProjectStore = create<ProjectState>((set, get) => ({
         Object.entries(partial).every(([key, value]) => clip[key as keyof Clip] === value)) return state;
       const next = { ...clip, ...partial };
       const edits = server ? describeEdits(project.id, baseRevision ?? server.revision, clip, next) : [];
+      const updated = server?.editReceipts && edits[0]?.kind === 'trimStart'
+        ? edits.reduce(applyEdit, clip) : next;
       return {
-        project: { ...project, clips: project.clips.map(c => c === clip ? next : c) },
+        project: { ...project, clips: project.clips.map(c => c === clip ? updated : c) },
         pendingEdits: edits.length ? [...state.pendingEdits, ...edits] : state.pendingEdits,
       };
     }),

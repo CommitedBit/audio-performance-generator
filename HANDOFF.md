@@ -238,16 +238,15 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     mostly means storing the document.
   - **Undo/redo.**
 - **Foundation gaps outside the plan:**
-  - The saved editor now identifies individual clip changes. A move from
-    10 to 14 seconds and an end trim from 6 to 5 seconds carry separate
-    IDs and values even on one clip. Saves still use a whole document
-    and its ETag. The standalone decoder checks shape only. Before using
-    edits for writes, check the authenticated account's current access,
-    resolve the base and clip, and validate the resulting timeline.
-    Bind each ID to its account, project and exact intent so a retry
-    can return the same receipt and a different edit cannot reuse it.
-    Commit the receipt and revision together. Live collaboration and
-    recovery after closing a tab remain open.
+  - Catalog 16 records per-edit receipts in the same transaction as
+    story history, audio links, activity and the current document. The
+    receipt survives restart and contains no clip label or audio.
+    New edits still require the current ETag. A gesture started during
+    a save can have an older base if all intervening revisions are
+    receipted edits by the same account. That check does not identify
+    individual devices. Keep the original tag for retries. Reconcile
+    newer revisions explicitly before adding live updates, merging
+    or offline recovery. Older catalogs still support snapshot saves.
   - The queue lives in memory. Project requests and completed takes survive
     in catalog 13 and later. Catalog 15 marks unfinished work as interrupted
     on model-service restart when the original worker no longer holds its

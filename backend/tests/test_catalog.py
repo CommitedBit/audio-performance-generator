@@ -118,8 +118,8 @@ def test_repeated_installers_serialize(tmp_path):
     path = tmp_path / "catalog.db"
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(catalog.migrate, [path] * 8))
-    assert inspect(path) == (15, TABLES | {
-        "generation_interruptions",
+    assert inspect(path) == (16, TABLES | {
+        "timeline_edits", "generation_interruptions",
         "take_placements",
         "generation_jobs", "project_activity", "recording_hashes", "drafts", "draft_requests",
         "story_versions", "version_audio",
@@ -130,7 +130,7 @@ def test_repeated_installers_serialize(tmp_path):
 
 def test_invalid_target_cannot_create_a_catalog(tmp_path):
     path = tmp_path / "catalog.db"
-    for target in (16, -1, True, 1.0):
+    for target in (17, -1, True, 1.0):
         with pytest.raises(ValueError):
             catalog.migrate(path, target=target)
     assert not path.exists()
@@ -167,3 +167,59 @@ def test_database_rejects_hidden_filename_suffix(tmp_path):
         db.execute("INSERT INTO accounts VALUES ('a', 'Alice', 'full')")
         with pytest.raises(sqlite3.IntegrityError):
             db.execute("INSERT INTO media VALUES ('m','a','audio',?)", ("take\x00.wav",))
+
+
+def test_edit_receipt_identity_and_project_order(tmp_path):
+    path = tmp_path / "catalog.db"
+    catalog.migrate(path)
+    with catalog.connect(path) as db:
+        db.execute("INSERT INTO accounts VALUES ('a','Alice','full'), ('b','Bob','guest')")
+        db.execute("INSERT INTO projects VALUES ('p','a','Harbor'), ('q','a','Reef')")
+        sql = "INSERT INTO timeline_edits (project_id, actor_id, edit_id, intent, parent_etag, revision) VALUES (?,?,?,?,?,?)"
+        key = "6e632bea-3cf9-4d92-a102-e321ce011251"
+        receipt = ("p", "a", key, b'{"kind":"move"}', '"parent"', 2)
+        db.execute(sql, receipt)
+        # The same client-generated UUID can belong to another actor or another story.
+        db.execute(sql, ("p", "b", *receipt[2:5], 3))
+        db.execute(sql, ("q", *receipt[1:]))
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(sql, (*receipt[:5], 4))  # Same edit, different revision.
+        unused = ("p", "b", "68048037-ef6b-45a3-b65e-f82e1c8955cc", *receipt[3:5], 4)
+        for slot, value in (
+            (0, "missing"), (1, "missing"), (2, None), (3, None), (3, "text"), (3, b""),
+            (3, b"x" * 1_048_577), (4, None), (5, 0), (5, 1.5), (5, 2),
+        ):
+            bad = list(unused)
+            bad[slot] = value
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute(sql, bad)
+        db.execute(sql, unused)
+
+
+def test_edit_receipts_survive_parking_and_outlive_membership_and_history(tmp_path):
+    path = tmp_path / "catalog.db"
+    catalog.migrate(path, target=15)
+    with catalog.connect(path) as db:
+        db.execute("INSERT INTO accounts VALUES ('a','Alice','full'), ('b','Bob','guest')")
+        db.execute("INSERT INTO projects VALUES ('p','a','Harbor')")
+        db.execute("INSERT INTO memberships VALUES ('p','b','editor')")
+        db.execute("INSERT INTO story_documents VALUES ('p',1,?)", (b"original",))
+    catalog.migrate(path)
+    receipt = ("p", "b", "6e632bea-3cf9-4d92-a102-e321ce011251", b'{"kind":"move"}', '"parent"', 2)
+    with catalog.connect(path) as db:
+        assert not db.execute("SELECT * FROM timeline_edits").fetchall()
+        db.execute("INSERT INTO story_versions VALUES ('p',1,?,0)", (b"original",))
+        db.execute("UPDATE story_documents SET revision=2, body=?", (b"edited",))
+        db.execute("INSERT INTO timeline_edits VALUES (?,?,?,?,?,?)", receipt)
+        db.execute("DELETE FROM memberships")
+        db.execute("DELETE FROM story_versions")
+
+    for version in (15, 0, 15, 16, 16):
+        catalog.migrate(path, target=version)
+        with closing(sqlite3.connect(path)) as db:
+            name = "timeline_edits" if version == 16 else "_saved_v16_timeline_edits"
+            assert catalog.installed_table(db, 16, "timeline_edits") == name
+            assert db.execute(f"SELECT * FROM {name}").fetchall() == [receipt]
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    with catalog.connect(path) as db:
+        assert tuple(db.execute("SELECT revision, body FROM story_documents").fetchone()) == (2, b"edited")

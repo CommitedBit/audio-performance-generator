@@ -759,3 +759,111 @@ it('clears discarded identities on a fresh open with the same project and clip I
   store.getState().moveClip('c', 17);
   expect(store.getState().pendingEdits[0].editId).not.toBe(old.editId);
 });
+
+async function openEdits() {
+  const initial = response();
+  initial.headers.set('X-Story-Edits', '1');
+  send.mockResolvedValueOnce(initial);
+  await openProject(row, signal());
+}
+
+function receipt(id: string, patch: Partial<typeof doc.project.clips[number]>, revision = 2) {
+  const reply = response({ ...doc, project: { ...doc.project, clips: [{ ...doc.project.clips[0], ...patch }] } },
+    'owner', revision);
+  reply.headers.set('X-Story-Edit-Id', id);
+  reply.headers.set('X-Story-Edit-Revision', String(revision));
+  return reply;
+}
+
+it('retries the same move after a lost edit reply, then sends a queued trim with its original base', async () => {
+  await openEdits();
+  store.getState().moveClip('c', 14);
+  const sent = store.getState().project;
+  const [move] = store.getState().pendingEdits;
+  send.mockRejectedValueOnce(new Error('lost'));
+  await expect(saveProject(signal())).rejects.toThrow();
+  store.getState().updateClip('c', { start: 14, offset: .2, duration: .6 });
+  const trim = store.getState().pendingEdits[1];
+  send.mockResolvedValueOnce(receipt(move.editId, { start: 14 }));
+  await saveProject(signal(), { sent });
+  expect(store.getState().pendingEdits).toEqual([trim]);
+  expect(store.getState().server?.clean.clips[0].duration).toBe(.8);
+  expect(store.getState().project.clips[0].duration).toBe(.6);
+  send.mockResolvedValueOnce(receipt(trim.editId, { start: 14, duration: .6 }, 3));
+  await saveProject(signal());
+  expect(send).toHaveBeenCalledTimes(4);
+  expect(send.mock.calls[2][1]?.body).toBe(send.mock.calls[1][1]?.body);
+  for (const [index, edit] of [move, move, trim].entries()) {
+    const [url, init] = send.mock.calls[index + 1];
+    const headers = new Headers(init?.headers);
+    expect(url).toBe('/api/v1/projects/harbor-A/edits');
+    expect(init?.method).toBe('POST');
+    expect(headers.get('If-Match')).toBe(tag(index === 2 ? 2 : 1));
+    expect(headers.get('X-Story-Account')).toBe(actor.id);
+    expect(headers.get('X-Story-Project')).toBe(row.id);
+    expect(JSON.parse(String(init?.body))).toEqual(edit);
+    expect(edit.baseRevision).toBe(1);
+  }
+  expect(store.getState().pendingEdits).toEqual([]);
+  expect(store.getState().server?.clean).toBe(store.getState().project);
+});
+
+it.each(['id', 'receipt', 'latest', 'body', 'denied'])('keeps edits pending on invalid %s confirmation', async fault => {
+  await openEdits();
+  store.getState().moveClip('c', 14);
+  const { server, pendingEdits } = store.getState();
+  const reply = receipt(pendingEdits[0].editId, { start: fault === 'body' ? 15 : 14 });
+  if (fault === 'id') reply.headers.set('X-Story-Edit-Id', 'another');
+  if (fault === 'receipt') reply.headers.set('X-Story-Edit-Revision', '3');
+  if (fault === 'latest') reply.headers.set('ETag', tag(3));
+  send.mockResolvedValueOnce(fault === 'denied' ? new Response(null, { status: 403 }) : reply);
+  await expect(saveProject(signal())).rejects.toThrow();
+  expect(store.getState().server).toBe(server);
+  expect(store.getState().pendingEdits).toEqual(pendingEdits);
+  expect(send.mock.calls[1][1]?.method).toBe('POST');
+});
+
+it('drains independent changes even when the final values match the clean clip', async () => {
+  await openEdits();
+  store.getState().updateClip('c', { gain: .6, fadeIn: .3, fadeOut: .2 });
+  store.getState().updateClip('c', { gain: .4, fadeIn: 1.2, fadeOut: 0 });
+  const { pendingEdits, project } = store.getState();
+  const values = {};
+  for (const [index, edit] of pendingEdits.entries()) {
+    Object.assign(values, { [edit.kind]: edit.after });
+    send.mockResolvedValueOnce(receipt(edit.editId, values, index + 2));
+    await saveProject(signal());
+    expect(store.getState().pendingEdits.length).toBe(5 - index);
+    expect(store.getState().server?.clean === project).toBe(index === 5);
+  }
+  expect(send).toHaveBeenCalledTimes(7);
+});
+
+it('uses the stored left handle offset to reconstruct duration and start for a queued edit', async () => {
+  await openEdits();
+  store.getState().updateClip('c', { start: 2.1, offset: .2 + .1, duration: .8 - .1 });
+  store.getState().moveClip('c', 6);
+  const [trim, move] = store.getState().pendingEdits;
+  const duration = .8 - (trim.after - trim.before);
+  send.mockResolvedValueOnce(receipt(trim.editId, { start: 2.1, offset: .2 + .1, duration }));
+  await saveProject(signal());
+  send.mockResolvedValueOnce(receipt(move.editId, { start: 6, offset: .2 + .1, duration }, 3));
+  await saveProject(signal());
+  expect(store.getState().project.clips[0].duration).toBe(duration);
+  expect(store.getState().server?.clean).toBe(store.getState().project);
+  expect(send.mock.calls[1][1]?.method).toBe('POST');
+});
+
+it('keeps two more edits pending when an earlier receipt happens to match the final move', async () => {
+  await openEdits();
+  const { moveClip } = store.getState();
+  moveClip('c', 4);
+  const first = store.getState().pendingEdits[0];
+  send.mockResolvedValueOnce(receipt(first.editId, { start: 4 }));
+  const saving = saveProject(signal());
+  moveClip('c', 2);
+  moveClip('c', 4);
+  await saving;
+  expect(store.getState().server?.clean).not.toBe(store.getState().project);
+  expect(store.getState().pendingEdits.map(e => e.after)).toEqual([2, 4]);
+});

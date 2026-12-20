@@ -11,6 +11,7 @@ import sqlite3
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -993,3 +994,151 @@ def test_project_copy_waits_for_recording_pins(studio):
     assert [p["id"] for p in library(s)] == [ID]
     catalog.migrate(s.path, target=11)
     assert s.send("owner", "POST", COPY, TARGET, match).status_code == 201
+
+EDIT = {"editId": "86217737-d580-47e9-a496-fe249be4b179", "projectId": ID, "clipId": "clip-1",
+        "baseRevision": 1, "kind": "trimEnd", "before": 0.875, "after": 0.625}
+NEXT = "131ee7e8-47e0-4ee3-aec5-72db6bf7b42d"
+
+
+def submit(s, match, edit=EDIT, actor="editor", **extra):
+    headers = {**SCOPED, **match, "X-Story-Account": s.ids[actor], **extra}
+    return s.send(actor, "POST", URL + "/edits", edit, headers)
+
+
+def test_edit_lost_reply_after_other_writes_and_access_loss(studio):
+    s = studio
+    match = s.create()
+    assert s.send("editor").headers.get("X-Story-Edits") == "1"
+    first = submit(s, match)
+    assert first.status_code == 200
+    assert first.headers["x-story-edit-id"] == EDIT["editId"]
+    assert first.headers["x-story-edit-revision"] == "2"
+    assert first.headers["x-story-role"] == "editor"
+    expected = copy.deepcopy(s.doc)
+    expected["project"]["clips"][0]["duration"] = 0.625
+    assert first.json() == expected
+    again = submit(s, match, dict(reversed(list(EDIT.items()))))
+    assert again.content == first.content and again.headers["etag"] == first.headers["etag"]
+    new = {"If-Match": first.headers["etag"]}
+    assert submit(s, match, dict(EDIT, after=0.5)).status_code == 409
+    assert submit(s, new).status_code == 409
+    assert submit(s, match, actor="owner").status_code == 412
+    # Same ID from a different account never returns another person's receipt.
+    other = submit(s, new, dict(EDIT, baseRevision=2, before=0.625, after=0.5), "owner")
+    assert other.status_code == 200
+    replay = submit(s, match)
+    assert replay.headers["x-story-edit-revision"] == "2"
+    assert replay.headers["etag"] == other.headers["etag"]
+    assert replay.json() == other.json() == s.send("viewer").json()
+    with catalog.connect(s.path) as db:
+        rows = db.execute("SELECT * FROM timeline_edits ORDER BY revision").fetchall()
+        assert [r["revision"] for r in rows] == [2, 3]
+        assert rows[0]["actor_id"] == s.ids["editor"] and json.loads(rows[0]["intent"]) == EDIT
+        assert rows[0]["parent_etag"] == match["If-Match"]
+        assert [r[0] for r in db.execute("SELECT revision FROM story_versions ORDER BY revision")] == [1, 2]
+        assert db.execute("SELECT COUNT(*) FROM version_audio").fetchone()[0] == 2
+        db.execute("UPDATE memberships SET role='viewer' WHERE account_id=?", (s.ids["editor"],))
+    assert submit(s, match).status_code == 403
+
+
+@pytest.mark.parametrize("kind,before,after,patch", [
+    ("move", 0.25, 14, {"start": 14}),
+    ("trimStart", 0.125, 0.25, {"start": 0.375, "offset": 0.25, "duration": 0.75}),
+    ("trimStart", 0.125, 0, {"start": 0.125, "offset": 0, "duration": 1}),
+    ("trimEnd", 0.875, 0.1, {"duration": 0.1}),
+    ("gain", 0.375, 0, {"gain": 0}),
+    ("fadeIn", 1.5, 0, {"fadeIn": 0}),
+    ("fadeOut", 0.1, 0.8, {"fadeOut": 0.8}),
+])
+def test_edit_changes_only_intended_values(studio, kind, before, after, patch):
+    s = studio
+    result = submit(s, s.create(), dict(EDIT, kind=kind, before=before, after=after))
+    assert result.status_code == 200
+    expected = copy.deepcopy(s.doc)
+    expected["project"]["clips"][0].update(patch)
+    assert result.json() == expected == s.send("owner").json()
+
+
+def test_edit_scope_input_and_version_guards(studio):
+    s = studio
+    # The second clip has room in the source past its current right edge.
+    # A left trim must not extend that edge just to satisfy minimum length.
+    s.doc["project"]["clips"][1]["duration"] = 0.5
+    match = s.create()
+    for actor in ("listener", "viewer", "other"):
+        assert submit(s, match, actor=actor).status_code == 403
+    for key, value, status in [("X-Story-Account", "wrong", 401), ("X-Story-Project", "wrong", 403),
+                               ("Origin", "null", 403), ("If-Match", "*", 412)]:
+        assert submit(s, match, **{key: value}).status_code == status
+    assert submit(s, {}).status_code == 428
+    assert s.send("editor", "POST", URL + "/edits", EDIT, {**match, **SCOPED}).status_code == 401
+    for fields in ({"actorId": "secret"}, {"projectId": "wrong"}, {"after": 1.5}, {"after": 0.01},
+                   {"kind": "trimStart", "clipId": "clip-2", "before": 0.125, "after": 0.6},
+                   {"kind": "trimStart", "before": 0.125, "after": 0.91}):
+        response = submit(s, match, dict(EDIT, **fields))
+        assert response.status_code == 400 and "secret" not in response.text
+    for fields in ({"baseRevision": 2}, {"baseRevision": 0}, {"before": 0.7}, {"clipId": "missing"}):
+        assert submit(s, match, dict(EDIT, **fields)).status_code == 412
+    assert s.send("owner").headers["etag"] == match["If-Match"]
+
+
+def test_edit_queued_while_saving_needs_current_tag_and_unbroken_chain(studio):
+    s = studio
+    match = s.create()
+    first = submit(s, match)
+    assert first.status_code == 200
+    move = dict(EDIT, editId=NEXT, kind="move", before=0.25, after=14)
+    assert submit(s, match, move).status_code == 412
+    current = {"If-Match": first.headers["etag"]}
+    assert submit(s, current, move, "owner").status_code == 412
+    second = submit(s, current, move)
+    assert second.status_code == 200 and second.headers["x-story-edit-revision"] == "3"
+    assert second.json()["project"]["clips"][0]["duration"] == 0.625
+    latest = s.send("editor", "PUT", URL, second.json(), {"If-Match": second.headers["etag"]})
+    assert latest.status_code == 200
+    gap = dict(move, editId="e9e52cfb-5281-4011-b7f0-3bbb0b1e2126", before=14, after=18)
+    assert submit(s, {"If-Match": latest.headers["etag"]}, gap).status_code == 412
+
+
+def test_edit_rollback_and_simultaneous_submission(studio, monkeypatch):
+    s = studio
+    match = s.create()
+    connect = catalog.connect
+
+    @contextmanager
+    def fail_receipt(path):
+        with connect(path) as db:
+            db.execute("CREATE TEMP TRIGGER fail_edit BEFORE INSERT ON timeline_edits "
+                       "BEGIN SELECT RAISE(ABORT, 'receipt failed'); END")
+            yield db
+
+    with monkeypatch.context() as broken:
+        broken.setattr(catalog, "connect", fail_receipt)
+        assert submit(s, match).status_code == 403
+    with catalog.connect(s.path) as db:
+        assert db.execute("SELECT revision FROM story_documents").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM story_versions").fetchone()[0] == 0
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: submit(s, match), range(4)))
+    assert all(r.status_code == 200 and r.headers["x-story-edit-revision"] == "2" for r in results)
+    assert len({r.headers["etag"] for r in results}) == 1
+    with catalog.connect(s.path) as db:
+        assert db.execute("SELECT COUNT(*) FROM timeline_edits").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM story_versions").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("studio", [{"target": 15}], indirect=True)
+def test_edit_requires_active_receipts(studio):
+    s = studio
+    match = s.create()
+    assert "X-Story-Edits" not in s.send("editor").headers
+    assert submit(s, match).status_code == 503
+    assert s.send("owner").json() == s.doc
+
+def test_edit_decimal_minimum_matches_editor_at_source_end(studio):
+    s = studio
+    s.doc["project"]["clips"][0].update(offset=0.9, duration=0.10000000000000009)
+    match = s.create()
+    result = submit(s, match, dict(EDIT, before=0.10000000000000009, after=0.1))
+    assert result.status_code == 200
+    assert result.json()["project"]["clips"][0]["duration"] == 0.1
