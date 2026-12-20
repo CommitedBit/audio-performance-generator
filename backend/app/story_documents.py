@@ -410,9 +410,9 @@ def _apply(document: dict, edit: dict) -> None:
         raise StaleRevision
 
 
-def _history_floor(db: sqlite3.Connection, project: str, base: int, revision: int) -> int:
-    # A timing receipt may itself have crossed earlier work. Walk back
-    # once to include all of those dependencies in the forward replay.
+def _history_floor(db: sqlite3.Connection, project: str, base: int, revision: int, *, recover: bool) -> int:
+    # Proof of an older commit must also cover any earlier work crossed by
+    # the intervening edits, including their authors' queued gestures.
     with closing(db.execute(
         "SELECT revision, parent_etag, intent FROM timeline_edits "
         "WHERE project_id=? AND revision<=? ORDER BY revision DESC", (project, revision),
@@ -421,29 +421,62 @@ def _history_floor(db: sqlite3.Connection, project: str, base: int, revision: in
             if row["revision"] <= base:
                 break
             origin = _revision(row["parent_etag"])
-            if origin < base and timeline_edits.decode(row["intent"], project)["kind"] == "timing":
+            if recover:
+                base = min(base, timeline_edits.decode(row["intent"], project)["baseRevision"])
+            elif origin < base and timeline_edits.decode(row["intent"], project)["kind"] == "timing":
                 base = origin
     return base
 
 
+def _verify_receipt(
+    db: sqlite3.Connection, project: str, row: sqlite3.Row, prior: dict, origin: int, clips: list[dict],
+    checked: dict[int, tuple[str, dict]],
+) -> None:
+    links = db.execute(
+        "SELECT m.kind, m.source_id FROM version_audio v LEFT JOIN media m ON m.id=v.media_id "
+        "WHERE v.project_id=? AND v.revision=?", (project, row["revision"] - 1),
+    )
+    if {tuple(link) for link in links} != {("audio", c["audioId"]) for c in clips}:
+        raise StaleRevision
+    # A valid digest alone cannot justify an earlier parent if a conflicting
+    # edit was made and then reversed between that parent and the commit.
+    start = prior["baseRevision"]
+    acknowledged = start == origin
+    for step in range(start + 1, row["revision"]):
+        if step not in checked:
+            raise StaleRevision
+        author, other = checked[step]
+        if step <= origin and author == row["actor_id"]:
+            acknowledged = True
+        elif not timeline_edits.independent(prior, other):
+            raise StaleRevision
+    if not acknowledged:
+        raise StaleRevision
+    checked[row["revision"]] = (row["actor_id"], prior)
+
+
 def _check_merge(
     db: sqlite3.Connection, actor: str, project: str, edit: dict, parent: str, current: bytes, revision: int,
-) -> None:
+    *, recover: int | None = None,
+) -> str | None:
     # Inspect every step, including changes that were later undone. Comparing
     # only the endpoints would permit an old move to overwrite competing work.
     base, submitted = edit["baseRevision"], _revision(parent)
-    acknowledged = base == submitted
+    acknowledged = base == submitted or recover is not None
+    checked = {}
+    proof = None
     original = None
     disputed = False
     changes = []
     last_timing = {}
     try:
-        previous = _history_floor(db, project, base, revision)
+        previous = _history_floor(db, project, base, revision, recover=recover is not None)
     except ValueError as exc:
         raise StaleRevision from exc
     rows = db.execute(
         "SELECT e.actor_id, e.edit_id, e.intent, e.parent_etag, e.revision, v.body "
         "FROM timeline_edits e JOIN story_versions v ON v.project_id=e.project_id AND v.revision=e.revision-1 "
+        "JOIN accounts a ON a.id=e.actor_id "
         "WHERE e.project_id=? AND e.revision>? AND e.revision<=? ORDER BY e.revision",
         (project, previous, revision),
     )
@@ -494,7 +527,9 @@ def _check_merge(
 
             # Only our own confirmed prefix can contain ordered, dependent
             # gestures. Every concurrent edit must commute, even on our account.
-            if row["revision"] > base:
+            if recover is not None:
+                _verify_receipt(db, project, row, prior, origin, history["project"]["clips"], checked)
+            elif row["revision"] > base:
                 if row["revision"] <= submitted and row["actor_id"] == actor:
                     acknowledged = True
                 elif original is not None and prior["clipId"] == edit["clipId"] and prior["kind"] in timeline_edits.TIMING:
@@ -506,6 +541,10 @@ def _check_merge(
             _apply(history, prior)
             expected = story_format.encode(history)
             previous += 1
+            if previous == recover:
+                if row["actor_id"] != actor or prior != edit or row["parent_etag"] != parent:
+                    raise StaleRevision
+                proof = _etag(expected, previous)
     except ValueError as exc:
         raise StaleRevision from exc
     finally:
@@ -527,6 +566,23 @@ def _check_merge(
         if len(changes) == 1 and {edit["kind"], changes[0]} == {"trimStart", "trimEnd"}:
             raise TimingConflict("edges")
         raise TimingConflict("timing")
+    return proof
+
+
+def committed_tag(
+    db: sqlite3.Connection, actor: str, project: str, edit: dict, parent: str,
+    current: bytes, tag: str, committed: int,
+) -> str | None:
+    """Called after commit_edit authorizes this receipt, in the very same transaction."""
+    revision = _revision(tag)
+    if committed == revision:
+        return None
+    if not 1 <= edit["baseRevision"] <= _revision(parent) < committed < revision < 2**53:
+        raise StaleRevision
+    proof = _check_merge(db, actor, project, edit, parent, current, revision, recover=committed)
+    if proof is None:
+        raise StaleRevision
+    return proof
 
 
 def commit_edit(

@@ -83,13 +83,22 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   `/v1/projects/{id}/edits` with account and project guards. For
   `X-Story-Merge: 1`, send the confirmed ETag in `X-Story-Base` and
   verify its echo. Otherwise use strict `If-Match`. Never send both.
-  Retry the identical request. The writer
+  Retry the identical body, ID and parent ETag. The writer
   transaction verifies access even on replay. It binds account, project
   and ID to the normalized intent, parent ETag and committed revision.
   Check `X-Story-Edit-Id`, `X-Story-Edit-Revision`, role, ETag revision
   and the complete returned timeline before retiring one change. A replay
   can return a newer current timeline with an older receipt. Stop on
   divergence. Never retry a failed edit as a whole-document PUT.
+- Only an explicit merge retry sends `X-Story-Recover: 1`. Accept an
+  older receipt only with a matching `X-Story-Committed-ETag` and a
+  verified history through the latest document. Never expose old bodies.
+  Recheck the first unsent edit from the confirmed commit, since a
+  different tab on the same account can have changed a value twice.
+  If a one-step commit is proven and the queue conflicts, resume from
+  that exact step for the normal comparison. Never invent the contents
+  of a merged intermediate step. An equal live tag is idle only when
+  the full document still matches the clean snapshot.
 - For a historical edit base, verify the saved bytes and reconstruct
   every intervening receipt before applying a compatible change to
   the current document. Comparing only endpoints misses a competing

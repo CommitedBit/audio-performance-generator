@@ -95,7 +95,7 @@ def _issue(db: sqlite3.Connection, actor: str, fields: dict[str, str]) -> str:
 
 def _command(
     path: Path, route: str, project_id: str | None, fields: dict | None, token: str | None, expected: list[str],
-    match: list[str], resource: str | None, bases: list[str],
+    match: list[str], resource: str | None, bases: list[str], recovery: list[str],
 ) -> Response:
     connection = catalog.connect(path, read_only=True) if route == _ACTIVITY else catalog.connect(path)
     with connection as db:
@@ -163,7 +163,7 @@ def _command(
                     raise catalog.CatalogError("Edit receipts unavailable")
                 if not match and not bases:
                     return error(428, "Open the project before editing.")
-                if match and bases:
+                if (match and bases) or (recovery and (recovery != ["1"] or not bases)):
                     raise story_documents.StaleRevision
                 try:
                     raw, tag, committed = story_documents.commit_edit(
@@ -178,6 +178,10 @@ def _command(
                         **headers, "ETag": tag, "X-Story-Role": role, "X-Story-Conflict": conflict.kind,
                         "X-Story-Base": bases[0], "X-Story-Edit-Id": fields["editId"],
                     })
+                if recovery:
+                    proof = story_documents.committed_tag(db, actor, project_id, fields, bases[0], raw, tag, committed)
+                    if proof:
+                        headers["X-Story-Committed-ETag"] = proof
                 if bases:
                     headers["X-Story-Base"] = bases[0]
                 headers.update({"X-Story-Edit-Id": fields["editId"], "X-Story-Edit-Revision": str(committed)})
@@ -472,7 +476,7 @@ async def _serve(request: Request, route: str, project_id: str | None, resource:
             result = _command(
                 path, route, project_id, fields, request.cookies.get(COOKIE),
                 request.headers.getlist("x-story-account"), request.headers.getlist("if-match"), resource,
-                request.headers.getlist("x-story-base"),
+                request.headers.getlist("x-story-base"), request.headers.getlist("x-story-recover"),
             )
             # Only after COMMIT. Readers can still announce a drag under the
             # old role until then, and a failed write must leave visits alone.

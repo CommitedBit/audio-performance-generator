@@ -261,7 +261,11 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     an end trim. Keep strict If-Match for older editors. A queued
     gesture can predate its author's prior acknowledgement. The account
     check does not distinguish devices. Retain the original request for
-    retries. A receipt behind the latest snapshot still needs review.
+    retries. Retry save can recover an older receipt across verified
+    edits. Test a lost acknowledgement, a later move of the same clip
+    and a new local change together. Repeated live events leave playback
+    alone. A missing history step or an incompatible queued edit after
+    a merged commit can still pause saving. Keep the tab open.
     The history scan holds the writer while reconstructing revisions.
     Measure long gaps and check history expiry before enabling pruning.
     Older catalogs still support snapshot saves.
