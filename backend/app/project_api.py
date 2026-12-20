@@ -11,6 +11,7 @@ from starlette.routing import get_route_path
 
 from . import (
     catalog,
+    drafts,
     invitations,
     permission_api,
     project_access,
@@ -28,6 +29,7 @@ VOICE_PERMISSIONS = "/v1/voice-permissions"
 INVITE = "/v1/invitations"
 ACCEPT = INVITE + "/accept"
 _STORY = PROJECTS + "/{project_id}"
+_DRAFTS = _STORY + "/drafts/{kind}"
 
 
 def handles(path: str) -> bool:
@@ -71,7 +73,7 @@ def _issue(db: sqlite3.Connection, actor: str, fields: dict[str, str]) -> str:
 
 def _command(
     path: Path, route: str, project_id: str | None, fields: dict | None, token: str | None, expected: list[str],
-    match: list[str],
+    match: list[str], kind: str | None,
 ) -> Response:
     with catalog.connect(path) as db:
         # A v2 catalog can still serve sessions, but must not accept new
@@ -96,6 +98,10 @@ def _command(
         if not identity or (expected and expected != [identity["id"]]):
             return error(401, "Sign in required")
         actor = identity["id"]
+        if route == _DRAFTS:
+            if version < 12:
+                raise catalog.CatalogError("Private drafts unavailable")
+            return JSONResponse(drafts.command(db, actor, project_id, kind, fields), headers=NO_STORE)
         if route in ("library", "title"):
             if version < 10:
                 raise catalog.CatalogError("Project library unavailable")
@@ -142,6 +148,12 @@ def _command(
         if route == ACCEPT and fields is not None and fields.keys() == {"code"}:
             return JSONResponse(invitations.redeem(db, fields["code"], actor_id=actor), headers=NO_STORE)
         raise ValueError("invalid request")
+
+
+@router.get(_DRAFTS)
+@router.put(_DRAFTS)
+async def project_drafts(request: Request, project_id: str, kind: str) -> Response:
+    return await _serve(request, _DRAFTS, project_id, kind)
 
 
 @router.get(_STORY)
@@ -191,21 +203,23 @@ async def _document_body(request: Request) -> dict | Response:
     return await run_in_threadpool(story_format.loads, bytes(body))
 
 
-async def _serve(request: Request, route: str, project_id: str | None) -> Response:
+async def _serve(request: Request, route: str, project_id: str | None, kind: str | None = None) -> Response:
     path = configuration(request)
     if isinstance(path, Response):
         return path
     try:
         fields = None
         if request.method in ("POST", "PUT"):
-            reader = _document_body if route in (PROJECTS, _STORY) else json_fields
+            reader = _document_body if route in (PROJECTS, _STORY, _DRAFTS) else json_fields
             fields = await reader(request)
             if isinstance(fields, Response):
                 return fields
         return await run_in_threadpool(
             _command, path, route, project_id, fields, request.cookies.get(COOKIE),
-            request.headers.getlist("x-story-account"), request.headers.getlist("if-match"),
+            request.headers.getlist("x-story-account"), request.headers.getlist("if-match"), kind,
         )
+    except drafts.ConflictError:
+        return error(409, "Draft unavailable. Refresh before trying again.")
     except story_documents.StaleRevision:
         return error(412, "Project changed. Reopen before saving.")
     except roles.ConflictError:

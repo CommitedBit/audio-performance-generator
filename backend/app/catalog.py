@@ -121,7 +121,31 @@ _RECORDINGS = {
         suffix TEXT NOT NULL CHECK (suffix IN ('.wav', '.mp3')),
         sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^a-f0-9]*')""",
 }
-_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY, _ACTIVITY, _RECORDINGS)
+_DRAFTS = {
+    "drafts": """author_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('voice', 'music', 'sfx')),
+        id TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision > 0),
+        text TEXT NOT NULL CHECK (instr(text, char(0)) = 0 AND length(text) <= 10000),
+        model TEXT NOT NULL CHECK (instr(model, char(0)) = 0 AND length(model) <= 128),
+        voice TEXT NOT NULL CHECK (instr(voice, char(0)) = 0 AND length(voice) <= 128),
+        seconds INTEGER CHECK (seconds IS NULL OR (typeof(seconds) = 'integer' AND seconds BETWEEN 1 AND 600)),
+        PRIMARY KEY (author_id, project_id, kind, id)""",
+    "draft_requests": """sequence INTEGER PRIMARY KEY,
+        author_id TEXT NOT NULL, project_id TEXT NOT NULL, kind TEXT NOT NULL,
+        id TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0),
+        request_id TEXT NOT NULL,
+        digest BLOB NOT NULL CHECK (typeof(digest) = 'blob' AND length(digest) = 32),
+        UNIQUE (author_id, project_id, kind, request_id),
+        UNIQUE (author_id, project_id, kind, id, revision),
+        FOREIGN KEY (author_id, project_id, kind, id)
+            REFERENCES "{drafts}drafts"(author_id, project_id, kind, id) ON DELETE CASCADE""",
+}
+_GROUPS = (
+    _TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY, _ACTIVITY, _RECORDINGS,
+    _DRAFTS,
+)
 
 
 class CatalogError(RuntimeError):
@@ -157,7 +181,7 @@ def _schema(version: int, installed: int) -> dict[str, str]:
             table = _prefix(i, version) + name
             columns = definition.format(
                 prefix=_prefix(1, version), auth=_prefix(2, version), sharing=_prefix(3, version),
-                history=_prefix(9, version),
+                history=_prefix(9, version), drafts=_prefix(12, version),
             )
             tables[table] = f'CREATE TABLE "{table}" ({columns})'
     return tables

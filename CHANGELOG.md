@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners and Editors can resume private dialogue, music and sound effect
+  drafts on another device. Concurrent edits keep both versions. Retry
+  preserves newer typing and reopening a draft starts no generation.
 - Owners and Editors can adjust clip gain and fades. The editor saves
   completed moves, trims and level changes automatically. Failed saves
   stay visible. Retry checks for a lost reply before writing again.

@@ -5,6 +5,8 @@ import ClipSettings from '../components/ClipSettings';
 import useProjectStore from '../store/useProjectStore';
 import GenerationPanel from '../components/GenerationPanel';
 import Timeline from '../components/Timeline';
+import PrivateDrafts from '../components/PrivateDrafts';
+import { hasPendingDrafts } from '../store/useDrafts';
 
 export default function EditorPage() {
   const server = useProjectStore(s => s.server);
@@ -33,7 +35,10 @@ function StoryEditor() {
   const role = { owner: 'Owner', editor: 'Editor', viewer: 'Viewer' }[server.role];
 
   function close() {
-    if (dirty && !window.confirm('Discard unsaved timeline changes and close this project?')) return;
+    const privateEdits = hasPendingDrafts();
+    if ((privateEdits || dirty) && !window.confirm(privateEdits
+      ? 'A save may still finish. Discard unsaved private drafts and timeline changes and close this project?'
+      : 'Discard unsaved timeline changes and close this project?')) return;
     pausePlayback();
     useProjectStore.setState(useProjectStore.getInitialState(), true);
   }
@@ -53,6 +58,7 @@ function StoryEditor() {
       {failure && <p className="error" role="alert">{failure.message}</p>}
       <Timeline />
       {!viewer && <ClipSettings />}
+      {!viewer && <PrivateDrafts key={server.id} />}
     </>
   );
 }

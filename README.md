@@ -470,6 +470,12 @@ the same duration before its first fingerprint. Returning to ten parks the
 fingerprints. This code still checks existing ones while parked but cannot
 record new ones until you upgrade again.
 
+Version twelve stores private drafts and their save receipts. Stop writers,
+back up the catalog and media together and run `catalog.migrate(path)`
+before starting the updated services. A downgrade to eleven parks both
+tables and disables the draft endpoints until you upgrade again. Backups
+contain private prompts. Restrict access to the database and its copies.
+
 Downgrading to eight parks the history. The current gateway can still
 open documents but refuses full saves and track renames on saved stories
 until version nine is active again. Downgrading to seven also parks
@@ -712,6 +718,55 @@ a timeline returns its current role in `X-Story-Role`. Owners rename with
 `If-Match` if updating an open copy. This also catches track changes
 before the first full save. A stale tag returns 412 and a changed title
 or revision returns 409. A successful rename returns a fresh row and tag.
+
+### Private drafts across devices
+
+An Owner or Editor, including a guest Editor, can open **Private drafts**
+below the timeline. Choose **Dialogue**, **Music** or **Sound effects**.
+Enter text and optional model and voice preferences. For music or effects,
+press Enter or leave the duration field to apply seconds. These settings
+are writing preferences. They do not grant access to a voice or submit a
+generation job. Adding a clip to a shared timeline exposes its full prompt
+to the Owner, Editors and Viewers.
+
+Wait for **Private draft saved** before closing the tab or changing accounts.
+The timeline has a separate save indicator. On another device, sign in to
+the same account and open that project and draft type. **Refresh drafts**
+checks for changes to the selected type. When two devices write from the
+same revision, **Compare drafts** shows both versions. Choose **Use draft**
+to continue one of them. The other stays available.
+
+If a save fails, keep the tab open. **Retry draft** checks the original
+submission and then saves any newer typing. Switching draft types leaves
+pending writes active. Closing a project with unsaved changes asks before
+discarding them. Unsynced text lives in memory and can be lost on reload,
+session expiry or sign-out. Offline storage is pending.
+
+The signed-in author is the only account that can read or edit that
+author's drafts, and must still have editing rights. Draft saves leave the
+shared timeline, history and project activity unchanged. The gateway
+supports `GET` and `PUT` at `/v1/projects/{id}/drafts/{kind}` for `voice`,
+`music` and `sfx`. Use the same origin and session as for a project save.
+GET returns `drafts` in most recently written order. Each entry has an
+`id`, integer `revision`, `text` and `settings`. For a first PUT, send
+an object like this one with a fresh request UUID.
+
+```json
+{
+  "id": null, "revision": 0, "requestId": "d58811d1-bc9a-4a39-a236-cbd9c60998e4",
+  "text": "The waves stopped.",
+  "settings": { "model": "", "voice": "Narrator", "seconds": null }
+}
+```
+
+Text allows 10,000 Unicode code points. Model and voice each allow 128.
+Seconds can be null or an integer from 1 through 600. Continue with the
+returned `savedId` and `savedRevision` as the next base. Send a new UUID
+for each change. Repeat the exact request after a lost reply. A repeat
+returns the original receipt alongside the current variants. Changing a
+request under the same UUID returns 409. Drafts and receipts have no
+automatic expiry. A receipt stores a digest and identifiers, without a
+second copy of the prompt.
 
 ### Saving a complete story through the gateway
 

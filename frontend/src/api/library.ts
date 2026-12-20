@@ -3,6 +3,7 @@ import { accountRequest, currentSession, type Project } from './accounts';
 import { accountSignal, pausePlayback } from './accountScope';
 import { RecordingError } from '../engine/ClipAudioError';
 import store from '../store/useProjectStore';
+import { draftEditNumber, hasPendingDrafts } from '../store/useDrafts';
 import type { Project as Timeline, Track, Clip } from '../types/timeline';
 
 export type LibraryProject = Project & { updatedAt: number | null; revision: number | null };
@@ -151,7 +152,7 @@ function timeline(data: unknown, expected: string): Timeline {
 
 export function hasLocalEdits() {
   const { project, server } = store.getState();
-  return server ? project !== server.clean : project.clips.length > 0;
+  return hasPendingDrafts() || (server ? project !== server.clean : project.clips.length > 0);
 }
 
 export async function openProject(item: LibraryProject, signal: AbortSignal): Promise<boolean> {
@@ -160,7 +161,10 @@ export async function openProject(item: LibraryProject, signal: AbortSignal): Pr
   if (previous.saving && previous.server?.id === item.id) {
     throw new Error('Wait for the save to finish before reopening this project.');
   }
-  const warning = previous.saving
+  const draftEdits = draftEditNumber();
+  const warning = hasPendingDrafts()
+    ? 'A save may still finish. Discard unsaved private drafts and timeline changes and open this project?'
+    : previous.saving
     ? 'The current save may still finish. Discard other unsaved changes and open this project?'
     : 'Discard unsaved timeline changes and open this project?';
   if ((previous.saving || hasLocalEdits()) && !window.confirm(warning)) return false;
@@ -172,7 +176,8 @@ export async function openProject(item: LibraryProject, signal: AbortSignal): Pr
   // A confirmed switch can outlast the outgoing save. A new local edit or
   // another open still supersedes this request, even for the same story ID.
   const current = store.getState();
-  if (current.project !== previous.project || (current.saving && current.server?.id === item.id)) return false;
+  if (draftEditNumber() !== draftEdits || current.project !== previous.project ||
+    (current.saving && current.server?.id === item.id)) return false;
   if (current.server !== previous.server && (!current.server || !previous.server ||
     item.id === previous.server.id || current.server.id !== previous.server.id ||
     current.server.accountId !== previous.server.accountId || current.server.role !== previous.server.role ||
