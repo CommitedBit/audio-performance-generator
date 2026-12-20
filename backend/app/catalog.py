@@ -87,7 +87,13 @@ _MEDIA = {
         CHECK (session_digest IS NOT NULL OR
             (method = 'GET' AND route = '/v1/models' AND project_id IS NULL))""",
 }
-_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA)
+_IMPORT = {
+    "legacy_import": """singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        owner_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        manifest TEXT NOT NULL CHECK (length(manifest) = 64),
+        mapping TEXT NOT NULL CHECK (length(mapping) = 64)""",
+}
+_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT)
 
 
 class CatalogError(RuntimeError):
@@ -136,7 +142,7 @@ def _rename(db: sqlite3.Connection, tables: dict[str, str], old: str, new: str) 
 
 
 def migrate(path: Path, target: int = len(_GROUPS)) -> None:
-    """Install or park records, sign-in, sharing, track names, permissions and recording access."""
+    """Install or park records, sign-in, sharing, track names, permissions, recording access and import receipt."""
     if type(target) is not int or not 0 <= target <= len(_GROUPS):
         raise ValueError("Unsupported catalog version")
     if target == 0 and not Path(path).exists():
