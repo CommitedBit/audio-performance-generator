@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Administrators can restore an encrypted backup into a fresh private
+  directory for isolated review. Incomplete or inconsistent snapshots
+  fail verification. Restored access stays suspended.
 - Administrators can manually create an encrypted backup on separate
   storage and check the last attempt and last successful copy. Backups
   capture one catalog revision and its files while editing continues.

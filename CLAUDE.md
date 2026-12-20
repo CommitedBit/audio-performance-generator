@@ -208,6 +208,12 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   second tab on the same account. Those gaps must still be checked for
   conflicts with the next gesture in the queue, including edits that
   changed a value and changed it back.
+- Keep recovery entirely separate from a running installation. Verify
+  the external digest, decrypted inventory, exact schema and media links
+  before claiming a new target. Write the completion marker last.
+  Preserve the held catalog ID. Ordinary connections and migrations
+  must refuse it. Use `restore.review` only for a disposable local
+  rehearsal. Never serve the original restored permissions to clients.
 - Only the administrator command with `--create` starts a backup. Keep
   the recipient public and recovery identity off the server. Recheck
   authority when opening the SQLite snapshot, release the reader before
