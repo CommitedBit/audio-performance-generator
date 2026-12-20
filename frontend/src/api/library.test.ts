@@ -5,7 +5,7 @@ import { loadClipAudio } from '../hooks/useIndexedAudio';
 import store from '../store/useProjectStore';
 import {
   copyProject, CopyUnconfirmed, createProject, listProjects, openProject, renameProject, saveProject,
-  choosePosition, placeTake, projectAudio,
+  choosePosition, placeTake, projectAudio, offlineCheck, parseVersion,
 } from './library';
 
 const actor = { id: 'owner', name: 'Rae', kind: 'full', admin: false };
@@ -31,6 +31,22 @@ beforeEach(async () => {
   send.mockClear();
 });
 afterEach(() => vi.unstubAllGlobals());
+
+it('binds a fresh Owner permission check to the account, row, role and visit for syncing', async () => {
+  send.mockResolvedValueOnce(Response.json({ projects: [row] }, { headers: {
+    'Cache-Control': 'no-store', 'X-Story-Account': actor.id, 'X-Story-Checked-At': '100',
+  } }));
+  const [item] = await listProjects(signal());
+  expect(offlineCheck(item, actor.id)).toBe(100);
+  expect(offlineCheck({ ...item }, actor.id)).toBeUndefined();
+  expect(offlineCheck(item, 'other')).toBeUndefined();
+  item.role = 'editor';
+  expect(offlineCheck(item, actor.id)).toBeUndefined();
+  item.role = 'owner';
+  resetAccountScope();
+  expect(offlineCheck(item, actor.id)).toBeUndefined();
+  expect(parseVersion(tag(3))).toEqual({ revision: 3, etag: tag(3) });
+});
 
 it.each(['partial', 'range', 'different-account'])('never applies a %s library confirmation', async issue => {
   const headers = new Headers({ 'Cache-Control': 'no-store', 'X-Story-Account': actor.id,

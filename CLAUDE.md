@@ -78,6 +78,18 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   committed generation. Hide on access loss immediately and let
   accepted writes finish under the original key. Keep online autosave,
   generation, presence and draft requests out of the offline tree.
+- `offlineSync.ts` runs from a fresh online Projects visit or Refresh.
+  Hold the same exclusive lock as editing. Validate the saved package,
+  replay the local generation and recheck the current story and role
+  before sending private drafts or individual timeline intents.
+  `offlineEdits.ts` chains the committed ETag for each intent while
+  retaining its original base revision and edit ID. A recovered reply
+  can describe a later story. Using its current ETag as the parent
+  could hide an intervening change. Keep draft request IDs separate.
+- After all receipts, mark the stale package incomplete before clearing
+  that exact work generation. An interrupted retry can recognize its
+  own marker. Refresh the package only from an authorized manifest,
+  matching the current recordings and verifying the staged copy.
 - Date an Editor's seven days from the server permission check. An
   account-bound library response supplies `X-Story-Checked-At` in
   milliseconds and `X-Story-Account`. Require the current session,

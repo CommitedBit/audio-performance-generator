@@ -53,7 +53,9 @@ function check(response: Response) {
   }
 }
 
-async function manifest(item: LibraryProject, accountId: string, signal: AbortSignal): Promise<Manifest> {
+async function manifest(
+  item: LibraryProject, accountId: string, signal: AbortSignal, syncedThrough?: number,
+): Promise<Manifest> {
   signal.throwIfAborted();
   const response = await accountRequest(`projects/${item.id}/download`, 'GET', undefined, signal,
     accountId, { projectId: item.id });
@@ -62,7 +64,9 @@ async function manifest(item: LibraryProject, accountId: string, signal: AbortSi
   const data: unknown = await response.json();
   signal.throwIfAborted();
   if (role !== item.role || role === 'viewer') throw new DownloadError(denied, false);
-  if (revision !== item.revision) throw new DownloadError(changed, false);
+  if (syncedThrough === undefined ? revision !== item.revision : revision < syncedThrough) {
+    throw new DownloadError(changed, false);
+  }
   if (!record(data, 8) || data.accountId !== accountId || data.etag !== etag || data.revision !== revision ||
       data.role !== role || typeof data.checkedAt !== 'number' || !Number.isSafeInteger(data.checkedAt) ||
       data.checkedAt <= 0 || data.checkedAt > 8640000000000000 ||
@@ -137,6 +141,27 @@ async function save(value: Package, token: string, signal: AbortSignal) {
 function eligible(item: LibraryProject) {
   return /^[A-Za-z0-9_-]{1,64}$/.test(item.id) &&
     (item.role === 'owner' || (item.role === 'editor' && item.canDownload === true));
+}
+
+// Sync changed the timeline or private drafts. Reuse only full recordings
+// that still match the fresh, authorized manifest, then verify the staged
+// package again before it can replace the old one.
+export async function refreshSyncedDownload(
+  item: LibraryProject, original: Package, revision: number, token: string, signal: AbortSignal,
+) {
+  if (!eligible(item) || original.role !== item.role || original.projectId !== item.id ||
+      typeof currentSession !== 'object' || currentSession.id !== original.accountId) {
+    throw new DownloadError(denied, false);
+  }
+  const latest = await manifest(item, original.accountId, signal, revision);
+  const files = new Map(original.audio.map(file => [file.audioId, file]));
+  const audio = latest.audio.map(source => {
+    const file = files.get(source.audioId);
+    if (!file || file.bytes !== source.bytes || file.sha256 !== source.sha256 ||
+        file.duration !== source.duration) throw new DownloadError(changed, false);
+    return { ...source, blob: file.blob };
+  });
+  await save({ ...latest, audio, format: 1, projectId: item.id }, token, signal);
 }
 
 // Verified Editor downloads also carry their next permission deadline.

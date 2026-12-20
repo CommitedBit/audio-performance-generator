@@ -85,12 +85,13 @@ async function request(
 // renew a download. A local reinspection keeps the original check time.
 const confirmations = new WeakMap<LibraryProject, {
   accountId: string; projectId: string; revision: number | null; checkedAt: number; scope: AbortSignal;
+  role: LibraryProject['role'];
 }>();
 
 export function offlineCheck(item: LibraryProject, accountId: string) {
   const proof = confirmations.get(item);
   if (proof && !proof.scope.aborted && proof.accountId === accountId &&
-      proof.projectId === item.id && proof.revision === item.revision) return proof.checkedAt;
+      proof.role === item.role && proof.projectId === item.id && proof.revision === item.revision) return proof.checkedAt;
 }
 
 export async function listProjects(signal: AbortSignal): Promise<LibraryProject[]> {
@@ -107,8 +108,9 @@ export async function listProjects(signal: AbortSignal): Promise<LibraryProject[
   if (accountId === actor.id && /^[1-9]\d{0,15}$/.test(raw) && checkedAt <= Date.now() &&
       headers.get('Cache-Control')?.split(',').some(s => s.trim().toLowerCase() === 'no-store')) {
     for (const item of data.projects) {
-      if (item.role === 'editor' && item.canDownload === true) {
-        confirmations.set(item, { accountId, projectId: item.id, revision: item.revision, checkedAt, scope: lifetime });
+      if (item.role === 'owner' || (item.role === 'editor' && item.canDownload === true)) {
+        confirmations.set(item, { accountId, projectId: item.id, revision: item.revision, role: item.role,
+          checkedAt, scope: lifetime });
       }
     }
   }
@@ -125,7 +127,7 @@ export async function createProject(name: string, signal: AbortSignal): Promise<
   return data;
 }
 
-function parseVersion(etag: string | null) {
+export function parseVersion(etag: string | null) {
   const match = etag && /^"(0|[1-9]\d*)-[a-f0-9]{64}"$/.exec(etag);
   if (!match || !Number.isSafeInteger(Number(match[1]))) invalid();
   return { etag, revision: Number(match[1]) };

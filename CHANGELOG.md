@@ -9,12 +9,15 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Reopening Projects online syncs compatible offline timeline edits and
+  private drafts separately. A live move and an offline end trim can
+  both survive. Refresh retries unconfirmed changes with the same IDs.
 - Editors, including guests, see the end of their seven days of offline
   access and a warning in the final 24 hours. Projects renews permission
   for verified downloads without replacing saved edits or private drafts.
 - Offline projects remember moves, trims, gain, fades and private draft
   text in this browser after a restart. Wait for **Saved on this device**
-  before closing. These edits still need server sync.
+  before closing. Reconnect in the same browser to sync.
 - Owners and individually authorized Editors, including guests, can
   download a saved project, full recordings and their own drafts to
   this browser. Projects checks the stored files before showing a
