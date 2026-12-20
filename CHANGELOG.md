@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners and Editors can add their own completed take to its original
+  timeline once, even after a lost response or simultaneous clicks on
+  two devices. The clip shares the recording and original prompt. Track
+  names sit above the clips in saved projects. Requires catalog 14.
 - Owners and Editors can return to their own completed takes on another
   device. Open the original project to preview a recording without changing
   the timeline or the current draft.

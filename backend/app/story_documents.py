@@ -5,8 +5,9 @@ import hashlib
 import re
 import sqlite3
 import time
+from uuid import uuid4
 
-from . import catalog, grants, records, roles, story_audio, story_format
+from . import catalog, grants, records, roles, story_audio, story_format, takes
 
 _DEFAULTS = {"track-voice": "Voice", "track-sfx": "SFX", "track-music": "Music"}
 
@@ -216,8 +217,57 @@ def copy_project(
     return raw, tag
 
 
+def place_take(
+    db: sqlite3.Connection, actor: str, project: str, source: str, match: list[str],
+) -> tuple[bytes, str]:
+    """Commit the shared clip, recording pin and one-use receipt in the same transaction."""
+    if db.execute("PRAGMA user_version").fetchone()[0] < 14:
+        raise catalog.CatalogError("Upgrade placement storage first")
+    take = takes.placement(db, actor, project, source)
+    if len(match) != 1 or not re.fullmatch(r'"(?:0|[1-9][0-9]*)-[0-9a-f]{64}"', match[0]):
+        raise StaleRevision
+    document, revision = _current(db, project)
+    data = document["project"]
+    clips = data["clips"]
+    if take["clip_id"] is not None:
+        # The first reply may have been lost. Return the actual current edit,
+        # including later trims, but never recreate a clip someone removed.
+        if any(c["id"] == take["clip_id"] and c["audioId"] == source for c in clips):
+            return _snapshot(document, revision)
+        raise roles.ConflictError("Placed clip removed")
+    if match != [_snapshot(document, revision)[1]]:
+        raise StaleRevision
+
+    kind = take["kind"]
+    track_type = "voice" if kind == "speech" else kind
+    track = next((t["id"] for t in data["tracks"] if t["type"] == track_type), None)
+    if track is None:
+        raise ValueError("No matching track")
+    start = max((c["start"] + c["duration"] for c in clips if c["trackId"] == track), default=0)
+    label = take["prompt"]
+    if label is None:
+        label = {"speech": "Dialogue", "music": "Music", "sfx": "Sound effects"}[kind]
+    clip_id = uuid4().hex
+    clips.append({
+        "id": clip_id, "trackId": track, "audioId": source, "label": label, "start": start, "offset": 0,
+        "duration": take["duration"], "sourceDuration": take["duration"], "gain": 1, "fadeIn": 0, "fadeOut": 0,
+    })
+    result = save(db, actor, document, project, match[0])
+    # The save verified the actual bytes. Use its pin to check the job's
+    # declared type without reading the entire file a second time.
+    pin = db.execute("SELECT suffix FROM recording_hashes WHERE media_id=?", (take["id"],)).fetchone()
+    if pin is None or (pin[0], take["mime"]) not in ((".wav", "audio/wav"), (".mp3", "audio/mpeg")):
+        raise ValueError("Recording type changed")
+    db.execute(
+        "INSERT INTO take_placements (media_id, clip_id) VALUES (?, ?) "
+        "ON CONFLICT(media_id) DO UPDATE SET clip_id=excluded.clip_id", (take["id"], clip_id),
+    )
+    return result
+
+
 def save(
     db: sqlite3.Connection, actor: str, document: dict, project: str | None, expected: str | None,
+    *, from_editor: bool = False,
 ) -> tuple[bytes, str]:
     """POST creates a private project. PUT requires the exact revision the caller opened."""
     story_format.validate(document)
@@ -236,6 +286,9 @@ def save(
             raise StaleRevision
         if role != "owner" and data["name"] != current["project"]["name"]:
             raise PermissionError("Only the owner can rename a project")
+        if from_editor:
+            added = {c["audioId"] for c in data["clips"]} - {c["audioId"] for c in current["project"]["clips"]}
+            takes.require_placed(db, actor, project, added)
 
     # Resolve against the previous set of attachments. Never authorize a
     # source by first inserting the link that would grant access to it.

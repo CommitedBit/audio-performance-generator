@@ -165,9 +165,15 @@ _GENERATION = {
             OR (status != 'done' AND media_id IS NULL AND audio_id IS NULL
                 AND duration IS NULL AND sample_rate IS NULL AND mime IS NULL))""",
 }
+# Keep the submitted words separate from public job receipts. The stable
+# marker survives timeline edits and eventual expiry of automatic history.
+_PLACEMENTS = {
+    "take_placements": """media_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}media"(id) ON DELETE CASCADE,
+        prompt TEXT, clip_id TEXT""",
+}
 _GROUPS = (
     _TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY, _ACTIVITY, _RECORDINGS,
-    _DRAFTS, _GENERATION,
+    _DRAFTS, _GENERATION, _PLACEMENTS,
 )
 
 

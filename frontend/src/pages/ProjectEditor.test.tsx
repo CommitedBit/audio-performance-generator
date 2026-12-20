@@ -391,3 +391,92 @@ it('commits the focused setting before dragging the same clip without losing eit
   await act(async () => second(saved(1, 3)));
   expect(host.textContent).toContain('Synced to server');
 });
+
+const late = { audioId: 'new-line', duration: 3, kind: 'speech', finishedAt: 1800000000 };
+async function waitingTake() {
+  takes.mockResolvedValueOnce(Response.json({ takes: [late], next: null }));
+  select('editor');
+  await act(async () => root.render(<App />));
+  expect(button('Add to timeline')).toBeDefined();
+  expect(request).not.toHaveBeenCalled();
+}
+
+function placedLine() {
+  const first = { ...project.clips[0], blobId: undefined, projectId: undefined };
+  return Response.json({ schemaVersion: 1, project: { ...project, clips: [
+    first, { ...first, audioId: late.audioId, id: 'line', start: 1, duration: 3, sourceDuration: 3,
+      label: 'The original line' },
+  ] } }, { headers: { ETag: tag(2), 'X-Story-Role': 'editor' } });
+}
+
+it('locks only timeline edits during placement and never autosaves the server append again', async () => {
+  await waitingTake();
+  const resume = suspend();
+  const add = button('Add to timeline');
+  act(() => { add.click(); add.click(); });
+  expect(request).toHaveBeenCalledOnce();
+  expect(request.mock.calls[0][0]).toBe('/api/v1/projects/river/takes/new-line/place');
+  expect(button('Adding…').disabled).toBe(true);
+  expect(button('Preview').disabled).toBe(true);
+  expect(button('Play').disabled).toBe(true);
+  expect(host.querySelector('.timeline')?.getAttribute('data-readonly')).toBe('true');
+  expect(host.textContent).toContain('Adding to timeline…');
+  expect(button('Close project').disabled).toBe(false);
+  expect(host.querySelector('.left-handle, [aria-label="Clip settings"]')).toBeNull();
+  expect(host.querySelector('textarea')?.disabled).toBe(false);
+  expect(host.querySelectorAll('.clip')).toHaveLength(1);
+  await act(async () => resume(placedLine()));
+  expect(host.querySelectorAll('.clip')).toHaveLength(2);
+  expect(host.textContent).toContain('Added to timeline.');
+  expect(host.textContent).not.toContain('No private takes yet');
+  expect(host.querySelector<HTMLElement>('.clip')!.style.top).toBe('24px');
+  expect(host.querySelector('.story-track .track-label')?.getAttribute('title')).toBe('Voice');
+  expect(button('Play').disabled).toBe(false);
+  expect(host.textContent).toContain('The original line');
+  expect(button('Add to timeline')).toBeUndefined();
+  expect(host.querySelector('[aria-label="Clip settings"]')).toBeTruthy();
+  expect(store.getState().server?.revision).toBe(2);
+  expect(request).toHaveBeenCalledOnce();
+});
+
+it('keeps an explicit retry after a lost reply, even when the take disappears on refresh', async () => {
+  await waitingTake();
+  request.mockRejectedValueOnce(new Error('private path'));
+  await act(async () => button('Add to timeline').click());
+  expect(host.textContent).toContain('Placement unconfirmed');
+  expect(button('Add to timeline').disabled).toBe(true);
+  expect(host.querySelector('.timeline')?.getAttribute('data-readonly')).toBe('true');
+  expect(host.textContent).not.toContain('private path');
+  await act(async () => button('Refresh takes').click());
+  expect(host.textContent).not.toContain('No private takes yet');
+  expect(request).toHaveBeenCalledOnce();
+  expect(host.querySelectorAll('.clip')).toHaveLength(1);
+  request.mockResolvedValueOnce(placedLine());
+  await act(async () => button('Retry placement').click());
+  expect(host.querySelectorAll('.clip')).toHaveLength(2);
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(button('Retry placement')).toBeUndefined();
+});
+
+it.each([[403, 'Check your access'], [412, 'Reopen'], [400, 'Could not add']] as const)(
+  'keeps a failed placement out of the timeline after HTTP %i', async (code, message) => {
+    await waitingTake();
+    request.mockResolvedValueOnce(new Response('private path', { status: code }));
+    await act(async () => button('Add to timeline').click());
+    expect(host.textContent).toContain(message);
+    expect(host.textContent).not.toContain('private path');
+    expect(host.querySelectorAll('.clip')).toHaveLength(1);
+    if (code === 403) expect(button('Preview')).toBeUndefined();
+    expect(request).toHaveBeenCalledOnce();
+  });
+
+it('never places a delayed reply in a reopened story', async () => {
+  await waitingTake();
+  const resume = suspend();
+  act(() => button('Add to timeline').click());
+  await act(async () => select('editor'));
+  await act(async () => resume(placedLine()));
+  expect(host.querySelectorAll('.clip')).toHaveLength(1);
+  expect(host.textContent).not.toContain('Added to timeline.');
+  expect(request).toHaveBeenCalledOnce();
+});

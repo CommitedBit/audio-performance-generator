@@ -3,7 +3,8 @@ import { accountRequest, currentSession, type Project } from './accounts';
 import { accountSignal, pausePlayback } from './accountScope';
 import { newId } from '../lib/id';
 import { RecordingError } from '../engine/ClipAudioError';
-import store from '../store/useProjectStore';
+import store, { timelineLocked, type Placement } from '../store/useProjectStore';
+import type { Take } from './privateTakes';
 import { draftEditNumber, hasPendingDrafts } from '../store/useDrafts';
 import type { Project as Timeline, Track, Clip } from '../types/timeline';
 
@@ -194,6 +195,9 @@ export async function renameProject(item: LibraryProject, name: string, signal: 
   }
   const { server: opened, saving, saveError } = store.getState();
   if (opened?.id === item.id) {
+    if (opened.placement && timelineLocked(opened)) {
+      throw new Error('Resolve the placement or reopen this project before renaming it.');
+    }
     if (saving) throw new Error('Wait for the save to finish before renaming this project.');
     // A refreshed library might already show a save whose reply was lost.
     // Renaming it now would remove the exact snapshot Retry needs to verify.
@@ -322,6 +326,61 @@ export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<v
   if (JSON.stringify(documentFor(timeline(data, project.id))) !== JSON.stringify(sent)) invalid();
   if (next.role !== server.role || next.revision !== server.revision + 1) invalid();
   if (active()) store.setState({ server: { ...server, ...next, clean: project } });
+}
+
+export async function placeTake(
+  projectId: string, author: string, take: Take, visit: AbortSignal, retry = false,
+) {
+  const { project, server, saving, saveError } = store.getState();
+  if (visit.aborted || typeof currentSession !== 'object' || currentSession.id !== author ||
+    !server || server.accountId !== author || server.id !== projectId || project.id !== projectId ||
+    !id(projectId) || !id(take.audioId) || server.role === 'viewer' || saving || saveError ||
+    project !== server.clean || project.clips.some(c => c.audioId === take.audioId)) return;
+  if (retry) {
+    if (server.placement?.phase !== 'retry' || server.placement.take !== take) return;
+  } else if (timelineLocked(server)) return;
+  const track = project.tracks.find(t => t.type === (take.kind === 'speech' ? 'voice' : take.kind));
+  if (!track) return;
+
+  // Claim synchronously, before a second click or a timeline autosave can
+  // start another write against the same ETag. Drafts have their own writer.
+  const signal = AbortSignal.any([visit, accountSignal()]);
+  const pending = { ...server, placement: { take, phase: 'pending' } as const };
+  store.setState({ server: pending });
+  pausePlayback();
+  function report(phase: Placement['phase']) {
+    if (store.getState().server === pending) store.setState({ server: { ...pending, placement: { take, phase } } });
+  }
+  try {
+    const response = await accountRequest(`projects/${projectId}/takes/${take.audioId}/place`, 'POST', '{}',
+      signal, author, { projectId, ifMatch: server.etag });
+    if (response.status === 401 || response.status === 403) return report('denied');
+    if (response.status === 409 || response.status === 412) return report('changed');
+    if (response.status === 400 || response.status === 404) return report('failed');
+    if (response.status !== 200) return report('retry');
+
+    const next = version(response);
+    const saved = timeline(await response.json(), projectId);
+    const current = store.getState();
+    if (signal.aborted || current.server !== pending || current.project !== project ||
+      next.role !== server.role || next.revision !== server.revision + 1) return report('changed');
+    const clip = saved.clips.at(-1);
+    const start = project.clips.reduce((end, c) =>
+      c.trackId === track.id ? Math.max(end, c.start + c.duration) : end, 0);
+    // A replay returns the latest story. Don't apply a different revision
+    // as if this single append were the only change.
+    if (!clip || clip.audioId !== take.audioId || clip.trackId !== track.id || clip.start !== start ||
+      clip.offset !== 0 || clip.duration !== take.duration || clip.sourceDuration !== take.duration ||
+      clip.gain !== 1 || clip.fadeIn !== 0 || clip.fadeOut !== 0 ||
+      JSON.stringify(documentFor({ ...saved, clips: saved.clips.slice(0, -1) })) !==
+        JSON.stringify(documentFor(project))) return report('changed');
+    // Track identity scopes private drafts. Replacing the whole timeline
+    // would discard words typed while the placement was in flight.
+    const clean = { ...project, clips: [...project.clips, clip] };
+    store.setState({ project: clean, server: { ...server, ...next, clean, placement: { take, phase: 'done' } } });
+  } catch {
+    report(signal.aborted ? 'changed' : 'retry');
+  }
 }
 
 export async function projectAudio(projectId: string, audioId: string, signal?: AbortSignal) {

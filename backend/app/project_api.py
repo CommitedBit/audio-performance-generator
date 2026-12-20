@@ -32,6 +32,7 @@ INVITE = "/v1/invitations"
 ACCEPT = INVITE + "/accept"
 _STORY = PROJECTS + "/{project_id}"
 _DRAFTS = _STORY + "/drafts/{kind}"
+_PLACE = _STORY + "/takes/{audio_id}/place"
 
 
 def handles(path: str) -> bool:
@@ -87,7 +88,7 @@ def _issue(db: sqlite3.Connection, actor: str, fields: dict[str, str]) -> str:
 
 def _command(
     path: Path, route: str, project_id: str | None, fields: dict | None, token: str | None, expected: list[str],
-    match: list[str], kind: str | None,
+    match: list[str], resource: str | None,
 ) -> Response:
     with catalog.connect(path) as db:
         # A v2 catalog can still serve sessions, but must not accept new
@@ -109,7 +110,7 @@ def _command(
             return JSONResponse(result, headers=NO_STORE)
         # The optional account header is only a stale-tab guard. The cookie
         # identifies the actor even when a client also has the service key.
-        if not identity or (expected and expected != [identity["id"]]):
+        if not identity or ((expected or route == _PLACE) and expected != [identity["id"]]):
             return error(401, "Sign in required")
         actor = identity["id"]
         if route == "copy":
@@ -124,7 +125,7 @@ def _command(
         if route == _DRAFTS:
             if version < 12:
                 raise catalog.CatalogError("Private drafts unavailable")
-            return JSONResponse(drafts.command(db, actor, project_id, kind, fields), headers=NO_STORE)
+            return JSONResponse(drafts.command(db, actor, project_id, resource, fields), headers=NO_STORE)
         if route in ("library", "title"):
             if version < 10:
                 raise catalog.CatalogError("Project library unavailable")
@@ -133,16 +134,22 @@ def _command(
             tag = story_documents.rename_title(db, actor, project_id, fields, match=match)
             row, = _library(db, actor, project_id)
             return JSONResponse(row, headers={**NO_STORE, "ETag": tag, "X-Story-Role": row["role"]})
-        if route == _STORY or (route == PROJECTS and fields is not None and fields.keys() != {"title"}):
+        if route in (_STORY, _PLACE) or (route == PROJECTS and fields is not None and fields.keys() != {"title"}):
             if version < 8:
                 raise catalog.CatalogError("Story storage unavailable")
-            if fields is None:
+            if route == _PLACE:
+                if fields != {}:
+                    raise ValueError
+                if not match:
+                    return error(428, "Open the project before placing a take.")
+                raw, tag = story_documents.place_take(db, actor, project_id, resource, match)
+            elif fields is None:
                 raw, tag = story_documents.open_story(db, actor, project_id)
             else:
                 if project_id is not None and not match:
                     return error(428, "Open the project before saving.")
                 raw, tag = story_documents.save(
-                    db, actor, fields, project_id, match[0] if len(match) == 1 else None,
+                    db, actor, fields, project_id, match[0] if len(match) == 1 else None, from_editor=True,
                 )
             role = roles.require(db, actor, project_id, "readTimeline") if project_id is not None else "owner"
             return Response(raw, status_code=201 if project_id is None else 200, media_type="application/json",
@@ -240,6 +247,15 @@ def preview_take(request: Request, project_id: str, audio_id: str) -> Response:
     return _takes(request, project_id, audio_id)
 
 
+@router.post(_PLACE)
+async def place_take(request: Request, project_id: str, audio_id: str) -> Response:
+    if request.headers.getlist("x-story-project") != [project_id]:
+        return error(403, "Action unavailable")
+    if request.query_params:
+        return error(400, "Invalid request")
+    return await _serve(request, _PLACE, project_id, audio_id)
+
+
 @router.get(_DRAFTS)
 @router.put(_DRAFTS)
 async def project_drafts(request: Request, project_id: str, kind: str) -> Response:
@@ -294,7 +310,7 @@ async def _document_body(request: Request) -> dict | Response:
     return await run_in_threadpool(story_format.loads, bytes(body))
 
 
-async def _serve(request: Request, route: str, project_id: str | None, kind: str | None = None) -> Response:
+async def _serve(request: Request, route: str, project_id: str | None, resource: str | None = None) -> Response:
     path = configuration(request)
     if isinstance(path, Response):
         return path
@@ -307,7 +323,7 @@ async def _serve(request: Request, route: str, project_id: str | None, kind: str
                 return fields
         return await run_in_threadpool(
             _command, path, route, project_id, fields, request.cookies.get(COOKIE),
-            request.headers.getlist("x-story-account"), request.headers.getlist("if-match"), kind,
+            request.headers.getlist("x-story-account"), request.headers.getlist("if-match"), resource,
         )
     except drafts.ConflictError:
         return error(409, "Draft unavailable. Refresh before trying again.")

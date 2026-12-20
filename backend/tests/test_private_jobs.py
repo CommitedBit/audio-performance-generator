@@ -254,6 +254,20 @@ KEY = {"X-Story-Request": REQUEST}
 
 
 @pytest.mark.parametrize("kind", ["speech", "music", "sfx"])
+def test_placement_keeps_the_original_prompt_separate_from_job_responses(api, story, kind):
+    prompt = "Wave on the shore. " * 100
+    response = api.post("/v1/audio/" + kind, headers=KEY, json={"prompt": prompt})
+    job = wait_for_job(api, response.json()["id"])
+    assert job["status"] == "done"
+    with catalog.connect(story.path) as db:
+        row, = db.execute("SELECT p.prompt, p.clip_id, j.id FROM take_placements p "
+                          "JOIN generation_jobs j ON j.media_id=p.media_id")
+        assert tuple(row) == (prompt, None, job["id"])
+    assert "Wave on the shore" not in str(job)
+    assert "Wave on the shore" not in api.get("/v1/jobs").text
+
+
+@pytest.mark.parametrize("kind", ["speech", "music", "sfx"])
 def test_durable_receipt_replays_after_eviction_without_changing_health(api, story, monkeypatch, kind):
     from app import main
     from app.jobs import JobQueue
@@ -493,7 +507,7 @@ def test_durable_unconfirmed_inline_never_returns_a_success(api, story, monkeypa
     from app import generation_records
 
     with monkeypatch.context() as patch:
-        patch.setattr(generation_records, "finish", lambda *args: False)
+        patch.setattr(generation_records, "finish", lambda *args, **kwargs: False)
         patch.setattr(generation_records, "fail", lambda *args: False)
         rejected = api.post("/v1/audio/speech", headers=KEY, json={"prompt": "test"})
     assert rejected.status_code == 503 and "audio_id" not in rejected.text

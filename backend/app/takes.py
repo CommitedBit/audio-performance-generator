@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 
-from . import records, roles, story_audio
+from . import catalog, records, roles, story_audio
 
 _PAGE_SIZE = 20
 # A source ID alone proves neither ownership nor the project of origin.
@@ -19,14 +19,24 @@ _OWN = (
 # columns are NOT NULL. Read each set once instead of scanning the entire
 # history for every take while holding the catalog lock.
 _UNPLACED = (
-    "AND m.id NOT IN (SELECT media_id FROM project_audio) "
+    "m.id NOT IN (SELECT media_id FROM project_audio) "
     "AND m.id NOT IN (SELECT media_id FROM version_audio) "
 )
 
 
+def _unplaced(db: sqlite3.Connection) -> str:
+    # A parked marker still protects against a take reappearing after the
+    # last retained revision that mentioned its clip has expired.
+    table = catalog.installed_table(db, 14, "take_placements")
+    condition = "AND " + _UNPLACED
+    if table:
+        condition += f"AND m.id NOT IN (SELECT media_id FROM {table} WHERE clip_id IS NOT NULL) "
+    return condition
+
+
 def page(db: sqlite3.Connection, actor: str, project: str, before: str | None = None) -> dict | None:
     roles.require(db, actor, project, "generate")
-    query = "SELECT j.audio_id AS audioId, j.kind, j.duration, j.finished_at AS finishedAt" + _OWN + _UNPLACED
+    query = "SELECT j.audio_id AS audioId, j.kind, j.duration, j.finished_at AS finishedAt" + _OWN + _unplaced(db)
     args = (actor, project)
     if before is not None:
         if not records.valid_project_id(before):
@@ -59,7 +69,7 @@ def preview(db: sqlite3.Connection, actor: str, project: str, source: str) -> Pr
     if not records.valid_project_id(source):
         return None
     row = db.execute(
-        "SELECT m.id, j.duration, j.mime" + _OWN + _UNPLACED + "AND j.audio_id=?", (actor, project, source),
+        "SELECT m.id, j.duration, j.mime" + _OWN + _unplaced(db) + "AND j.audio_id=?", (actor, project, source),
     ).fetchone()
     if row is None:
         return None
@@ -67,3 +77,40 @@ def preview(db: sqlite3.Connection, actor: str, project: str, source: str) -> Pr
     pin = db.execute("SELECT suffix, sha256 FROM recording_hashes WHERE media_id=?", (row["id"],)).fetchone()
     audio = story_audio.Attachment(source, row["duration"], (pin[0], pin[1]) if pin else None)
     return Preview(row["id"], row["mime"], audio)
+
+
+def placement(db: sqlite3.Connection, actor: str, project: str, source: str) -> sqlite3.Row:
+    """Resolve one original job or its own receipt under the caller's write lock."""
+    roles.require(db, actor, project, "editTimeline")
+    if not records.valid_project_id(source):
+        raise PermissionError
+    # A take linked through an older release has no placement receipt and
+    # cannot be treated as a new private recording or a retry of this action.
+    row = db.execute(
+        "WITH mine AS (SELECT m.id, j.kind, j.duration, j.mime" + _OWN + "AND j.audio_id=?) "
+        "SELECT m.*, p.prompt, p.clip_id FROM mine m LEFT JOIN take_placements p ON p.media_id=m.id "
+        "WHERE p.clip_id IS NOT NULL OR (" + _UNPLACED + ")", (actor, project, source),
+    ).fetchone()
+    if row is None:
+        raise PermissionError
+    return row
+
+
+def require_placed(db: sqlite3.Connection, actor: str, project: str, added: set[str]) -> None:
+    """A generic timeline PUT must not publish a new private job by source ID."""
+    if not added or db.execute("PRAGMA user_version").fetchone()[0] < 14:
+        return
+    # Existing timeline edits usually add nothing. Only consult old versions
+    # when an added job could have been placed by an earlier release.
+    rows = db.execute(
+        "SELECT j.media_id, j.audio_id FROM generation_jobs j LEFT JOIN take_placements p USING (media_id) "
+        "WHERE j.account_id=? AND j.project_id=? AND j.status='done' AND p.clip_id IS NULL",
+        (actor, project),
+    )
+    pending = {media for media, source in rows if source in added}
+    if pending:
+        pending.difference_update(row[0] for row in db.execute(
+            "SELECT media_id FROM version_audio WHERE project_id=?", (project,),
+        ))
+        if pending:
+            raise PermissionError

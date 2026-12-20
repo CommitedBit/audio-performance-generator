@@ -168,6 +168,8 @@ def list_models():
 
 def _run_generation(provider, req: GenerateRequest, kind: str):
     """Build the thread-side callable the job queue will execute."""
+    submitted_prompt = req.prompt
+
     def _work(job: Job) -> dict:
         # A cross-service GPU slot, taken BEFORE the model loads because loading
         # allocates VRAM too. A no-op unless GPU_LOCK_FILE is set (the split
@@ -234,7 +236,7 @@ def _run_generation(provider, req: GenerateRequest, kind: str):
         if job._request_id is not None:
             # The private take and its receipt must become visible together.
             at = time.time()
-            if not generation_records.finish(job, audio_id, meta, at):
+            if not generation_records.finish(job, audio_id, meta, at, prompt=submitted_prompt):
                 raise catalog.CatalogError("Generation record changed")
             job.finished_at = at
         elif job._actor is not None:

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError } from '../api/client';
-import useProjectStore, { orderedClips } from '../store/useProjectStore';
+import useProjectStore, { orderedClips, timelineLocked } from '../store/useProjectStore';
 import type { Clip, Track, TrackType } from '../types/timeline';
 import { accountSignal, onAccessPaused, onAccountChange } from '../api/accountScope';
 import { currentSession } from '../api/accounts';
@@ -56,7 +56,7 @@ onAccessPaused(stopPrivateAudio);
 
 export default function Timeline() {
   const server = useProjectStore(s => s.server);
-  const readOnly = server?.role === 'viewer';
+  const readOnly = timelineLocked(server);
   const project = useProjectStore(s => s.project);
   const rawClips = useProjectStore(s => s.project.clips);
   const clips = useMemo(() => orderedClips(rawClips), [rawClips]);
@@ -178,7 +178,9 @@ export default function Timeline() {
   return (
     <div className="panel">
       <div className="row">
-        <button onClick={play} disabled={playing || clips.length === 0}>Play</button>
+        <button onClick={play} disabled={playing || clips.length === 0 || server?.placement?.phase === 'pending'}>
+          Play
+        </button>
         <button onClick={stop} disabled={!playing}>Stop</button>
         <span className="muted small">
           {clips.length} clip{clips.length === 1 ? '' : 's'}
@@ -187,8 +189,8 @@ export default function Timeline() {
       {message && <p className="error playback-error" role="alert">{message}</p>}
       <div className="timeline" data-readonly={readOnly}>
         {project.tracks.map(track => (
-          <div key={track.id} className="track">
-            <span className="track-label">{track.name}</span>
+          <div key={track.id} className={server ? 'track story-track' : 'track'}>
+            <span className="track-label" title={track.name}>{track.name}</span>
             {project.clips.filter(c => c.trackId === track.id).map(c => {
               const reason = issue && c.audioId === issue.clip.audioId ? issue.reason : undefined;
               const patch = preview?.clip === c ? preview.patch : undefined;
@@ -206,7 +208,7 @@ export default function Timeline() {
                     position: 'absolute',
                     left,
                     width,
-                    top: 8,
+                    top: server ? 24 : 8,
                     height: 48,
                     background: colors[track.type],
                   }}

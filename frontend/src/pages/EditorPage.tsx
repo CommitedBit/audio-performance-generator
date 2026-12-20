@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom';
 import { currentSession } from '../api/accounts';
 import { pausePlayback } from '../api/accountScope';
 import ClipSettings from '../components/ClipSettings';
-import useProjectStore from '../store/useProjectStore';
+import useProjectStore, { timelineLocked } from '../store/useProjectStore';
 import GenerationPanel from '../components/GenerationPanel';
 import Timeline from '../components/Timeline';
 import PrivateDrafts from '../components/PrivateDrafts';
@@ -32,6 +32,10 @@ function StoryEditor() {
   const failure = useProjectStore(s => s.saveError);
   const dirty = server.clean !== project;
   const viewer = server.role === 'viewer';
+  const phase = server.placement?.phase;
+  const sync = phase === 'pending' ? 'Adding to timeline…' : phase === 'retry' ? 'Placement unconfirmed' :
+    phase === 'changed' || phase === 'denied' ? 'Reopen project' :
+    saving ? 'Saving…' : dirty ? 'Unsaved edits' : 'Synced to server';
   const role = { owner: 'Owner', editor: 'Editor', viewer: 'Viewer' }[server.role];
 
   function close() {
@@ -49,7 +53,7 @@ function StoryEditor() {
         <div className="spacer">
           <h1>{project.name}</h1>
           <span className="small muted" role="status">
-            {role} · {saving ? 'Saving…' : dirty ? 'Unsaved edits' : 'Synced to server'}
+            {role} · {sync}
           </span>
         </div>
         {!viewer && failure && <button onClick={failure.retry}>Retry save</button>}
@@ -57,7 +61,7 @@ function StoryEditor() {
       </div>
       {failure && <p className="error" role="alert">{failure.message}</p>}
       <Timeline />
-      {!viewer && <ClipSettings />}
+      {!timelineLocked(server) && <ClipSettings />}
       {!viewer && <PrivateDrafts key={server.id} />}
     </>
   );

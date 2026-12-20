@@ -1,9 +1,21 @@
 import { create } from 'zustand';
 import { newId } from '../lib/id';
+import type { Take } from '../api/privateTakes';
 import type { Project, Clip, TrackType } from '../types/timeline';
 
 /** What a new clip knows of where its audio came from. */
 export type ClipSource = Pick<Clip, 'audioId' | 'label'>;
+
+export type Placement = {
+  take: Take;
+  phase: 'pending' | 'retry' | 'done' | 'changed' | 'denied' | 'failed';
+};
+
+export function timelineLocked(server: ProjectState['server']) {
+  const phase = server?.placement?.phase;
+  return server?.role === 'viewer' || phase === 'pending' || phase === 'retry' ||
+    phase === 'changed' || phase === 'denied';
+}
 
 export interface ProjectState {
   project: Project;
@@ -15,6 +27,7 @@ export interface ProjectState {
     revision: number;
     etag: string;
     clean: Project;
+    placement?: Placement;
   };
   saving?: boolean;
   saveError?: { message: string; retry: () => void };
@@ -44,7 +57,7 @@ const useProjectStore = create<ProjectState>((set, get) => ({
   playing: false,
   addClip: (trackId, blobId, duration, source = {}) =>
     set(state => {
-      if (state.server?.role === 'viewer') return state;
+      if (timelineLocked(state.server)) return state;
       const clipsForTrack = state.project.clips.filter(c => c.trackId === trackId);
       const start = clipsForTrack.reduce((acc, c) => Math.max(acc, c.start + c.duration), 0);
       const clip: Clip = {
@@ -74,7 +87,7 @@ const useProjectStore = create<ProjectState>((set, get) => ({
       const { project, server } = state;
       const clip = project.clips.find(c => c.id === id);
       // A clamped trim or a drag back to its origin must not create a revision.
-      if (server?.role === 'viewer' || !clip ||
+      if (timelineLocked(server) || !clip ||
         Object.entries(partial).every(([key, value]) => clip[key as keyof Clip] === value)) return state;
       return { project: { ...project, clips: project.clips.map(c => c === clip ? { ...c, ...partial } : c) } };
     }),

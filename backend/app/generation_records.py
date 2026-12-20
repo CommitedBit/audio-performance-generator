@@ -140,7 +140,7 @@ def fail(job: Job, at: float) -> bool:
         ).rowcount == 1
 
 
-def finish(job: Job, source: str, meta: dict, at: float) -> bool:
+def finish(job: Job, source: str, meta: dict, at: float, *, prompt: str | None = None) -> bool:
     with _worker(job) as (db, key):
         row = db.execute(
             f"SELECT * FROM generation_jobs WHERE {_TARGET} AND status='running'", key,
@@ -159,6 +159,10 @@ def finish(job: Job, source: str, meta: dict, at: float) -> bool:
             raise roles.ConflictError
         media = records.register_media(db, row["account_id"], "audio", source)
         db.execute("INSERT INTO private_takes VALUES (?, ?)", (media, row["project_id"]))
+        if prompt is not None and db.execute("PRAGMA user_version").fetchone()[0] >= 14:
+            # Only an explicit placement will share this exact prompt. The
+            # requester may already be writing a different draft elsewhere.
+            db.execute("INSERT INTO take_placements (media_id, prompt) VALUES (?, ?)", (media, prompt))
         db.execute(
             "UPDATE generation_jobs SET status='done', finished_at=?, media_id=?, audio_id=?, "
             "duration=?, sample_rate=?, mime=? WHERE id=?",

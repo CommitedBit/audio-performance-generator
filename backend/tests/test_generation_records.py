@@ -160,8 +160,9 @@ def test_failed_final_update_rolls_back_both_media_rows(actors, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(sqlite3, "connect", interrupt)
         with pytest.raises(sqlite3.DatabaseError):
-            jobs.finish(job, "recording", RESULT, at + 1)
+            jobs.finish(job, "recording", RESULT, at + 1, prompt="first version")
     with catalog.connect(actor.path) as db:
+        assert not db.execute("SELECT * FROM take_placements").fetchall()
         assert not db.execute("SELECT * FROM private_takes").fetchall()
         assert not db.execute("SELECT * FROM media").fetchall()
     assert jobs.get(actor, "", job.id).status == JobStatus.RUNNING
@@ -207,6 +208,36 @@ def test_transitions_cannot_borrow_another_request_or_personal_recording(actors)
     with catalog.connect(owner.path) as db:
         assert not db.execute("SELECT * FROM private_takes").fetchall()
     assert jobs.get(owner, "", job.id).status == JobStatus.RUNNING
+
+
+def test_placement_survives_parking_and_never_uses_a_replayed_prompt(actors):
+    actor = actors[1]
+    job, _ = claim(actor)
+    at = job.created_at + 1
+    prompt = "a full line 🎙" * 240
+    assert jobs.start(job, at)
+    assert jobs.finish(job, "line", RESULT, at + 1, prompt=prompt)
+    assert not jobs.finish(job, "replacement", RESULT, at + 2, prompt="newer text")
+    assert prompt not in str(jobs.get(actor, "", job.id).public())
+    with catalog.connect(actor.path) as db:
+        row, = db.execute("SELECT prompt, clip_id FROM take_placements")
+        assert tuple(row) == (prompt, None)
+        db.execute("UPDATE take_placements SET clip_id='placed'")
+    for version in (13, 0, 12, 13):
+        catalog.migrate(actor.path, version)
+    with catalog.connect(actor.path) as db:
+        row, = db.execute("SELECT prompt, clip_id FROM _saved_v14_take_placements")
+        assert tuple(row) == (prompt, "placed")
+    older, _ = claim(actor, str(uuid4()))
+    assert jobs.start(older, at)
+    assert jobs.finish(older, "legacy", RESULT, at + 1, prompt="older")
+    catalog.migrate(actor.path)
+    with catalog.connect(actor.path) as db:
+        row, = db.execute("SELECT m.source_id, p.prompt, p.clip_id FROM take_placements p "
+                          "JOIN media m ON p.media_id=m.id")
+        assert tuple(row) == ("line", prompt, "placed")
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("INSERT INTO take_placements VALUES ('absent', NULL, 'fake')")
 
 
 def test_upgrade_preserves_terminal_receipt_and_private_link(actors):

@@ -5,6 +5,7 @@ import { loadClipAudio } from '../hooks/useIndexedAudio';
 import store from '../store/useProjectStore';
 import {
   copyProject, CopyUnconfirmed, createProject, listProjects, openProject, renameProject, saveProject, downloadedIds,
+  placeTake,
 } from './library';
 
 const actor = { id: 'owner', name: 'Rae', kind: 'full', admin: false };
@@ -609,3 +610,141 @@ it.each([[400, /recordings/], [403, /access/], [412, /changed/]] as const)(
     expect(send).toHaveBeenCalledTimes(2);
   },
 );
+
+const take = { audioId: 'take-7', kind: 'sfx', duration: 3, finishedAt: 1700000000 } as const;
+const takeClip = { id: 'placed', audioId: take.audioId, trackId: 't', label: 'Original words',
+  start: 2.8, offset: 0, duration: 3, sourceDuration: 3, gain: 1, fadeIn: 0, fadeOut: 0 };
+function placed() {
+  return { schemaVersion: 1, project: { ...doc.project,
+    clips: [{ ...doc.project.clips[0] }, { ...takeClip }] } };
+}
+async function prepareTake(role = 'owner') {
+  send.mockResolvedValueOnce(response(doc, role));
+  await openProject(row, signal());
+  send.mockClear();
+  return store.getState().project;
+}
+const place = (visit = signal(), retry = false) => placeTake(row.id, actor.id, take, visit, retry);
+
+it('commits the exact placement once without autosaving, cached audio or resetting the draft visit', async () => {
+  const old = await prepareTake();
+  let finish!: (value: Response) => void;
+  send.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const pending = place();
+  expect(store.getState().server?.placement?.phase).toBe('pending');
+  expect(store.getState().project).toBe(old);
+  store.getState().moveClip('c', 8);
+  store.getState().addClip('t', 'other', 2);
+  expect(store.getState().project).toBe(old);
+  await place();
+  await place(signal(), true);
+  await expect(renameProject(row, 'Other', signal())).rejects.toThrow(/placement/i);
+  expect(send).toHaveBeenCalledOnce();
+  const [url, init] = send.mock.calls[0];
+  expect(url).toBe('/api/v1/projects/harbor-A/takes/take-7/place');
+  expect(init).toMatchObject({ method: 'POST', body: '{}', credentials: 'same-origin', mode: 'same-origin',
+    redirect: 'error', cache: 'no-store' });
+  const headers = new Headers(init?.headers);
+  expect(headers.get('X-Story-Account')).toBe(actor.id);
+  expect(headers.get('X-Story-Project')).toBe(row.id);
+  expect(headers.get('If-Match')).toBe(tag(1));
+  expect(headers.has('X-API-Key')).toBe(false);
+  finish(response(placed(), 'owner', 2));
+  await pending;
+  const { server, project } = store.getState();
+  expect(project.tracks).toBe(old.tracks);
+  expect(project.clips[0]).toBe(old.clips[0]);
+  expect(project.clips[1]).toEqual({ ...takeClip, projectId: row.id, blobId: row.id + ':take-7' });
+  expect(server?.clean).toBe(project);
+  expect(server).toMatchObject({ revision: 2, etag: tag(2), placement: { phase: 'done' } });
+  await place();
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it('retries only an uncertain action with the same take and precondition', async () => {
+  const old = await prepareTake('editor');
+  send.mockRejectedValueOnce(new Error('private path')).mockResolvedValueOnce(response(placed(), 'editor', 2));
+  await place(signal(), true);
+  expect(send).not.toHaveBeenCalled();
+  await place();
+  expect(store.getState().project).toBe(old);
+  expect(store.getState().server?.placement?.phase).toBe('retry');
+  await place();
+  await placeTake(row.id, actor.id, { ...take, audioId: 'other' }, signal(), true);
+  expect(send).toHaveBeenCalledOnce();
+  await place(signal(), true);
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(send.mock.calls[1][0]).toBe(send.mock.calls[0][0]);
+  expect(new Headers(send.mock.calls[1][1]?.headers).get('If-Match')).toBe(tag(1));
+  expect(store.getState().project.clips).toHaveLength(2);
+  expect(store.getState().server?.placement?.phase).toBe('done');
+});
+
+it.each(['viewer', 'dirty', 'saving', 'failed', 'visit', 'project', 'author', 'path', 'track'] as const)(
+  'does not submit placement for %s', async reason => {
+    await prepareTake(reason === 'viewer' ? 'viewer' : 'owner');
+    const visit = new AbortController();
+    if (reason === 'dirty') store.getState().moveClip('c', 5);
+    if (reason === 'saving') store.setState({ saving: true });
+    if (reason === 'failed') store.setState({ saveError: { message: 'retry', retry: vi.fn() } });
+    if (reason === 'visit') visit.abort();
+    const selection = reason === 'path' ? { ...take, audioId: '../other' } :
+      reason === 'track' ? { ...take, kind: 'speech' as const } : take;
+    await placeTake(reason === 'project' ? 'other' : row.id, reason === 'author' ? 'other' : actor.id,
+      selection, visit.signal);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+it.each(['account', 'reopen', 'role', 'abort', 'edit'] as const)(
+  'drops placement after a competing %s during body reading', async action => {
+    const old = await prepareTake();
+    const visit = new AbortController();
+    const reply = response();
+    reply.json = async () => {
+      if (action === 'account') resetAccountScope();
+      if (action === 'reopen') await prepareTake();
+      // A role refresh can replace only the authorization while leaving
+      // the open timeline object untouched.
+      if (action === 'role') store.setState({ server: { ...store.getState().server!, role: 'viewer', placement: undefined } });
+      if (action === 'abort') visit.abort();
+      if (action === 'edit') store.setState({ project: { ...old, name: 'Other' } });
+      return placed();
+    };
+    reply.headers.set('ETag', tag(2));
+    send.mockResolvedValueOnce(reply);
+    await place(visit.signal);
+    expect(store.getState().project.clips).toHaveLength(1);
+    if (action === 'edit') expect(store.getState().project.name).toBe('Other');
+    if (action === 'role') expect(store.getState().server?.role).toBe('viewer');
+    expect(store.getState().server?.placement?.phase).not.toBe('pending');
+  });
+
+it.each([[403, 'denied'], [412, 'changed'], [409, 'changed'], [400, 'failed'], [503, 'retry']] as const)(
+  'keeps placement private and reports HTTP %i', async (code, phase) => {
+    const old = await prepareTake();
+    send.mockResolvedValueOnce(new Response('private path', { status: code }));
+    await place();
+    expect(store.getState().server?.placement?.phase).toBe(phase);
+    expect(store.getState().project).toBe(old);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+it.each(['revision', 'role', 'prior', 'extra', 'wrong', 'start', 'length', 'gain', 'tracks', 'unreadable'] as const)(
+  'rejects an inconsistent placement response for %s', async reason => {
+    const old = await prepareTake();
+    const body = placed();
+    const clips = body.project.clips;
+    if (reason === 'prior') clips[0].start = 1;
+    if (reason === 'extra') clips.push({ ...takeClip, id: 'second' });
+    if (reason === 'wrong') clips[1].audioId = 'other';
+    if (reason === 'start') clips[1].start = 1;
+    if (reason === 'length') clips[1].duration = 2;
+    if (reason === 'gain') clips[1].gain = 2;
+    if (reason === 'tracks') body.project.tracks = [{ ...doc.project.tracks[0], name: 'Changed' }];
+    send.mockResolvedValueOnce(response(reason === 'unreadable' ? {} : body,
+      reason === 'role' ? 'viewer' : 'owner', reason === 'revision' ? 1 : 2));
+    await place();
+    expect(store.getState().project).toBe(old);
+    expect(store.getState().server?.placement?.phase).not.toBe('done');
+    expect(store.getState().server?.revision).toBe(1);
+  });

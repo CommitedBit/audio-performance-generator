@@ -40,6 +40,13 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   timeline references. Recheck access after copying the file. The browser
   verifies the snapshot digest and plays it through `engine/TakePreview.ts`.
   Keep previews out of the timeline cache so each play checks access again.
+- In catalog 14 the worker stores the exact submitted prompt separately
+  from job responses. Only an explicit placement can first publish the
+  recording. `story_documents.place_take` checks the requester and current
+  access even on retry. Keep the marker, recording pin, revision and
+  history in one transaction. A retry must never recreate a removed clip.
+  Preserve the tracks array in the client on acknowledgment because
+  replacing it would retire any private draft being typed.
 
 ## Invariants: don't break these, and know why they exist
 
