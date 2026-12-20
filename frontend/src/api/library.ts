@@ -123,13 +123,13 @@ function parseVersion(etag: string | null) {
   return { etag, revision: Number(match[1]) };
 }
 
-function version(response: Response, status = 200) {
+export function version(response: Response, status = 200) {
   const role = response.headers.get('X-Story-Role');
   if (response.status !== status || (role !== 'owner' && role !== 'editor' && role !== 'viewer')) invalid();
   return { role, ...parseVersion(response.headers.get('ETag')) } as const;
 }
 
-function timeline(data: unknown, expected: string): Timeline {
+export function timeline(data: unknown, expected: string): Timeline {
   if (!record(data) || Object.keys(data).length !== 2 || data.schemaVersion !== 1 || !record(data.project)) invalid();
   const p = data.project;
   if (Object.keys(p).length !== 4 || p.id !== expected || !title(p.name) || !Array.isArray(p.tracks) || !p.tracks.length ||
@@ -277,7 +277,7 @@ export async function renameProject(item: LibraryProject, name: string, signal: 
   return data;
 }
 
-function documentFor(project: Timeline) {
+export function documentFor(project: Timeline) {
   const tracks = project.tracks.map(({ id, name, type }) => ({ id, name, type }));
   const clips = project.clips.map(({ id, trackId, audioId, label, start, offset, duration, sourceDuration,
     gain, fadeIn, fadeOut }) => ({ id, trackId, audioId, label, start, offset, duration, sourceDuration,

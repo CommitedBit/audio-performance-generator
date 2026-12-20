@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.datastructures import MutableHeaders
 from starlette.routing import get_route_path
 
-from . import catalog, grants, records, roles, session_api, sessions, storage, story_audio
+from . import catalog, downloads, grants, records, roles, session_api, sessions, storage, story_audio
 from .auth import api_key_middleware
 from .config import get_settings
 from .session_api import error
@@ -157,7 +157,7 @@ class _Recording(FileResponse):
 
 
 def _verified_audio(
-    attachment: story_audio.Attachment, *, recheck: Callable[[str], Response | None] | None = None,
+    attachment: story_audio.Attachment, *, download: bool = False, recheck: Callable[[str], Response | None] | None = None,
 ) -> Response:
     # FileResponse reopens its path. Serve ranges from the verified bytes even
     # if the source changes after inspection. Keep the owner-only copy private
@@ -179,14 +179,22 @@ def _verified_audio(
             if denied is not None:
                 return denied
         headers = {"ETag": f'"{digest}"'}
-        if attachment.pin:
+        if attachment.pin or download:
             headers["X-Story-Audio-SHA256"] = digest
         response = _Recording(snapshot.name, media_type=mime, headers=headers)
         response.cleanup = cleanup.pop_all()
         return response
 
 
-def _audio(db: sqlite3.Connection, actor: Actor, source: str) -> Response | story_audio.Attachment:
+def _audio(
+    db: sqlite3.Connection, actor: Actor, source: str, download: list[str] | None = None,
+) -> Response | story_audio.Attachment:
+    if download:
+        if not actor.project_id:
+            raise PermissionError
+        downloads.require(db, actor.account_id, actor.project_id)
+        if not downloads.current(db, actor.project_id, download):
+            return error(412, "Project changed")
     args = (source, actor.account_id)
     if actor.project_id is None:
         row = db.execute(
@@ -209,6 +217,9 @@ def _audio(db: sqlite3.Connection, actor: Actor, source: str) -> Response | stor
                 return error(422, "recording damaged")
             if saved is not None:
                 return saved
+        if download:
+            # A personal take can be playable but absent from this timeline.
+            return error(404, "unknown audio id")
         # Legacy metadata includes private prompts and is not a trusted MIME source.
         for suffix, mime in ((".wav", "audio/wav"), (".mp3", "audio/mpeg")):
             path = get_settings().audio_dir / (source + suffix)
@@ -343,7 +354,8 @@ def _job_visible(actor: Actor, digest: bytes) -> bool:
 
 def _check(request: Request, path: Path, internal: bool) -> tuple[Actor, bytes] | Response | None:
     route = get_route_path(request.scope)
-    with catalog.connect(path) as db:
+    download = request.headers.getlist("x-story-download")
+    with catalog.connect(path, read_only=bool(download)) as db:
         _require_schema(db)
         if internal:
             relay = _redeem(db, request, path)
@@ -355,6 +367,8 @@ def _check(request: Request, path: Path, internal: bool) -> tuple[Actor, bytes] 
             identity = sessions.current_in(db, cookie)
             if not identity or request.headers.getlist("x-story-account") not in ([], [identity["id"]]):
                 return error(401, "Sign in required")
+            if download and not request.headers.getlist("x-story-account"):
+                return error(401, "Sign in required")
             scope = request.headers.getlist("x-story-project")
             if len(scope) > 1:
                 return error(403, "Invalid project")
@@ -363,7 +377,12 @@ def _check(request: Request, path: Path, internal: bool) -> tuple[Actor, bytes] 
         # Return denials inside the transaction so a consumed relay stays
         # spent even when the requester just lost their membership.
         try:
-            result = _access(db, actor, route, request.method)
+            if download:
+                if request.query_params or "range" in request.headers:
+                    return error(400, "Expected a complete download")
+                result = _audio(db, actor, route.removeprefix("/v1/audio/"), download)
+            else:
+                result = _access(db, actor, route, request.method)
         except PermissionError:
             return error(403, "Access denied")
 
@@ -378,14 +397,17 @@ def _check(request: Request, path: Path, internal: bool) -> tuple[Actor, bytes] 
             if not _active(current, actor, digest):
                 return error(401, "Sign in required")
             try:
-                if _audio(current, actor, result.source) != result:
+                latest = _audio(current, actor, result.source, download)
+                if download and isinstance(latest, Response):
+                    return latest
+                if latest != result:
                     return error(404, "unknown audio id")
             except PermissionError:
                 return error(403, "Access denied")
         return None
 
     # Never hold a catalog transaction while copying a large recording.
-    return _verified_audio(result, recheck=recheck)
+    return _verified_audio(result, download=bool(download), recheck=recheck)
 
 
 def _access(
@@ -414,6 +436,10 @@ async def middleware(request: Request, call_next, *, upstream: bool) -> Response
     internal = upstream and route.startswith(_PREFIX + "/")
     if internal:
         route = route.removeprefix(_PREFIX)
+    if "x-story-download" in request.headers and (
+        internal or not _enabled() or request.method != "GET" or not route.startswith("/v1/audio/")
+    ):
+        return error(403, "Download unavailable")
     if not _enabled() or not _MEDIA.match(route) or request.method == "OPTIONS":
         return await api_key_middleware(request, call_next)
     path = session_api.configured_catalog() if internal else session_api.configuration(request)

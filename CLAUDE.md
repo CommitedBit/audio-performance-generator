@@ -46,6 +46,15 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   calls and user media on the network. A failed initial check in a controlled
   tab can show an empty timeline. A failure during editing must still hide
   private work. Check the active worker before reporting availability.
+- `backend/app/downloads.py` checks the current session, project role
+  and individual offline permission before and after measuring sources.
+  Keep file reads outside SQLite transactions. `X-Story-Download` on a
+  full audio GET binds it to that timeline ETag. Check the grant again
+  before delivery. Ordinary playback keeps its existing permissions.
+  `frontend/src/api/downloads.ts` rechecks the manifest after transfer
+  and writes one IndexedDB record keyed by account and project. Keep
+  the private package separate from the editor cache and the readiness
+  receipts. Never publish readiness based on a successful write alone.
 - `frontend/src/api/projectJobs.ts` watches a single account's project
   request. Abort retires the watcher. Only the explicit cancel action can
   send DELETE. An uncertain POST or DELETE must never trigger an automatic
