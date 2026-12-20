@@ -160,7 +160,50 @@ def _contents(folder: Path, expected: set[str]) -> None:
         raise ValueError
 
 
-def _review_copy(target: Path, stage: Path) -> None:
+def _check_receipt(receipt: dict) -> None:
+    fields = {"status", "sha256", "files", "snapshotAt", "manifest", "heldSha256"}
+    if (type(receipt["files"]) is not int or type(receipt["snapshotAt"]) is not int
+            or not _DIGEST.fullmatch(receipt["sha256"])):
+        raise ValueError
+    if receipt["status"] == "restricted":
+        fields.update(("lossAt", "gapMs", "evidenceAt", "uncheckedMs", "reviewRequired", "blockedLogins", "removed"))
+        start, end, later = receipt["snapshotAt"], receipt["lossAt"], receipt["evidenceAt"]
+        counts = receipt["removed"]
+        if (receipt["reviewRequired"] is not True
+                or any(type(receipt[k]) is not int for k in ("lossAt", "gapMs", "uncheckedMs", "blockedLogins"))
+                or receipt["blockedLogins"] < 1 or end < start or receipt["gapMs"] != end - start
+                or (later is not None and (type(later) is not int or not start < later <= end))
+                or receipt["uncheckedMs"] != end - (start if later is None else later)
+                or counts.keys() != {"deletedProjects", "newTombstones", "suspendedProjects", "memberships",
+                                     "editorGrants", "voiceGrants", "mixes", "uncertainProjects"}
+                or any(type(value) is not int or value < 0 for value in counts.values())):
+            raise ValueError
+    elif receipt["status"] != "isolated":
+        raise ValueError
+    if receipt.keys() != fields:
+        raise ValueError
+
+
+def _check_restrictions(path: Path, report: dict) -> None:
+    # A restricted receipt describes a specific derived catalog. Check the
+    # surviving counts even if an operator copied a report from another run.
+    removed = report["removed"]
+    with catalog.connect(path, read_only=True) as db:
+        projects = db.execute("SELECT count(*) FROM projects").fetchone()[0]
+        if (db.execute("SELECT 1 FROM devices").fetchone()
+                or db.execute("SELECT count(*) FROM credentials").fetchone()[0] != report["blockedLogins"]
+                or removed["uncertainProjects"] > projects
+                or removed["deletedProjects"] > removed["newTombstones"]
+                or removed["newTombstones"] > db.execute("SELECT count(*) FROM deleted_projects").fetchone()[0]):
+            raise ValueError
+        if report["evidenceAt"] is None and (
+            removed["uncertainProjects"] != projects or removed["newTombstones"] or removed["suspendedProjects"]
+            or db.execute("SELECT 1 FROM memberships UNION ALL SELECT 1 FROM approved_mixes LIMIT 1").fetchone()
+        ):
+            raise ValueError
+
+
+def _review_copy(target: Path, stage: Path) -> dict:
     _contents(target, {"private", "data", "recovery.json"})
     _contents(target / "private", {"catalog.sqlite3"})
     _contents(target / "data", {"audio", "voices"})
@@ -168,14 +211,12 @@ def _review_copy(target: Path, stage: Path) -> None:
     info = legacy_inventory._inspect(marker, None)
     with legacy_inventory._open(marker, file=info) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
         receipt = json.load(stream, object_pairs_hook=legacy_inventory._unique)
-    if (receipt.pop("receiptSha256") != _checksum(receipt)
-            or receipt.keys() != {"status", "sha256", "files", "snapshotAt", "manifest", "heldSha256"}
-            or type(receipt["files"]) is not int or type(receipt["snapshotAt"]) is not int):
+    if receipt.pop("receiptSha256") != _checksum(receipt):
         raise ValueError
+    _check_receipt(receipt)
     manifest = receipt["manifest"]
     files = manifest["files"]
-    if (receipt["status"] != "isolated" or receipt["snapshotAt"] != manifest["snapshotAt"]
-            or receipt["files"] != len(files) or not _DIGEST.fullmatch(receipt["sha256"])):
+    if receipt["snapshotAt"] != manifest["snapshotAt"] or receipt["files"] != len(files):
         raise ValueError
     for name in ("private", "data", "data/audio", "data/voices"):
         (stage / name).mkdir(mode=0o700)
@@ -206,6 +247,9 @@ def _review_copy(target: Path, stage: Path) -> None:
     record = next(item for item in files if item["path"] == "catalog.sqlite3")
     record["sha256"] = active
     restore_checks.verify(stage, manifest)
+    if receipt["status"] == "restricted":
+        _check_restrictions(stage / _DB, receipt)
+    return receipt
 
 
 @contextmanager

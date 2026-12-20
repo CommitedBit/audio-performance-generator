@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Administrators can reapply later deletions, revoked access and withdrawn
+  mixes to a separate recovery copy. Old clients stay blocked and the
+  report shows how much work could be missing.
 - Administrators can restore an encrypted backup into a fresh private
   directory for isolated review. Incomplete or inconsistent snapshots
   fail verification. Restored access stays suspended.
