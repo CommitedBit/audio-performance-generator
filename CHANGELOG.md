@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- On servers with accounts, the packaged editor can reopen to an empty
+  timeline without a connection. Projects shows when setup succeeds and
+  lets you retry. Opening a saved story still needs a connection.
 - When Editors add takes together, both appear in commit order at the
   end of each track. Existing overlaps stay where the Editors put them.
 - Editors can trim opposite ends of a line together when both cuts fit.
