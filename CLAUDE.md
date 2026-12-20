@@ -208,6 +208,13 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   second tab on the same account. Those gaps must still be checked for
   conflicts with the next gesture in the queue, including edits that
   changed a value and changed it back.
+- Catalog 19 keeps project state separate from document revisions.
+  Archive preserves normal use. Trash denies all normal project access,
+  including invitations and the Owner's timeline, until the Owner restores
+  it. Use the same restriction for a parked lifecycle table. Expose the
+  Trash row only in the Owner's library for recovery. Keep the state
+  counter after recovery so an old request cannot move the project again.
+  A sample owner must still be able to revoke existing consent in Trash.
 - In catalog 18, a permanent name protects one exact saved revision.
   Keep the original supersession time when removing a name. Expiry
   removes only the automatic snapshot and its own recording links.

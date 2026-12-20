@@ -547,6 +547,15 @@ Reapplying eighteen recovers parked names. Downgrading cannot bring back
 expired versions. For older binaries, use a separate matching pre-upgrade
 backup and reconcile subsequent edits and permission changes before reuse.
 
+Version nineteen records Archive and Trash transitions. Stop writers and
+back up the catalog and media together. Test `catalog.migrate(path)` on a
+copy, then update gateway, workers and editor together. Existing stories
+start active. With these binaries, `catalog.migrate(path, target=18)`
+parks project states. Trash stays suspended and changes to project state
+stop until you reapply nineteen. Older binaries reject this parked catalog.
+To use older binaries, restore a matching backup in isolation and
+reconcile suspensions, edits and permissions before enabling access.
+
 Downgrading to eight parks the history. The current gateway can still
 open documents but refuses full saves and track renames on saved stories
 until version nine is active again. Downgrading to seven also parks
@@ -1058,6 +1067,47 @@ a timeline returns its current role in `X-Story-Role`. Owners rename with
 `If-Match` if updating an open copy. This also catches track changes
 before the first full save. A stale tag returns 412 and a changed title
 or revision returns 409. A successful rename returns a fresh row and tag.
+
+### Archive or recover a project
+
+On the **Projects** page, the Owner can choose **Archive** to move a
+story into **Archived**. Editors and Viewers can still work within their
+roles. Listeners can still play the approved mix from **Archived**.
+Choose **Unarchive** to put the project back in **Owned** and **Shared**.
+
+Choose **Move to Trash** and confirm to suspend sharing. The project
+leaves everyone else's library. Only the Owner sees it in **Trash**,
+where **Restore** returns it to **Owned**, even if it was archived before.
+Trash never empties automatically. Restoration resumes sharing according
+to the saved permissions. Invites that have not expired can be accepted
+again. A voice sample owner can withdraw a grant during suspension.
+Restoring the story does not reinstate that grant.
+
+Trash keeps recordings, private drafts, finished takes, named versions
+and the approved Listener mix. Unapproved mix previews are discarded.
+The 30-day deadline for unnamed versions still applies. A job accepted
+before the move may finish privately. Its creator can review it again
+after recovery. Independent copies stay available throughout.
+
+Keep the browser online for these actions. If a reply is lost, refresh
+the list before trying again. Previously downloaded audio cannot be
+recalled. Disconnected Editors can work until they learn of the change
+or their seven-day permission check expires. Keep local edits on the
+device until reconnecting and checking the restored project.
+
+The library sends `X-Story-Lifecycle: 1` when state changes are available
+and `0` when parked. A story with no state fields is active at version
+zero. After its first change, the library includes `state` (`active`,
+`archived` or `trash`) and integer `stateVersion`. The ordinary project
+list omits Trash for everyone. Only the Owner’s library includes it.
+
+Send `POST /v1/projects/{id}/lifecycle` with the signed-in Owner’s
+session, configured HTTPS origin, `X-Story-Account`, `X-Story-Project`
+and two JSON strings. Use `action` of `archive`, `unarchive`, `trash`
+or `restore` and the listed counter in `stateVersion`. A 200 reply
+contains `id`, `state` and the next numeric `stateVersion`. A stale
+counter or incompatible transition returns 409. This counter advances
+independently of timeline edits, even when returning to the active list.
 
 ### Make an independent copy
 

@@ -1,5 +1,5 @@
 import { accountRequest, currentSession, type Project } from './accounts';
-import { accountSignal, beginLibraryCheck, currentLibraryCheck, inspectionSignal, pausePlayback } from './accountScope';
+import { accountSignal, beginLibraryCheck, currentLibraryCheck, inspectionSignal, lockDownloads, pausePlayback } from './accountScope';
 import { retireWithdrawn } from './offlineLibrary';
 import { newId } from '../lib/id';
 import { RecordingError } from '../engine/ClipAudioError';
@@ -11,7 +11,11 @@ import type { Take } from './privateTakes';
 import { draftEditNumber, hasPendingDrafts } from '../store/useDrafts';
 import type { Project as Timeline, Track, Clip } from '../types/timeline';
 
+type State = 'active' | 'archived' | 'trash';
+export type LifecycleAction = 'archive' | 'unarchive' | 'trash' | 'restore';
+export type ProjectList = LibraryProject[] & { lifecycle?: boolean };
 export type LibraryProject = Project & {
+  state?: State; stateVersion?: number;
   updatedAt: number | null; revision: number | null; canCopy?: boolean; canDownload?: boolean;
 };
 type RecordValue = Record<string, unknown>;
@@ -36,7 +40,12 @@ function project(value: unknown): value is Project {
 function row(value: unknown): value is LibraryProject {
   if (!record(value) || (value.canCopy !== undefined && typeof value.canCopy !== 'boolean')) return false;
   if (value.canDownload !== undefined && typeof value.canDownload !== 'boolean') return false;
-  const { revision, updatedAt } = value;
+  const { revision, updatedAt, state, stateVersion } = value;
+  if (state !== undefined || stateVersion !== undefined) {
+    if ((state !== 'active' && state !== 'archived' && state !== 'trash') ||
+      (state === 'trash' && value.role !== 'owner') || !Number.isSafeInteger(stateVersion) ||
+      Number(stateVersion) < 1) return false;
+  }
   if (!project(value)) return false;
   if (value.role === 'listener') return revision === null && updatedAt === null;
   return Number.isSafeInteger(revision) && Number(revision) >= 0 &&
@@ -84,15 +93,18 @@ async function request(
 // An Editor may finish uploading after losing download permission.
 // Only a separate grant on the same checked row may extend offline use.
 type Confirmation = {
+  state?: State; stateVersion?: number; lifecycle: boolean;
   accountId: string; projectId: string; revision: number | null; checkedAt: number | undefined; scope: AbortSignal;
   role: LibraryProject['role']; canDownload?: boolean; shared: boolean;
 };
 let confirmations = new WeakMap<LibraryProject, Confirmation>();
 let listing = new AbortController();
+let checkOwner = false;
 
 function currentRow(item: LibraryProject, accountId: string) {
   const proof = confirmations.get(item);
   if (proof && !proof.scope.aborted && proof.accountId === accountId && proof.canDownload === item.canDownload &&
+      proof.state === item.state && proof.stateVersion === item.stateVersion &&
       proof.role === item.role && proof.projectId === item.id && proof.revision === item.revision &&
       (!proof.shared || currentLibraryCheck())) return proof;
 }
@@ -100,19 +112,25 @@ function currentRow(item: LibraryProject, accountId: string) {
 // A previously verified receipt can keep its original deadline. Only
 // the latest library can put an Editor's story back in the directory.
 export function downloadListing(items: LibraryProject[], accountId: string) {
-  if (items.some(item => item.role === 'editor' && item.canDownload && !currentRow(item, accountId))) return;
+  // Once the catalog tracks Trash, even an Owner's stale inspection
+  // could put a suspended project back into the offline directory.
+  for (const item of items) {
+    if (item.state === 'trash') return;
+    const proofRequired = item.role === 'owner' ? checkOwner : item.role === 'editor' && item.canDownload;
+    if (proofRequired && !currentRow(item, accountId)) return;
+  }
   return listing.signal;
 }
 
 export function editCheck(item: LibraryProject, accountId: string) {
-  return currentRow(item, accountId)?.checkedAt;
+  if (item.state !== 'trash') return currentRow(item, accountId)?.checkedAt;
 }
 
 export function offlineCheck(item: LibraryProject, accountId: string) {
   if (item.role === 'owner' || item.canDownload === true) return editCheck(item, accountId);
 }
 
-export async function listProjects(signal: AbortSignal): Promise<LibraryProject[]> {
+export async function listProjects(signal: AbortSignal): Promise<ProjectList> {
   signal.throwIfAborted();
   const access = inspectionSignal();
   // Cancel even an inspection already waiting for IndexedDB to commit.
@@ -128,23 +146,36 @@ export async function listProjects(signal: AbortSignal): Promise<LibraryProject[
   if (response.status !== 200 || headers.has('Content-Range') || (accountId !== null && accountId !== actor.id) ||
     !record(data) || !Array.isArray(data.projects) || !data.projects.every(row) ||
     new Set(data.projects.map(item => item.id)).size !== data.projects.length) invalid();
+  const mode = headers.get('X-Story-Lifecycle');
+  if (mode !== null && mode !== '0' && mode !== '1') invalid();
+  if (mode === null && data.projects.some(item => item.state !== undefined)) invalid();
+  if (mode !== null) {
+    if (accountId !== actor.id || !headers.get('Cache-Control')?.split(',').some(s => s.trim().toLowerCase() === 'no-store')) {
+      invalid();
+    }
+    checkOwner = true;
+  }
   const lifetime = AbortSignal.any([scope, access]);
   const raw = headers.get('X-Story-Checked-At') ?? '';
   const checkedAt = accountId === actor.id && /^[1-9]\d{0,15}$/.test(raw) && Number(raw) <= Date.now() &&
     headers.get('Cache-Control')?.split(',').some(s => s.trim().toLowerCase() === 'no-store') ? Number(raw) : undefined;
   for (const item of data.projects) {
     if (item.role === 'owner' || item.role === 'editor') {
-      visit.set(item, { accountId: actor.id, projectId: item.id, revision: item.revision, role: item.role,
+      visit.set(item, { state: item.state, stateVersion: item.stateVersion, lifecycle: mode === '1',
+        accountId: actor.id, projectId: item.id, revision: item.revision, role: item.role,
         canDownload: item.canDownload, shared, checkedAt, scope: lifetime });
     }
   }
   // A newer check may fail. Even a superseded response can tell this
   // account to retire an existing download, but it cannot restore one.
-  await retireWithdrawn(actor.id, data.projects, scope);
+  await retireWithdrawn(actor.id, data.projects.filter(item => item.state !== 'trash'), scope);
   scope.throwIfAborted();
   signal.throwIfAborted();
   if (visit !== confirmations || (shared && !currentLibraryCheck())) changed();
-  return data.projects;
+  const projects: ProjectList = data.projects;
+  for (const item of projects) if (item.state === 'trash') stopTrashedProject(actor.id, item.id);
+  if (mode !== null) projects.lifecycle = mode === '1';
+  return projects;
 }
 
 export async function createProject(name: string, signal: AbortSignal): Promise<Project> {
@@ -208,7 +239,7 @@ export function hasLocalEdits() {
 }
 
 export async function openProject(item: LibraryProject, signal: AbortSignal): Promise<boolean> {
-  if (!id(item.id) || item.role === 'listener') throw new Error('Timeline access is required.');
+  if (!id(item.id) || item.state === 'trash' || item.role === 'listener') throw new Error('Timeline access is required.');
   const previous = store.getState();
   if (previous.saving && previous.server?.id === item.id) {
     throw new Error('Wait for the save to finish before reopening this project.');
@@ -277,7 +308,7 @@ export async function waitForProject(
 }
 
 export async function renameProject(item: LibraryProject, name: string, signal: AbortSignal) {
-  if (!id(item.id) || item.role !== 'owner' || !title(name) || item.revision === null) {
+  if (!id(item.id) || item.state === 'trash' || item.role !== 'owner' || !title(name) || item.revision === null) {
     throw new Error('An Owner and title are required.');
   }
   const { server: opened, saving, saveError } = store.getState();
@@ -330,7 +361,7 @@ export class CopyUnconfirmed extends Error {
 
 function checkCopySource(item: LibraryProject, etag?: string) {
   const actor = account();
-  if (actor.kind !== 'full' || !row(item) ||
+  if (actor.kind !== 'full' || !row(item) || item.state === 'trash' ||
     (item.role !== 'owner' && !(item.role === 'editor' && item.canCopy === true))) {
     throw new Error('Check your access to this project.');
   }
@@ -748,4 +779,49 @@ export async function projectAudio(projectId: string, audioId: string, signal?: 
     throw new RecordingError('access');
   }
   return blob;
+}
+
+// An open editor can outlive the library visit. Stop it on the confirmed
+// transition even if the subsequent refresh never returns.
+function stopTrashedProject(accountId: string, id: string) {
+  const { server } = store.getState();
+  if (server?.accountId !== accountId || server.id !== id || server.liveStopped) return;
+  pausePlayback();
+  if (store.getState().server === server) {
+    store.setState({ server: { ...server, liveStopped: 'denied' }, playing: false, gesture: undefined });
+  }
+}
+
+export async function changeLifecycle(item: LibraryProject, action: LifecycleAction, signal: AbortSignal) {
+  const actor = account();
+  const previous = item.stateVersion ?? 0;
+  const before = item.state ?? 'active';
+  const allowed = action === 'trash' ? before !== 'trash' :
+    action === 'restore' ? before === 'trash' : action === 'archive' ? before === 'active' : before === 'archived';
+  if (!allowed || actor.kind !== 'full' || item.role !== 'owner' || !currentRow(item, actor.id)?.lifecycle) changed();
+  const state: State = action === 'archive' ? 'archived' : action === 'trash' ? 'trash' : 'active';
+  const scope = accountSignal();
+  signal.throwIfAborted();
+  if (action === 'trash') {
+    // A lost reply can still mean the change committed. Retire readiness,
+    // never the packages or the device's pending edits, before sending.
+    beginLibraryCheck(newId());
+    lockDownloads();
+  }
+  const uncertain = () => new Error('Project change unconfirmed. Refresh Projects and check before trying again.');
+  const response = await accountRequest(`projects/${item.id}/lifecycle`, 'POST',
+    JSON.stringify({ action, stateVersion: String(previous) }), signal, actor.id, { projectId: item.id })
+    .catch(() => { throw uncertain(); });
+  if (response.status === 409) changed();
+  if (response.status === 401 || response.status === 403) throw new Error('Check your access to this project.');
+  if (response.status !== 200 || response.headers.get('X-Story-Lifecycle') !== '1' ||
+    response.headers.has('Content-Range') ||
+    !response.headers.get('Cache-Control')?.split(',').some(s => s.trim().toLowerCase() === 'no-store')) throw uncertain();
+  const result: unknown = await response.json().catch(() => { throw uncertain(); });
+  scope.throwIfAborted();
+  signal.throwIfAborted();
+  if (!record(result) || result.id !== item.id || result.state !== state ||
+    result.stateVersion !== previous + 1) throw uncertain();
+  if (state === 'trash') stopTrashedProject(actor.id, item.id);
+  return { state, stateVersion: previous + 1 };
 }

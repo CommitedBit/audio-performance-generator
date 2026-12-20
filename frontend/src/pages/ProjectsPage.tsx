@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { currentSession, projectLabels, type Session } from '../api/accounts';
-import { inspectionSignal } from '../api/accountScope';
+import { accountSignal, inspectionSignal } from '../api/accountScope';
 import { syncOffline, type OfflineChoice, type Selection, type SyncResult } from '../api/offlineSync';
 import { DownloadError, downloadProject, inspectDownloads } from '../api/downloads';
 import { hasPendingDrafts } from '../store/useDrafts';
@@ -10,6 +10,7 @@ import EditorAvailability from '../components/EditorAvailability';
 import OfflineDeadline from '../components/OfflineDeadline';
 import { editorWindow } from '../api/offlineLibrary';
 import {
+  changeLifecycle, type LifecycleAction, type ProjectList,
   CopyUnconfirmed, copyProject, createProject, listProjects, openProject, renameProject, type LibraryProject,
 } from '../api/library';
 import useProjectStore, { type ProjectState } from '../store/useProjectStore';
@@ -26,8 +27,11 @@ function statusOf(check: ReturnType<Checks['get']>) {
   return typeof check === 'object' ? 'verified' : check;
 }
 type Editing = { action: 'create' } | { action: 'rename' | 'copy'; row: LibraryProject };
-const tabs = ['Owned', 'Shared', 'Downloaded'] as const;
-type Tab = typeof tabs[number];
+type Tab = 'Owned' | 'Shared' | 'Downloaded' | 'Archived' | 'Trash';
+const changes = {
+  archive: 'Project archived.', unarchive: 'Project returned to Owned.',
+  trash: 'Project moved to Trash.', restore: 'Project restored to Owned.',
+};
 const roles = { owner: 'Owner', editor: 'Editor', viewer: 'Viewer', listener: 'Listener' };
 const controls = {
   create: { label: 'Project title', submit: 'Create project', description: undefined },
@@ -66,11 +70,13 @@ function pendingTimeline({ server, project, saving, saveError }: ProjectState, a
 }
 
 function sourceTab(row: LibraryProject) {
+  if (row.state === 'trash') return 'Trash';
+  if (row.state === 'archived') return 'Archived';
   return row.role === 'owner' ? 'Owned' : 'Shared';
 }
 
 function eligible(row: LibraryProject, stopped?: string) {
-  return row.id !== stopped && (row.role === 'owner' || (row.role === 'editor' && row.canDownload === true));
+  return row.state !== 'trash' && row.id !== stopped && (row.role === 'owner' || (row.role === 'editor' && row.canDownload === true));
 }
 
 function PositionComparison({ choice, busy, select }: {
@@ -145,7 +151,12 @@ function Library({ account }: { account: Account }) {
   const saving = useProjectStore(s => s.saving);
   const project = useProjectStore(s => s.project);
   const pending = useProjectStore(s => pendingTimeline(s, account.id));
-  const [rows, setRows] = useState<LibraryProject[]>();
+  const [rows, setRows] = useState<ProjectList>();
+  const tabs: Tab[] = ['Owned', 'Shared', 'Downloaded'];
+  if (rows?.lifecycle !== undefined) {
+    tabs.push('Archived');
+    if (account.kind === 'full') tabs.push('Trash');
+  }
   const [tab, setTab] = useState<Tab>(account.kind === 'full' ? 'Owned' : 'Shared');
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState('recent');
@@ -205,9 +216,10 @@ function Library({ account }: { account: Account }) {
     setError(reason instanceof Error ? reason.message : 'Could not check projects. Please refresh.');
   }
 
-  const load = useCallback(async (items: LibraryProject[], signal: AbortSignal, click?: Selection) => {
+  const load = useCallback(async (items: ProjectList, signal: AbortSignal, click?: Selection) => {
     if (signal.aborted) return;
-    const results = await syncOffline(items, account.id, signal, id => editorBusy(account.id, id),
+    const available = items.filter(row => row.state !== 'trash');
+    const results = await syncOffline(available, account.id, signal, id => editorBusy(account.id, id),
       () => { if (!signal.aborted) setProgress('Syncing offline changes…'); }, ...click ? [click] as const : []);
     if (signal.aborted) return;
     // Even a lost response may have changed the revision or our access.
@@ -218,7 +230,7 @@ function Library({ account }: { account: Account }) {
       if (signal.aborted) return;
     }
     if (click && results.get(click.projectId)?.choice &&
-        items.some(row => row.id === click.projectId && (row.role === 'owner' || row.role === 'editor'))) {
+        items.some(row => row.state !== 'trash' && row.id === click.projectId && (row.role === 'owner' || row.role === 'editor'))) {
       setNotice('The project changed. Review both positions again.');
     }
     setReports(previous => {
@@ -230,13 +242,19 @@ function Library({ account }: { account: Account }) {
       for (const [id, report] of results) next.set(id, report);
       return next;
     });
+    if (items.lifecycle === undefined) setTab(current => current === 'Archived' || current === 'Trash' ?
+      (account.kind === 'full' ? 'Owned' : 'Shared') : current);
     setRows(items);
     checkDownloads(items);
-  }, [account.id, checkDownloads]);
+    return items;
+  }, [account.id, account.kind, checkDownloads]);
 
   useEffect(() => {
     const controller = new AbortController();
     scope.current = controller;
+    const session = accountSignal();
+    const end = () => { controller.abort(); inspection.current?.abort(); setRows(undefined); setEditing(undefined); };
+    session.addEventListener('abort', end);
     const { signal } = controller;
     authorization.current = inspectionSignal();
     listProjects(signal)
@@ -244,6 +262,7 @@ function Library({ account }: { account: Account }) {
       .catch(reason => { if (!signal.aborted) failure(reason); })
       .finally(() => { if (!signal.aborted) setProgress(''); });
     return () => {
+      session.removeEventListener('abort', end);
       controller.abort();
       inspection.current?.abort();
     };
@@ -306,7 +325,36 @@ function Library({ account }: { account: Account }) {
     inspection.current?.abort();
     setRows(undefined);
     authorization.current = inspectionSignal();
-    await load(await listProjects(signal), signal);
+    return load(await listProjects(signal), signal);
+  }
+
+  function change(row: LibraryProject, action: LifecycleAction) {
+    if (running.current || !rows?.lifecycle || row.role !== 'owner' || account.kind !== 'full') return;
+    if (action === 'trash') {
+      const blocked = () => {
+        if (!editorBusy(account.id, row.id)) return false;
+        setNotice('');
+        setError('Finish or close pending edits in Editor before moving this project to Trash.');
+        return true;
+      };
+      if (blocked() || !window.confirm('Move ' + label(row) + ' to Trash? This suspends shared access. ' +
+        'Recordings and named versions are kept. Trash never empties automatically.') || blocked()) return;
+    }
+    void run(async signal => {
+      inspection.current?.abort();
+      const changed = await changeLifecycle(row, action, signal);
+      if (signal.aborted) return;
+      const latest = await refresh(signal);
+      if (signal.aborted || !latest) return;
+      const found = latest.find(item => item.id === row.id && item.role === 'owner');
+      if (!found || found.stateVersion !== changed.stateVersion || found.state !== changed.state) {
+        setNotice('Project changed again. Check the latest listing.');
+        return;
+      }
+      setSearch('');
+      setTab(sourceTab(found));
+      setNotice(changes[action]);
+    }, 'Updating project…');
   }
 
   function selectPosition(click: Selection) {
@@ -379,7 +427,9 @@ function Library({ account }: { account: Account }) {
       } else if (editing.action === 'copy') {
         const created = await copyProject(editing.row, title, signal);
         if (signal.aborted) return;
-        setRows(prev => prev && [created, ...prev]);
+        if (rows?.lifecycle !== undefined) await refresh(signal);
+        else setRows(prev => prev && [created, ...prev]);
+        if (signal.aborted) return;
         setTab('Owned');
         setSearch('');
         setEditing(undefined);
@@ -387,9 +437,13 @@ function Library({ account }: { account: Account }) {
       } else {
         const updated = await renameProject(editing.row, title, signal);
         if (signal.aborted || !rows) return;
-        const next = rows.map(p => p.id === updated.id ? updated : p);
-        setRows(next);
-        checkDownloads(next);
+        if (rows.lifecycle !== undefined) await refresh(signal);
+        else {
+          const next = rows.map(p => p.id === updated.id ? updated : p);
+          setRows(next);
+          checkDownloads(next);
+        }
+        if (signal.aborted) return;
         setEditing(undefined);
         setNotice('Project renamed.');
       }
@@ -460,7 +514,7 @@ function Library({ account }: { account: Account }) {
           <span className="muted">Signed in as {account.name}</span>
         </div>
         <div className="projects-actions">
-          <button disabled={busy} aria-label="Refresh projects" onClick={() => run(refresh)}>Refresh</button>
+          <button disabled={busy} aria-label="Refresh projects" onClick={() => run(async signal => { await refresh(signal); })}>Refresh</button>
           {account.kind === 'full' && rows && (
             <button className="projects-primary" disabled={busy} onClick={() => edit({ action: 'create' })}>New project</button>
           )}
@@ -516,6 +570,10 @@ function Library({ account }: { account: Account }) {
             ))}
           </div>
           <div role="tabpanel" id="projects-results" aria-labelledby={'projects-' + tab}>
+            {tab === 'Archived' && <p className="projects-info muted">Sharing and approved playback continue while archived.</p>}
+            {tab === 'Trash' && <p className="projects-info muted">
+              Trash keeps recordings and named versions. It never empties automatically.
+            </p>}
             <div className="projects-filter">
               <input type="search" aria-label="Search by title" placeholder="Search by title"
                 value={search} onChange={event => setSearch(event.target.value)} />
@@ -528,6 +586,7 @@ function Library({ account }: { account: Account }) {
               <div className="projects-empty" aria-live="polite">
                 {tab === 'Downloaded' && (!downloads || unavailable) ? null
                   : query ? 'No matching projects' : tab === 'Downloaded' ? 'No downloaded projects'
+                  : tab === 'Trash' ? 'Trash is empty' : tab === 'Archived' ? 'No archived projects'
                   : tab === 'Shared' ? 'No projects shared with you' : 'No projects of your own'}
                 {tab === 'Downloaded' && !query && (
                   <p className="muted">Only complete downloads for this account appear here. Stay signed in to reopen them offline on this device.</p>
@@ -537,6 +596,18 @@ function Library({ account }: { account: Account }) {
               <ul>
                 {visible.map(row => {
                   const name = label(row);
+                  const manage = rows.lifecycle && account.kind === 'full' && row.role === 'owner';
+                  if (row.state === 'trash') return (
+                    <li key={row.id}>
+                      <div>
+                        <h2>{name}</h2>
+                        <div className="projects-meta"><span className="projects-role">Owner</span>Shared access suspended</div>
+                      </div>
+                      {manage ? <button disabled={busy} aria-label={'Restore ' + name}
+                        onClick={() => change(row, 'restore')}>Restore</button>
+                        : <span className="muted">Restore unavailable on this server.</span>}
+                    </li>
+                  );
                   const timestamp = edited(row);
                   const copyable = canCopy(account, row);
                   const blocked = copyable && pending === row.id;
@@ -582,6 +653,15 @@ function Library({ account }: { account: Account }) {
                             <button disabled={busy || !canReplace(row)} aria-label={'Rename ' + name}
                               onClick={() => edit({ action: 'rename', row })}>Rename</button>
                           )}
+                          {manage && <>
+                            {row.state === 'archived'
+                              ? <button disabled={busy} aria-label={'Unarchive ' + name}
+                                onClick={() => change(row, 'unarchive')}>Unarchive</button>
+                              : <button disabled={busy} aria-label={'Archive ' + name}
+                                onClick={() => change(row, 'archive')}>Archive</button>}
+                            <button disabled={busy} aria-label={'Move to Trash ' + name}
+                              onClick={() => change(row, 'trash')}>Move to Trash</button>
+                          </>}
                           {copyable && (
                             <button disabled={busy || blocked} aria-label={'Copy project ' + name}
                               aria-describedby={blocked ? 'copy-blocked' : undefined}

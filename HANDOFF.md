@@ -270,6 +270,13 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     The history scan holds the writer while reconstructing revisions.
     Check long gaps across expiry. A missing comparison must stop a merge.
     Older catalogs still support snapshot saves.
+  - With catalog 19, archive and reopen a shared story while listening
+    to the approved mix. Move it to Trash. Check the Editor, Viewer,
+    Listener and an old invitation have lost access. Verify the separate
+    sample owner can withdraw a voice grant. Restore after 30 days and
+    check the named voice, current recordings, approved mix and private
+    drafts. Confirm the withdrawn grant stays withdrawn. Check the same
+    suspension when parking at 18 with current binaries.
   - With catalog 18, name the original voice before replacing it. Confirm
     the Owner can play it months later while an unnamed version disappears
     exactly 30 days after replacement. Remove a name from an expired
