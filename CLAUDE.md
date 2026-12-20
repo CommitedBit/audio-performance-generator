@@ -78,6 +78,15 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   committed generation. Hide on access loss immediately and let
   accepted writes finish under the original key. Keep online autosave,
   generation, presence and draft requests out of the offline tree.
+- Date an Editor's seven days from the server permission check. An
+  account-bound library response supplies `X-Story-Checked-At` in
+  milliseconds and `X-Story-Account`. Require the current session,
+  matching role and individual permission. Retire lost grants before
+  hashing other projects. Persist later checks in `offlineRenewal.ts`
+  separately from the sealed base so renewal cannot invalidate local
+  edits. Never extend a deadline from a local rescan, a failed response
+  or an uncommitted timestamp. Recheck on open, playback and resume.
+  Hide private work at expiry while earlier local writes finish.
 - `frontend/src/api/projectJobs.ts` watches a single account's project
   request. Abort retires the watcher. Only the explicit cancel action can
   send DELETE. An uncertain POST or DELETE must never trigger an automatic

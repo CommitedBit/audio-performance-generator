@@ -4,13 +4,17 @@ import { accountRequest, requestSession } from './accounts';
 import { prepareEditor } from './editorShell';
 import { rememberDownloads } from './offlineLibrary';
 import { sealPackage } from './packageIntegrity';
-import type { LibraryProject } from './library';
+import { listProjects, type LibraryProject } from './library';
 import { downloadProject, inspectDownloads } from './downloads';
 
 vi.mock('./editorShell', () => ({ prepareEditor: vi.fn() }));
 const pendingWork = vi.hoisted(() => vi.fn(async () => false));
 vi.mock('./offlineWork', () => ({ hasWork: pendingWork }));
-vi.mock('./offlineLibrary', () => ({ rememberDownloads: vi.fn(async () => {}), editorWindow: 7 * 86400000 }));
+const permission = vi.hoisted(() => vi.fn());
+vi.mock('./offlineRenewal', () => ({ permissionTime: permission }));
+vi.mock('./offlineLibrary', () => ({
+  rememberDownloads: vi.fn(async () => {}), retireWithdrawn: vi.fn(), editorWindow: 7 * 86400000,
+}));
 const disk = vi.hoisted(() => ({
   open: vi.fn(), get: vi.fn(), put: vi.fn(), abort: vi.fn(), commit: vi.fn(),
 }));
@@ -82,6 +86,7 @@ it('requires cross-window exclusion before modifying a download', async () => {
 });
 
 beforeEach(async () => {
+  permission.mockReset().mockImplementation(async (base, checkedAt) => checkedAt ?? base.checkedAt);
   vi.stubGlobal('navigator', { locks: {
     request: (_key: string, _options: unknown, acquire: (lock: object) => Promise<void>) => acquire({}),
   } });
@@ -406,14 +411,108 @@ it('cannot republish an inspection after learning the project grant was withdraw
   expect(rememberDownloads).not.toHaveBeenCalled();
 });
 
+const shared = { ...row, role: 'editor', canDownload: true } as const;
+const week = 7 * 86400000;
+const instant = week + 150;
+function confirmed(checked = String(instant), account = user.id, cache = 'no-store', project = shared) {
+  return Response.json({ projects: [project] }, { headers: {
+    'X-Story-Account': account, 'X-Story-Checked-At': checked, 'Cache-Control': cache,
+  } });
+}
+async function storedEditor() {
+  queue(reply({}, 'editor'), recording(), recording(), reply({}, 'editor'));
+  await download(shared);
+  send.mockClear();
+  return vi.spyOn(Date, 'now').mockReturnValue(instant);
+}
+
+it('renews an expired download using the server check time without replacing the project or its pending work', async () => {
+  const time = await storedEditor();
+  const original = structuredClone(old);
+  queue(confirmed());
+  const rows = await listProjects(new AbortController().signal);
+  time.mockReturnValue(instant + 90000);
+  expect((await status(rows)).get(row.id)).toEqual({ checkedAt: instant });
+  expect(permission).toHaveBeenCalledWith(original, instant, expect.any(AbortSignal));
+  expect(rememberDownloads).toHaveBeenCalledWith(user.id, [expect.objectContaining({
+    checkedAt: instant, integrity: (original as { integrity: string }).integrity,
+  })], expect.any(AbortSignal));
+  time.mockReturnValue(instant + week);
+  expect((await status(rows)).get(row.id)).toBe('paused');
+  expect(rememberDownloads).toHaveBeenLastCalledWith(user.id, [], expect.any(AbortSignal));
+  expect(old).toEqual(original);
+  expect(send.mock.calls.map(([url]) => url)).toEqual(['/api/v1/projects?view=library']);
+});
+
+it.each(['future', 'legacy', 'negative', 'fraction', 'cacheable', 'injected', 'copy', 'prior-session'])(
+  'never renews based on a %s timestamp or local reinspection', async source => {
+    const clock = await storedEditor();
+    const response = confirmed();
+    if (source === 'future') response.headers.set('X-Story-Checked-At', String(instant + 1));
+    if (source === 'legacy') response.headers.delete('X-Story-Checked-At');
+    if (source === 'negative') response.headers.set('X-Story-Checked-At', '-50');
+    if (source === 'fraction') response.headers.set('X-Story-Checked-At', '1.5');
+    if (source === 'cacheable') response.headers.set('Cache-Control', 'public');
+    if (source === 'injected') {
+      response.headers.delete('X-Story-Account');
+      vi.spyOn(response, 'json').mockResolvedValue({ projects: [{ ...shared, checkedAt: instant }] });
+    }
+    queue(response);
+    const projects = await listProjects(new AbortController().signal);
+    if (source === 'prior-session') resetAccountScope();
+    clock.mockReturnValue(instant + 4000);
+    expect((await status(source === 'copy' ? [{ ...projects[0] }] : projects)).get(row.id)).toBe('paused');
+    expect(permission).toHaveBeenCalledWith(old, undefined, expect.any(AbortSignal));
+    expect(rememberDownloads).toHaveBeenLastCalledWith(user.id, [], expect.any(AbortSignal));
+  });
+
+it('uses only a committed permission receipt and withholds one that failed to save', async () => {
+  await storedEditor();
+  queue(confirmed());
+  const rows = await listProjects(new AbortController().signal);
+  permission.mockResolvedValueOnce(150).mockResolvedValueOnce(instant - 20);
+  expect((await status(rows)).get(row.id)).toBe('paused');
+  expect((await status([shared])).get(row.id)).toEqual({ checkedAt: instant - 20 });
+  expect(rememberDownloads).toHaveBeenLastCalledWith(user.id, [
+    expect.objectContaining({ checkedAt: instant - 20 }),
+  ], expect.any(AbortSignal));
+});
+
+it('only renews a matching, individually granted, verified Editor download', async () => {
+  await storedEditor();
+  queue(confirmed(), confirmed(), confirmed());
+  const list = () => listProjects(new AbortController().signal);
+  const [denied] = await list();
+  expect((await status([{ ...denied, canDownload: false }])).size).toBe(0);
+  const [changed] = await list();
+  expect((await status([{ ...changed, revision: 4 }])).get(row.id)).toBe('incomplete');
+  const rows = await list();
+  vi.mocked(prepareEditor).mockResolvedValueOnce('failed');
+  expect((await status(rows)).get(row.id)).toBe('unavailable');
+  expect(permission).not.toHaveBeenCalled();
+  permission.mockImplementationOnce(async () => { lockDownloads(); return instant; });
+  vi.mocked(rememberDownloads).mockClear();
+  await expect(status(rows)).rejects.toThrow();
+  expect(rememberDownloads).not.toHaveBeenCalled();
+});
+
+it('fails closed when a download changes during a permission receipt write', async () => {
+  await storedEditor();
+  queue(confirmed());
+  const rows = await listProjects(new AbortController().signal);
+  permission.mockImplementationOnce(async () => { pending = { token: 'replacement' }; return instant; });
+  expect((await status(rows)).get(row.id)).toBe('incomplete');
+  expect(rememberDownloads).toHaveBeenLastCalledWith(user.id, [], expect.any(AbortSignal));
+});
+
 it('withholds verified status at the seven-day Editor deadline', async () => {
   const editor = { ...row, role: 'editor', canDownload: true } as const;
   queue(reply({}, 'editor'), recording(), recording(), reply({}, 'editor'));
   await download(editor);
   const time = vi.spyOn(Date, 'now').mockReturnValue(150 + 7 * 86400000 - 1);
-  expect((await status([editor])).get(row.id)).toBe('verified');
+  expect((await status([editor])).get(row.id)).toEqual({ checkedAt: 150 });
   time.mockReturnValue(150 + 7 * 86400000);
-  expect((await status([editor])).get(row.id)).toBe('incomplete');
+  expect((await status([editor])).get(row.id)).toBe('paused');
 });
 
 it('ignores self-declared completion flags', async () => {

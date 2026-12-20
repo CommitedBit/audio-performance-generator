@@ -49,6 +49,7 @@ beforeEach(() => {
   write.mockReset().mockResolvedValue('next');
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
@@ -289,13 +290,15 @@ it('keeps the text and same receipt for retry after a failure and never echoes r
 it.each(['story.session.changed', 'story.offline.library'])(
   'hides immediately on %s while finishing only the accepted private changes', async key => {
   let finish!: () => void;
-  write.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve('late'); }));
+  let last!: () => void;
+  write.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve('late'); }))
+    .mockImplementationOnce(() => new Promise(resolve => { last = () => resolve('last'); }));
   await visit();
   await input('Private change');
   await input('Later change');
   valid.mockReturnValue(false);
   await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key })); });
-  expect(guarded()).toBe(false);
+  expect(guarded()).toBe(true);
   expect(open.mock.calls[0][2].aborted).toBe(true);
   expect(write.mock.calls[0][3].aborted).toBe(false);
   expect(editor()).toBeNull();
@@ -304,6 +307,10 @@ it.each(['story.session.changed', 'story.offline.library'])(
   expect(write.mock.calls[1][0].accountId).toBe('user');
   expect(write.mock.calls[1][1].drafts.voice[0].value.text).toBe('Later change');
   expect(write.mock.calls[1][2]).toBe('late');
+  expect(write.mock.calls[1][3].aborted).toBe(false);
+  expect(guarded()).toBe(true);
+  await act(async () => last());
+  expect(guarded()).toBe(false);
   expect(write.mock.calls[1][3].aborted).toBe(true);
   expect(request).toHaveBeenCalledTimes(1);
   expect(host().textContent).not.toContain('Saved on this device');
@@ -369,4 +376,123 @@ it('offers a confirmed way to lock the device if storage never recovers', async 
   expect(editor()).toBeNull();
   expect(host().textContent).not.toContain('Empty Harbor');
   expect(request).toHaveBeenCalledTimes(1);
+});
+
+const week = 7 * 86400000;
+const checkedAt = Date.UTC(2026, 11, 1);
+const end = checkedAt + week;
+const shared = { ...entry, role: 'editor', checkedAt };
+const clock = (now: number) => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  vi.setSystemTime(now);
+  read.mockResolvedValue({ ...files, projects: [shared] });
+};
+
+it('lists only current stories on restart and keeps renewal advice alongside an unaffected Owner story', async () => {
+  clock(end);
+  read.mockResolvedValue({ ...files, projects: [entry, { ...shared, id: 'b', title: 'Borrowed' }] });
+  await launch();
+  expect(host().textContent).not.toContain('Borrowed');
+  expect(button('Open offline Empty Harbor')).toBeDefined();
+  expect(host().querySelector('time')).toBeNull();
+  expect(host().querySelector('[role=alert]')?.textContent).toMatch(/paused.*open Projects to renew.*saved on this device/i);
+  await click('Open offline Empty Harbor');
+  expect(host().textContent).not.toMatch(/paused|Offline access until/);
+  await click('Close project');
+  expect(host().textContent).toContain('Offline access paused');
+});
+
+it('pauses active audio at exactly seven days and lets the accepted edits finish privately', async () => {
+  clock(end - 2);
+  const stop = vi.fn();
+  vi.stubGlobal('AudioContext', class {
+    currentTime = 0;
+    resume() {}
+    decodeAudioData() { return Promise.resolve({ duration: 2, sampleRate: 24000 }); }
+    createBufferSource() { return { start() {}, stop, connect: (node: unknown) => node }; }
+    createGain() { return { connect() {}, disconnect() {}, gain: { setValueAtTime() {} } }; }
+  });
+  story.load.mockResolvedValue({ size: 8, type: 'audio/wav', arrayBuffer: async () => new ArrayBuffer(8) });
+  let release!: () => void;
+  write.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve('first'); }));
+  await launch();
+  expect(host().querySelector('.offline-deadline.warn time')?.getAttribute('datetime')).toBe(new Date(end).toISOString());
+  await click('Open offline Empty Harbor');
+  expect(host().querySelector('.offline-deadline.warn time')?.getAttribute('datetime')).toBe(new Date(end).toISOString());
+  const store = (await import('./store/useProjectStore')).default;
+  act(() => store.getState().moveClip('c', 2));
+  await input('Kept privately');
+  await click('Play');
+  act(() => { vi.advanceTimersByTime(1); });
+  expect(editor().value).toBe('Kept privately');
+  expect(store.getState().playing).toBe(true);
+  expect(stop).not.toHaveBeenCalled();
+  act(() => { vi.advanceTimersByTime(1); });
+  expect(stop).toHaveBeenCalledOnce();
+  expect(open.mock.calls[0][2].aborted).toBe(true);
+  expect(store.getState().playing).toBe(false);
+  expect(store.getState().project.clips).toEqual([]);
+  expect(editor()).toBeNull();
+  expect(host().textContent).not.toMatch(/Empty Harbor|The waves|Kept privately/);
+  expect(host().textContent).toContain('Offline access paused');
+  expect(write.mock.calls[0][3].aborted).toBe(false);
+  expect(guarded()).toBe(true);
+  await act(async () => release());
+  expect(guarded()).toBe(false);
+  expect(write.mock.calls[1][1].drafts.voice[0].value.text).toBe('Kept privately');
+  expect(write.mock.calls[1][1].edits).toEqual(write.mock.calls[0][1].edits);
+  expect(write.mock.calls[1][3].aborted).toBe(true);
+  expect(host().textContent).not.toContain('Kept privately');
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it('releases the unload guard after a retired write fails without revealing its contents', async () => {
+  clock(end - 1);
+  let fail!: () => void;
+  write.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error('Private path')); }));
+  await visit();
+  await input('Private change');
+  act(() => { vi.advanceTimersByTime(1); });
+  expect(guarded()).toBe(true);
+  expect(editor()).toBeNull();
+  await act(async () => fail());
+  expect(guarded()).toBe(false);
+  expect(write.mock.calls[0][3].aborted).toBe(true);
+  expect(host().textContent).not.toMatch(/Private path|Private change|Saved on this device/);
+});
+
+it.each(['visibilitychange', 'pageshow', 'forward', 'backward'])('retires an open story after a clock change on %s', async event => {
+  clock(checkedAt + 100);
+  await visit();
+  vi.setSystemTime(event === 'backward' ? checkedAt - 60000 : end);
+  act(() => {
+    if (event === 'pageshow') window.dispatchEvent(new Event(event));
+    else if (event === 'visibilitychange') document.dispatchEvent(new Event(event));
+    else vi.advanceTimersByTime(1000);
+  });
+  expect(open.mock.calls[0][2].aborted).toBe(true);
+  expect(host().textContent).not.toMatch(/Empty Harbor|The waves/);
+  expect(host().textContent).toContain('Offline access paused');
+});
+
+it('clears recording details in an earlier open error when the grant expires', async () => {
+  clock(end - 1);
+  const { OfflineFileError } = await import('./engine/ClipAudioError');
+  open.mockRejectedValueOnce(new OfflineFileError('Recording “Private line” is damaged.'));
+  await visit();
+  expect(host().textContent).toContain('Private line');
+  act(() => { vi.advanceTimersByTime(1); });
+  expect(host().textContent).not.toContain('Private line');
+  expect(host().textContent).toContain('Offline access paused');
+});
+
+it('rejects a new edit at the exact deadline even while the timer is suspended', async () => {
+  clock(end - 1);
+  await visit();
+  vi.setSystemTime(end);
+  await input('Too late');
+  expect(write).not.toHaveBeenCalled();
+  expect(open.mock.calls[0][2].aborted).toBe(true);
+  expect(host().textContent).not.toContain('Empty Harbor');
+  expect(host().textContent).toContain('Offline access paused');
 });

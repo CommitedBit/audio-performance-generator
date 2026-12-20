@@ -23,6 +23,39 @@ def permit(s, enabled=True):
         grants.change(db, s.ids["owner"], ID, account_id=s.ids["editor"], permission="offline", enabled=enabled)
 
 
+@pytest.mark.parametrize("kind", ["full", "guest"])
+def test_library_confirms_current_offline_grant_and_account_without_fetching_media(studio, kind):
+    s = studio
+    s.create()
+    with catalog.connect(s.path) as db:
+        db.execute("UPDATE accounts SET kind=? WHERE id=?", (kind, s.ids["editor"]))
+    permit(s)
+    actor = s.ids["editor"]
+    url = BASE + "?view=library"
+    checked = "X-Story-Checked-At"
+    for enabled in [True, False]:
+        if not enabled:
+            permit(s, False)
+        before = int(time.time() * 1000)
+        response = s.send("editor", url=url, headers={ACCOUNT: actor})
+        assert response.status_code == 200
+        item, = response.json()["projects"]
+        assert item["id"] == ID and item["role"] == "editor" and item["revision"] == 1
+        assert item.get("canDownload", False) is enabled
+        assert response.headers[ACCOUNT] == actor
+        assert before <= int(response.headers[checked]) <= int(time.time() * 1000)
+        assert response.headers["cache-control"] == "no-store"
+        assert "document" not in response.text and "drafts" not in response.text
+
+    for who, path, headers, status in [
+        ("editor", url, {}, 200), ("editor", BASE, {ACCOUNT: actor}, 200),
+        ("editor", url, {ACCOUNT: s.ids["owner"]}, 401), (None, url, {ACCOUNT: actor}, 401),
+    ]:
+        result = s.send(who, url=path, headers=headers)
+        assert result.status_code == status
+        assert checked not in result.headers and ACCOUNT not in result.headers
+
+
 @pytest.fixture
 def get(studio):
     s = studio

@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { get, set } from 'idb-keyval';
 import { currentSession, requestSession, accountRequest } from './accounts';
+import { listProjects } from './library';
 import { lockDownloads, offlineLibrary, rememberDownloads, watchOfflineAccess } from './offlineLibrary';
 
 vi.mock('idb-keyval', () => ({ createStore: vi.fn(() => vi.fn()), get: vi.fn(), set: vi.fn() }));
@@ -45,6 +46,34 @@ it('offers only this account’s inspected copies and leaves identifying data ou
   expect(directory?.current()).toBe(false);
   expect(await offlineLibrary(signal())).toBeUndefined();
   expect(saved).toBeDefined();
+});
+
+it.each(['removed', 'viewer', 'withdrawn', 'changed owner'])(
+  'retires a %s grant before the next package inspection can be interrupted', async change => {
+    const shared = { ...row(), role: 'editor' as const };
+    await rememberDownloads(alice.id, [shared, { ...row(), id: 'other' }], signal());
+    const previous = await offlineLibrary(signal());
+    const guest = { id: file.id, title: file.title, role: 'editor', updatedAt: null, revision: 1, canDownload: true };
+    const other = { id: 'other', title: 'Unrelated', role: 'owner', updatedAt: null, revision: 1 };
+    const listing = change === 'removed' ? [other] : [other, { ...guest, canDownload: change !== 'withdrawn',
+      role: change === 'viewer' ? 'viewer' : change === 'changed owner' ? 'owner' : 'editor' }];
+    send.mockResolvedValueOnce(Response.json({ projects: listing }));
+    const cancel = new AbortController();
+    await listProjects(cancel.signal);
+    cancel.abort();
+    expect(previous?.current()).toBe(false);
+    expect(await offlineLibrary(signal())).toBeUndefined();
+    expect(vi.mocked(set)).toHaveBeenCalledTimes(1);
+  });
+
+it('keeps a currently authorized directory during the inspection of a newer library', async () => {
+  const shared = { ...row(), role: 'editor' as const };
+  await rememberDownloads(alice.id, [shared], signal());
+  const previous = await offlineLibrary(signal());
+  const item = { id: file.id, title: file.title, role: 'editor', updatedAt: null, revision: 2, canDownload: true };
+  send.mockResolvedValueOnce(Response.json({ projects: [item] }));
+  await listProjects(signal());
+  expect(previous?.current()).toBe(true);
 });
 
 it.each(['switch', 'logout', 'expired', 'disabled', 'forbidden', 'permission loss'])(

@@ -5,6 +5,8 @@ import { inspectionSignal } from '../api/accountScope';
 import { DownloadError, downloadProject, inspectDownloads } from '../api/downloads';
 import { hasPendingDrafts } from '../store/useDrafts';
 import EditorAvailability from '../components/EditorAvailability';
+import OfflineDeadline from '../components/OfflineDeadline';
+import { editorWindow } from '../api/offlineLibrary';
 import {
   CopyUnconfirmed, copyProject, createProject, listProjects, openProject, renameProject, type LibraryProject,
 } from '../api/library';
@@ -15,7 +17,12 @@ type Account = Exclude<Session, string>;
 type Checks = Awaited<ReturnType<typeof inspectDownloads>>;
 const downloadStatus = {
   verified: 'Download verified', incomplete: 'Download incomplete', unavailable: 'Download check unavailable',
+  paused: 'Offline access paused',
 };
+
+function statusOf(check: ReturnType<Checks['get']>) {
+  return typeof check === 'object' ? 'verified' : check;
+}
 type Editing = { action: 'create' } | { action: 'rename' | 'copy'; row: LibraryProject };
 const tabs = ['Owned', 'Shared', 'Downloaded'] as const;
 type Tab = typeof tabs[number];
@@ -106,7 +113,7 @@ function Library({ account }: { account: Account }) {
       .catch((): Checks => new Map(allowed.map(row => [row.id, 'unavailable'])))
       .then(results => {
         if (controller.signal.aborted || typeof currentSession !== 'object' || currentSession.id !== account.id) return;
-        if (completed && results.get(completed.id) !== 'verified') {
+        if (completed && statusOf(results.get(completed.id)) !== 'verified') {
           setDownloads(new Map(results).set(completed.id, 'incomplete'));
           setTab(current => current === 'Downloaded' ? sourceTab(completed) : current);
         } else {
@@ -147,6 +154,39 @@ function Library({ account }: { account: Account }) {
       inspection.current?.abort();
     };
   }, [checkDownloads]);
+
+  // A tab can remain open for a week, or return from sleep with the
+  // Downloaded list still visible. Only a new library check can renew.
+  useEffect(() => {
+    if (!downloads) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const check = () => {
+      clearTimeout(timer);
+      const now = Date.now();
+      let delay = Infinity;
+      let next: Checks | undefined;
+      for (const [id, result] of downloads) {
+        if (typeof result !== 'object') continue;
+        const left = result.checkedAt + editorWindow - now;
+        if (left <= 0 || result.checkedAt > now) {
+          next ??= new Map(downloads);
+          next.set(id, 'paused');
+        } else delay = Math.min(delay, left);
+      }
+      if (next) setDownloads(value => value === downloads ? next : value);
+      else if (Number.isFinite(delay)) timer = setTimeout(check, Math.min(delay, 60_000));
+    };
+    check();
+    window.addEventListener('focus', check);
+    window.addEventListener('pageshow', check);
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('focus', check);
+      window.removeEventListener('pageshow', check);
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, [downloads]);
 
   async function run(action: (signal: AbortSignal) => Promise<void>, message = 'Checking projects…') {
     const signal = scope.current?.signal;
@@ -287,7 +327,7 @@ function Library({ account }: { account: Account }) {
     return row.revision === null ? 'Sync unknown' : 'Synced to server';
   }
 
-  const outcome = receipt && receipt.id !== stopped ? downloads?.get(receipt.id) : undefined;
+  const outcome = receipt && receipt.id !== stopped ? statusOf(downloads?.get(receipt.id)) : undefined;
   const alert = error || (outcome === 'incomplete' ? 'Could not verify the stored files. Retry the download.' : '');
   const hasStatus = (status: keyof typeof downloadStatus) =>
     rows?.some(row => eligible(row, stopped) && downloads?.get(row.id) === status);
@@ -296,7 +336,7 @@ function Library({ account }: { account: Account }) {
   const query = search.trim().toLocaleLowerCase();
   const visible = (rows ?? []).filter(row => {
     if (tab === 'Downloaded') {
-      return eligible(row, stopped) && downloads?.get(row.id) === 'verified';
+      return eligible(row, stopped) && statusOf(downloads?.get(row.id)) === 'verified';
     }
     return tab === sourceTab(row);
   }).filter(row => row.title.toLocaleLowerCase().includes(query)).sort((a, b) => {
@@ -352,6 +392,9 @@ function Library({ account }: { account: Account }) {
       {unavailable && <p className="small warn" role="status">
         Download check unavailable. Check browser storage and the offline editor, then refresh.
       </p>}
+      {hasStatus('paused') && <p className="small warn" role="status">
+        Offline access paused. Refresh Projects to check permission. Local changes are kept.
+      </p>}
       {tab === 'Downloaded' && hasStatus('incomplete') && (
         <p className="small warn" role="status">For incomplete downloads, choose Retry download in Owned or Shared.</p>
       )}
@@ -390,7 +433,8 @@ function Library({ account }: { account: Account }) {
                   const copyable = canCopy(account, row);
                   const blocked = copyable && pending === row.id;
                   const allowed = eligible(row, stopped);
-                  const status = allowed ? downloads?.get(row.id) : undefined;
+                  const result = allowed ? downloads?.get(row.id) : undefined;
+                  const status = statusOf(result);
                   const retry = status === 'incomplete';
                   return (
                     <li key={row.id}>
@@ -405,6 +449,7 @@ function Library({ account }: { account: Account }) {
                               )}
                               <span>{sync(row)}</span>
                               {status && <span className={status === 'verified' ? '' : 'warn'}>{downloadStatus[status]}</span>}
+                              {typeof result === 'object' && <OfflineDeadline checkedAt={result.checkedAt} />}
                             </>
                           )}
                         </div>

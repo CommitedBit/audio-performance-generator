@@ -3,7 +3,10 @@ import { ClipAudioError } from '../engine/ClipAudioError';
 import { OfflineFileError, openOffline, type OfflineRef } from './offlineFiles';
 import { sealPackage, type SealedPackage } from './packageIntegrity';
 import { packageState } from './packageStore';
+import { permissionTime } from './offlineRenewal';
 
+vi.mock('./offlineRenewal', () => ({ permissionTime: vi.fn() }));
+const permission = vi.mocked(permissionTime);
 vi.mock('./packageStore', () => ({ packageState: vi.fn() }));
 const read = vi.mocked(packageState);
 const network = vi.fn();
@@ -39,6 +42,7 @@ beforeEach(async () => {
   vi.spyOn(Date, 'now').mockReturnValue(checkedAt);
   cancel = new AbortController();
   read.mockReset();
+  permission.mockReset().mockImplementation(async s => s.checkedAt);
   await fixture('editor');
 });
 afterEach(() => {
@@ -188,4 +192,53 @@ it('honors cancellation on open, after reading and across playback attempts', as
   await expect(open()).rejects.toMatchObject({ name: 'AbortError' });
   await expect(load(project.clips[0])).rejects.toBe(cancel.signal.reason);
   await expect(open()).rejects.toBe(cancel.signal.reason);
+});
+
+it('uses a renewed Editor check on open and playback until the exact seven-day deadline', async () => {
+  const renewed = checkedAt + week + 1;
+  ref.checkedAt = renewed;
+  permission.mockResolvedValue(renewed);
+  vi.mocked(Date.now).mockReturnValue(renewed + week - 1);
+  const { project, load, checkedAt: effective } = await open();
+  expect(effective).toBe(renewed);
+  expect(permission).toHaveBeenCalledWith(saved, undefined, cancel.signal);
+  await expect(load(project.clips[0])).resolves.toBeInstanceOf(Blob);
+  expect(saved.checkedAt).toBe(checkedAt);
+  for (const now of [renewed + week, renewed - 1]) {
+    vi.mocked(Date.now).mockReturnValue(now);
+    await expect(load(project.clips[0])).rejects.toThrow(/Reconnect/);
+    await expect(open()).rejects.toThrow(/Reconnect/);
+  }
+});
+
+it('rechecks renewal after hashing on open and playback and never trusts the index alone', async () => {
+  const renewed = checkedAt + week + 1;
+  ref.checkedAt = renewed;
+  vi.mocked(Date.now).mockReturnValue(renewed);
+  await expect(open()).rejects.toThrow(/Reconnect/);
+  permission.mockResolvedValue(renewed);
+  const { project, load } = await open();
+  for (const act of [open, () => load(project.clips[0])]) {
+    permission.mockResolvedValueOnce(renewed).mockResolvedValueOnce(checkedAt);
+    await expect(act()).rejects.toThrow(/Reconnect/);
+    permission.mockResolvedValueOnce(renewed - 1);
+    await expect(act()).rejects.toThrow(/Reconnect/);
+  }
+});
+
+it('skips the renewal store for the original grant and refuses a changed Owner timestamp', async () => {
+  ref.checkedAt = checkedAt;
+  await open();
+  await fixture('owner');
+  ref.checkedAt = checkedAt + 1;
+  vi.mocked(Date.now).mockReturnValue(checkedAt + 1);
+  await expect(open()).rejects.toBeInstanceOf(OfflineFileError);
+  expect(permission).not.toHaveBeenCalled();
+});
+
+it('rejects an altered renewal when the verified download is still within its original window', async () => {
+  ref.checkedAt = checkedAt + 4;
+  vi.mocked(Date.now).mockReturnValue(checkedAt + 5);
+  permission.mockResolvedValue(checkedAt + 3);
+  await expect(open()).rejects.toThrow(/permission check/);
 });

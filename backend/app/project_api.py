@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 
 from fastapi import APIRouter, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -152,7 +152,13 @@ def _command(
             if version < 10:
                 raise catalog.CatalogError("Project library unavailable")
             if route == "library":
-                return JSONResponse({"projects": _library(db, actor)}, headers=NO_STORE)
+                # A cached list or a later local reinspection must never
+                # move an Editor's deadline. Date this grant snapshot here.
+                headers = dict(NO_STORE)
+                if version >= 12 and expected == [actor]:
+                    headers["X-Story-Account"] = actor
+                    headers["X-Story-Checked-At"] = str(int(time() * 1000))
+                return JSONResponse({"projects": _library(db, actor)}, headers=headers)
             tag = story_documents.rename_title(db, actor, project_id, fields, match=match)
             row, = _library(db, actor, project_id)
             return JSONResponse(row, headers={**NO_STORE, "ETag": tag, "X-Story-Role": row["role"]})

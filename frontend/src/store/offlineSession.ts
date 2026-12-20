@@ -28,6 +28,11 @@ export function offlineSession(
     event.returnValue = true;
   }
 
+  function release() {
+    window.removeEventListener('beforeunload', warn);
+    file.abort();
+  }
+
   // A completed transaction acknowledges only the snapshot it captured.
   // Coalesce typing behind it without losing intervening timeline edits.
   async function save() {
@@ -50,7 +55,7 @@ export function offlineSession(
       render({ work, saved, error });
     } finally {
       writing = false;
-      if (signal.aborted) file.abort();
+      if (signal.aborted) release();
     }
   }
 
@@ -62,10 +67,9 @@ export function offlineSession(
   });
   signal.addEventListener('abort', () => {
     stop();
-    window.removeEventListener('beforeunload', warn);
-    // A new directory can arrive during a write. Retire the view now,
-    // but finish accepted bytes under the original account and base.
-    if (!writing) file.abort();
+    // Expiry can hide the editor between two commits. Keep the unload
+    // warning and lock until all accepted writes have settled.
+    if (!writing) release();
   }, { once: true });
   return {
     retry: save,

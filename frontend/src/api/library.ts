@@ -1,5 +1,6 @@
 import { accountRequest, currentSession, type Project } from './accounts';
-import { accountSignal, pausePlayback } from './accountScope';
+import { accountSignal, inspectionSignal, pausePlayback } from './accountScope';
+import { retireWithdrawn } from './offlineLibrary';
 import { newId } from '../lib/id';
 import { RecordingError } from '../engine/ClipAudioError';
 import store, { timelineLocked, type Placement, type PositionChoice, type ProjectState } from '../store/useProjectStore';
@@ -80,10 +81,40 @@ async function request(
   return { data, response, actor, scope };
 }
 
+// Only a row from a successful, account-bound library response can
+// renew a download. A local reinspection keeps the original check time.
+const confirmations = new WeakMap<LibraryProject, {
+  accountId: string; projectId: string; revision: number | null; checkedAt: number; scope: AbortSignal;
+}>();
+
+export function offlineCheck(item: LibraryProject, accountId: string) {
+  const proof = confirmations.get(item);
+  if (proof && !proof.scope.aborted && proof.accountId === accountId &&
+      proof.projectId === item.id && proof.revision === item.revision) return proof.checkedAt;
+}
+
 export async function listProjects(signal: AbortSignal): Promise<LibraryProject[]> {
-  const { data } = await request('projects?view=library', 'GET', signal);
-  if (!record(data) || !Array.isArray(data.projects) || !data.projects.every(row) ||
+  const access = inspectionSignal();
+  const { data, response, actor, scope } = await request('projects?view=library', 'GET', signal);
+  const headers = response.headers;
+  const accountId = headers.get('X-Story-Account');
+  if (response.status !== 200 || headers.has('Content-Range') || (accountId !== null && accountId !== actor.id) ||
+    !record(data) || !Array.isArray(data.projects) || !data.projects.every(row) ||
     new Set(data.projects.map(item => item.id)).size !== data.projects.length) invalid();
+  const lifetime = AbortSignal.any([scope, access]);
+  const raw = headers.get('X-Story-Checked-At') ?? '';
+  const checkedAt = Number(raw);
+  if (accountId === actor.id && /^[1-9]\d{0,15}$/.test(raw) && checkedAt <= Date.now() &&
+      headers.get('Cache-Control')?.split(',').some(s => s.trim().toLowerCase() === 'no-store')) {
+    for (const item of data.projects) {
+      if (item.role === 'editor' && item.canDownload === true) {
+        confirmations.set(item, { accountId, projectId: item.id, revision: item.revision, checkedAt, scope: lifetime });
+      }
+    }
+  }
+  await retireWithdrawn(actor.id, data.projects, lifetime);
+  scope.throwIfAborted();
+  signal.throwIfAborted();
   return data.projects;
 }
 
