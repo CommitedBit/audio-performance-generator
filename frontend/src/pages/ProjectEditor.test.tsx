@@ -959,3 +959,85 @@ it('drops activity and stops posting on an account switch', async () => {
   await tick(1600);
   expect(activity.mock.calls).toHaveLength(count);
 });
+
+async function openForMerge() {
+  const initial = liveStory(1);
+  initial.headers.set('X-Story-Merge', '1');
+  request.mockResolvedValueOnce(initial);
+  const receive = suspend();
+  await openProject({ id: project.id, title: project.name, role: 'editor', revision: 1, updatedAt: 17 },
+    new AbortController().signal);
+  await act(async () => root.render(<App />));
+  return receive;
+}
+
+async function mergeReceipt(base: number, revision: number, gain = 1) {
+  const { editId } = store.getState().pendingEdits[0];
+  const response = liveStory(1, 14);
+  const doc = await response.json();
+  Object.assign(doc.project.clips[0], { gain, duration: .5 });
+  return Response.json(doc, { headers: { ETag: tag(revision), 'X-Story-Role': 'editor',
+    'X-Story-Edit-Id': editId, 'X-Story-Edit-Revision': String(revision), 'X-Story-Base': tag(base) } });
+}
+
+it('installs the merged timeline, keeps the draft and resumes at the receipt without echo', async () => {
+  await openForMerge();
+  const input = host.querySelector('textarea')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'My line');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const save = suspend();
+  act(() => store.getState().moveClip('c', 14));
+  expect(request.mock.calls[2][0]).toMatch(/\/edits$/);
+  suspend();
+  await act(async () => save(await mergeReceipt(1, 3)));
+  expect(host.textContent).toContain('Synced to server');
+  expect(host.textContent).not.toContain('Retry save');
+  expect(host.querySelector('textarea')?.value).toBe('My line');
+  expect(host.querySelector<HTMLElement>('.clip')?.style.left).toBe('1400px');
+  expect(host.querySelector<HTMLElement>('.clip')?.style.width).toBe('50px');
+  expect(request).toHaveBeenCalledTimes(4);
+  checkCursor(3, 3);
+});
+
+it('does not drop a half-typed control while a move receives a concurrent trim', async () => {
+  await openForMerge();
+  const save = suspend();
+  act(() => store.getState().moveClip('c', 14));
+  const input = host.querySelector<HTMLInputElement>('[aria-label="Gain"]')!;
+  act(() => {
+    input.focus();
+    input.value = '0.625';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => save(await mergeReceipt(1, 3)));
+  expect(input.value).toBe('0.625');
+  expect(store.getState().server?.revision).toBe(1);
+  const second = suspend();
+  await act(async () => input.blur());
+  expect(request.mock.calls[3][0]).toMatch(/\/edits$/);
+  const options = request.mock.calls[3][1]!;
+  expect(JSON.parse(String(options.body))).toMatchObject({ kind: 'gain', after: .625, baseRevision: 1 });
+  expect(new Headers(options.headers).get('X-Story-Base')).toBe(tag(3));
+  expect(store.getState().project.clips[0]).toMatchObject({ start: 14, duration: .5, gain: .625 });
+  suspend();
+  await act(async () => second(await mergeReceipt(3, 4, .625)));
+  expect(store.getState().pendingEdits).toEqual([]);
+  expect(host.textContent).toContain('Synced to server');
+  expect(request).toHaveBeenCalledTimes(5);
+  checkCursor(4, 4);
+});
+
+it('keeps the merge capability after receiving another live revision', async () => {
+  const receive = await openForMerge();
+  const next = liveStory(2, 10);
+  next.headers.set('X-Story-Merge', '1');
+  suspend();
+  await act(async () => receive(next));
+  suspend();
+  act(() => store.getState().updateClip('c', { start: 10, offset: 0, duration: .5 }));
+  const options = request.mock.calls[3][1]!;
+  expect(JSON.parse(String(options.body))).toMatchObject({ kind: 'trimEnd', baseRevision: 2 });
+  expect(new Headers(options.headers).get('X-Story-Base')).toBe(tag(2));
+});

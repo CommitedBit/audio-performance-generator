@@ -95,7 +95,7 @@ def _issue(db: sqlite3.Connection, actor: str, fields: dict[str, str]) -> str:
 
 def _command(
     path: Path, route: str, project_id: str | None, fields: dict | None, token: str | None, expected: list[str],
-    match: list[str], resource: str | None,
+    match: list[str], resource: str | None, bases: list[str],
 ) -> Response:
     connection = catalog.connect(path, read_only=True) if route == _ACTIVITY else catalog.connect(path)
     with connection as db:
@@ -161,9 +161,15 @@ def _command(
             if route == _EDITS:
                 if version < 16:
                     raise catalog.CatalogError("Edit receipts unavailable")
-                if not match:
+                if not match and not bases:
                     return error(428, "Open the project before editing.")
-                raw, tag, committed = story_documents.commit_edit(db, actor, project_id, fields, match)
+                if match and bases:
+                    raise story_documents.StaleRevision
+                raw, tag, committed = story_documents.commit_edit(
+                    db, actor, project_id, fields, bases or match, merge=bool(bases),
+                )
+                if bases:
+                    headers["X-Story-Base"] = bases[0]
                 headers.update({"X-Story-Edit-Id": fields["editId"], "X-Story-Edit-Revision": str(committed)})
             elif route == _PLACE:
                 if fields != {}:
@@ -176,6 +182,7 @@ def _command(
                 if version >= 16:
                     headers["X-Story-Live"] = "1"
                     headers["X-Story-Activity"] = "1"
+                    headers["X-Story-Merge"] = "1"
             else:
                 if project_id is not None and not match:
                     return error(428, "Open the project before saving.")
@@ -304,8 +311,9 @@ def _live_read(request: Request, project: str) -> Response:
             if snapshot is None:
                 return Response(status_code=204, headers=headers)
             raw, tag = snapshot
-            return Response(raw, media_type="application/json",
-                            headers={**headers, "X-Story-Edits": "1", "X-Story-Activity": "1", "ETag": tag})
+            return Response(raw, media_type="application/json", headers={
+                **headers, "X-Story-Edits": "1", "X-Story-Activity": "1", "X-Story-Merge": "1", "ETag": tag,
+            })
     except PermissionError:
         return error(403, "Action unavailable")
     except story_documents.StaleRevision:
@@ -446,6 +454,7 @@ async def _serve(request: Request, route: str, project_id: str | None, resource:
             result = _command(
                 path, route, project_id, fields, request.cookies.get(COOKIE),
                 request.headers.getlist("x-story-account"), request.headers.getlist("if-match"), resource,
+                request.headers.getlist("x-story-base"),
             )
             # Only after COMMIT. Readers can still announce a drag under the
             # old role until then, and a failed write must leave visits alone.

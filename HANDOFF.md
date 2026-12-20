@@ -243,8 +243,8 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     idle and renews the request after eight seconds. Multiple saves can
     arrive as one current snapshot. The client defers updates during
     active gestures and unconfirmed writes. A role change or incompatible
-    history stops the editor and requires reopening. Conflict resolution
-    and automatic reconciliation of pending edits remain open.
+    history stops the editor and requires reopening. Competing changes
+    still need a choice of versions and offline recovery remains open.
   - Activity and drag previews are advisory. Owners and Editors on one
     gateway exchange account names and temporary geometry for their exact
     saved revision. The browser samples movement every 160 ms and checks
@@ -255,11 +255,15 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
   - Catalog 16 records per-edit receipts in the same transaction as
     story history, audio links, activity and the current document. The
     receipt survives restart and contains no clip label or audio.
-    New edits still require the current ETag. A gesture started during
-    a save can have an older base if all intervening revisions are
-    receipted edits by the same account. That check does not identify
-    individual devices. Keep the original tag for retries. Reconcile
-    newer revisions explicitly before merging or offline recovery.
+    Opt-in edits use the last confirmed tag and may cross verified,
+    compatible receipts. Changes on separate clips can combine. On one
+    clip, different fields can combine except when either action trims
+    the left edge. Keep strict If-Match for older editors. A queued
+    gesture can predate its author's prior acknowledgement. The account
+    check does not distinguish devices. Retain the original request for
+    retries. A receipt behind the latest snapshot still needs review.
+    The history scan holds the writer while reconstructing revisions.
+    Measure long gaps and check history expiry before enabling pruning.
     Older catalogs still support snapshot saves.
   - The queue lives in memory. Project requests and completed takes survive
     in catalog 13 and later. Catalog 15 marks unfinished work as interrupted

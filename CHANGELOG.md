@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Two Editors can move a clip and shorten its end at the same time.
+  Both changes survive in either order. Independent edits on separate
+  clips can also save together, including clips on the same track.
 - Owners and Editors can see who else has the timeline open and preview
   a move or trim as it happens. Escape cancels a drag. A closed tab's
   preview expires without changing the saved clip.

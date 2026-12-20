@@ -723,8 +723,8 @@ The editor saves automatically, even if you visit Projects while a save
 is running. New edits made during a save go into the next update. Wait
 for **Synced to server** before closing the tab or signing out.
 If **Unsaved edits** appears, keep the tab open. **Retry save** checks
-whether the last update arrived before sending more changes. If someone
-else changed the story, the editor keeps your edits in this tab and
+whether the last update arrived before sending more changes. When
+changes conflict, the editor keeps your edits in this tab and
 stops saving. Review your changes before reopening the story. Confirming
 a reopen discards unsaved edits. A save already sent may still finish.
 
@@ -733,9 +733,7 @@ separate revisions. Changes wait in order in the open tab. If the server
 restarts after saving a change but before replying, **Retry save** uses
 the same edit ID. The server confirms the earlier save without applying
 it again. Changes that have not reached the server still need the open
-tab. If another edit has already changed the story, review your local
-work before reopening. Automatic merging and offline recovery are
-still in development.
+tab. Offline recovery is still in development.
 
 ### Live project updates
 
@@ -755,9 +753,19 @@ stay outside this activity list.
 
 An incoming change stops playback. Press **Play** to hear the new
 version. While you drag a clip, type a level, save or confirm placement,
-the editor waits before replacing the timeline. If two people change
-the same version before either sees the other's work, a save can still
-require review.
+the editor waits before replacing the timeline.
+
+Two Editors can change different clips on the same track at once.
+They can also move one clip and trim its end together. If one person
+moves a six-second clip to 14 seconds while the other shortens it by
+one second, both see a five-second clip at 14 seconds. Its source
+offset stays the same. It works in either order.
+
+Different controls such as gain and fade-in can save together. Two
+moves of the same clip, two adjustments to the same control or a
+concurrent left trim on that clip still require review. A rename,
+whole-project save or insertion between edits can also interrupt
+the save. Check for **Unsaved edits** before leaving the tab.
 
 **Reconnecting to live updates** means the last confirmed version is
 still on screen. Keep the tab open. The editor checks again automatically.
@@ -1028,6 +1036,14 @@ caller has a one-second personal recording registered as `take_1`.
 
 - `GET /v1/projects/{project_id}` returns the current document and its
   `ETag` to an Owner, Editor or Viewer. A Listener has no timeline access.
+- With `X-Story-Edits: 1` and `X-Story-Merge: 1`, the browser sends one
+  gesture to `POST /v1/projects/{project_id}/edits`. It includes the
+  account and project guards and sends the exact quoted ETag in
+  `X-Story-Base`. This permits the gateway to check intervening edits.
+  A strict client uses `If-Match` alone. Supplying both returns 412.
+  Keep the original request and tag for retries. Check the echoed base,
+  edit ID, committed revision, current document and current ETag. A retry
+  can return the original receipt with a later document.
 - `PUT /v1/projects/{project_id}` replaces the document for an Owner or
   Editor. Send the exact current tag in `If-Match` and keep the ID unchanged.
   Only the Owner can change the project name. Keep the returned tag for the
