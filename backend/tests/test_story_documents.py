@@ -871,3 +871,125 @@ def test_library_open_rename_checks_snapshot_even_at_revision_zero(studio):
     assert opened.headers["etag"] == renamed.headers["etag"] != tag
     assert opened.json()["project"]["tracks"][0]["name"] == "Changed elsewhere"
     assert s.send("owner", "POST", url, body, {"If-Match": tag}).status_code == 412
+
+
+COPY = URL + "/copy"
+TARGET = {"id": "owned-take-two", "title": "  Across the water 🎭  "}
+
+
+def test_project_copy_is_a_new_private_document_in_the_callers_library(studio):
+    s = studio
+    match = s.create()
+    before = library(s)[0]
+    copy_url = BASE + "/" + TARGET["id"]
+    made = s.send("owner", "POST", COPY, TARGET, {**match, "X-Story-Account": s.ids["owner"]})
+    assert made.status_code == 201 and made.headers["X-Story-Role"] == "owner"
+    expected = copy.deepcopy(s.doc)
+    expected["project"].update(id=TARGET["id"], name=TARGET["title"].strip())
+    assert made.json() == expected
+    assert s.send("owner", url=copy_url).content == made.content
+    assert made.headers["etag"] == f'"1-{hashlib.sha256(made.content).hexdigest()}"'
+    copied = {"id": TARGET["id"], "title": TARGET["title"].strip(), "role": "owner",
+              "updatedAt": int(made.headers["X-Story-Updated-At"]), "revision": 1}
+    assert sorted(library(s), key=lambda r: r["id"]) == [before, copied]
+    # Replaying a timed-out POST cannot make two stories or reset the copy.
+    assert s.send("owner", "POST", COPY, TARGET, match).status_code == 409
+    assert len(library(s)) == 2
+    assert s.send("owner").headers["etag"] == match["If-Match"]
+    for who in ("editor", "viewer", "listener", "other"):
+        assert s.send(who, url=copy_url).status_code == 403
+        assert not any(p["id"] == TARGET["id"] for p in library(s, who))
+
+
+def test_project_copy_eligibility_is_per_story_and_rechecked_on_use(studio):
+    s = studio
+    match = s.create()
+    # The full account is also an administrator. That confers no copy grant.
+    uid = s.ids["other"]
+    with catalog.connect(s.path) as db:
+        second = records.create_project(db, s.ids["owner"], "Another")
+        db.executemany("INSERT INTO memberships VALUES (?,?,'editor')", [(ID, uid), (second, uid)])
+
+    def grant(key, enabled=True):
+        result = s.send("owner", "POST", URL + "/permissions", {
+            "permission": key, "enabled": "true" if enabled else "false", "accountId": uid,
+        })
+        assert result.status_code == 200
+
+    def eligible():
+        return [p["id"] for p in library(s, "other") if p.get("canCopy") is True]
+
+    for key in ("approveMix", "offline"):
+        grant(key)
+    assert eligible() == []
+    for who in ("other", "viewer", "listener", "editor"):
+        denied = s.send(who, "POST", COPY, TARGET, match)
+        assert denied.status_code == 403
+        assert "Harbor" not in denied.text and "etag" not in denied.headers
+    grant("copy")
+    assert eligible() == [ID]
+    for who in ("viewer", "listener", "editor", "owner"):
+        assert all("canCopy" not in p for p in library(s, who))
+    assert all("canCopy" not in p for p in s.send("other", url=BASE).json()["projects"])
+    grant("copy", False)
+    assert eligible() == []
+    assert s.send("other", "POST", COPY, TARGET, match).status_code == 403
+    grant("copy")
+    copied = s.send("other", "POST", COPY, TARGET, match)
+    assert copied.status_code == 201 and copied.headers["X-Story-Role"] == "owner"
+    assert s.send("owner", "POST", URL + "/members", {
+        "accountId": uid, "previousRole": "editor", "role": "remove",
+    }).status_code == 200
+    assert s.send("other").status_code == 403
+    assert s.send("other", url=BASE + "/" + TARGET["id"]).content == copied.content
+    assert s.send("owner", url=BASE + "/" + TARGET["id"]).status_code == 403
+    assert s.send("other", "POST", COPY, {**TARGET, "id": "third"}, match).status_code == 403
+
+
+def test_project_copy_hint_ignores_stale_grantors_and_guest_rows(studio):
+    s = studio
+    s.create()
+    with catalog.connect(s.path) as db:
+        db.execute("INSERT INTO memberships VALUES (?,?,'editor')", (ID, s.ids["other"]))
+        for account, grantor in (("viewer", "owner"), ("editor", "owner"), ("other", "viewer")):
+            db.execute("INSERT INTO editor_grants VALUES (?,?,'copy',?)", (ID, s.ids[account], s.ids[grantor]))
+        # Exercise mixed roles in a single library. Being an Editor on a
+        # second story must never expose the stale grant on the first.
+        second = records.create_project(db, s.ids["owner"], "Second")
+        db.execute("INSERT INTO memberships VALUES (?,?,'editor')", (second, s.ids["viewer"]))
+    for who in ("viewer", "editor", "other"):
+        assert all("canCopy" not in item for item in library(s, who))
+
+
+def test_project_copy_requires_a_current_source_without_accepting_client_content(studio):
+    s = studio
+    match = s.create()
+    assert s.send(None, "POST", COPY, TARGET, {**match, "X-API-Key": "service-only"}).status_code == 401
+    assert s.send("owner", "POST", COPY, TARGET, {**match, "X-Story-Account": s.ids["other"]}).status_code == 401
+    assert s.send("owner", "POST", COPY, TARGET, {**match, "Origin": "null"}).status_code == 403
+    assert s.send("owner", "POST", COPY, TARGET).status_code == 428
+    assert s.send("owner", "POST", COPY, TARGET, {"If-Match": "*"}).status_code == 412
+    headers = {**match, "Content-Type": "application/json"}
+    for bad in ({"id": "x"}, {**TARGET, "owner": s.ids["other"]}, {**TARGET, "text": "not shared"},
+                {**TARGET, "project": s.doc}, {**TARGET, "title": "\ud800"}):
+        result = s.send("owner", "POST", COPY, headers=headers, raw=json.dumps(bad))
+        assert result.status_code == 400 and "not shared" not in result.text
+    assert s.send("owner", "POST", COPY, headers=headers, raw='{"id":"x","id":"y","title":"Z"}').status_code == 400
+    s.doc["project"]["clips"][0]["label"] = "A new line"
+    latest = s.send("owner", "PUT", URL, s.doc, match)
+    assert latest.status_code == 200
+    assert s.send("owner", "POST", COPY, TARGET, match).status_code == 412
+    storage.audio_path(s.sources["owner"]).write_bytes(b"bad")
+    result = s.send("owner", "POST", COPY, TARGET, {"If-Match": latest.headers["etag"]})
+    assert result.status_code == 400 and "A new line" not in result.text
+    assert [p["id"] for p in library(s)] == [ID]
+
+
+@pytest.mark.parametrize("studio", [{"target": 10}], indirect=True)
+def test_project_copy_waits_for_recording_pins(studio):
+    s = studio
+    match = s.create()
+    assert s.send("owner", "POST", COPY, TARGET, match).status_code == 503
+    assert [p["id"] for p in library(s)] == [ID]
+    catalog.migrate(s.path, target=11)
+    assert s.send("owner", "POST", COPY, TARGET, match).status_code == 201

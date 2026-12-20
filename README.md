@@ -719,6 +719,36 @@ a timeline returns its current role in `X-Story-Role`. Owners rename with
 before the first full save. A stale tag returns 412 and a changed title
 or revision returns 409. A successful rename returns a fresh row and tag.
 
+### Make an independent copy
+
+In **Projects**, choose **Copy project**, give the copy a title and choose
+**Create copy**. Wait for any timeline changes to sync first. You can copy
+your own stories. A full-account Editor needs the Owner's **Independent
+copy** permission on that story. Refresh Projects after a grant changes.
+
+The copy appears under **Owned**. The current Editor tab stays on its
+original timeline. The new story starts private, with its own first
+revision and all the saved tracks, dialogue, clip settings and complete
+recordings used on that timeline. It includes the parts outside each trim.
+Members, invitations, voice permissions, approved mixes, private drafts,
+unplaced takes and version history stay behind. Removing an Editor or
+withdrawing permission prevents future copies. They keep copies already
+made, including the audio, even after the original clips are removed.
+
+If a reply is lost, **Refresh projects** and check **Owned** before
+trying again. Project titles can repeat. If the original changed, review
+it again before copying. Restore damaged recordings before retrying.
+
+The gateway accepts `POST /v1/projects/{project_id}/copy` with a fresh
+`id`, a `title` and the source's exact `If-Match` tag. The server reads
+the saved document, checks current permission and verifies the audio in
+one transaction. An existing destination ID cannot be overwritten. Each
+story links separately to the same stored recordings. Damage to those
+files affects every story using them. Back up the catalog and files together.
+Copying needs catalog version 11 or later. This feature adds no migration.
+Returning to the previous application removes the copy action and leaves
+completed copies available as ordinary projects.
+
 ### Private drafts across devices
 
 An Owner or Editor, including a guest Editor, can open **Private drafts**
@@ -921,7 +951,7 @@ The project Owner can use their own samples. Editors require a grant even
 for a sample they own. A demotion or removal ends every individual grant
 received on that story. Rejoining or returning to Editor starts with none.
 
-The mix, offline download, copy and voice picker workflows still need
+The mix, offline download and voice picker workflows still need
 integration. Existing samples require separate registration.
 
 The gateway serves `GET` and `POST` at `/v1/projects/{project_id}/permissions`

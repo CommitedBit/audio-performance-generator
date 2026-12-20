@@ -60,7 +60,19 @@ def _library(db: sqlite3.Connection, actor: str, project: str | None = None) -> 
         "WHERE :project IS NULL OR p.id = :project ORDER BY updatedAt DESC, p.title COLLATE NOCASE, p.id",
         {"actor": actor, "project": project},
     )
-    return [dict(row) for row in rows]
+    projects = [dict(row) for row in rows]
+    # A library hint only. The write transaction checks the role and grant
+    # again because either can change while the copy form is open.
+    if any(p["role"] == "editor" for p in projects) and db.execute("PRAGMA user_version").fetchone()[0] >= 11:
+        permitted = {r[0] for r in db.execute(
+            "SELECT g.project_id FROM editor_grants g JOIN projects p ON p.id = g.project_id "
+            "JOIN accounts a ON a.id = g.account_id WHERE a.kind = 'full' AND g.account_id = ? "
+            "AND g.permission = 'copy' AND g.grantor_id = p.owner_id", (actor,),
+        )}
+        for item in projects:
+            if item["role"] == "editor" and item["id"] in permitted:
+                item["canCopy"] = True
+    return projects
 
 
 def _issue(db: sqlite3.Connection, actor: str, fields: dict[str, str]) -> str:
@@ -98,6 +110,15 @@ def _command(
         if not identity or (expected and expected != [identity["id"]]):
             return error(401, "Sign in required")
         actor = identity["id"]
+        if route == "copy":
+            if not match:
+                return error(428, "Open the project before copying.")
+            raw, tag = story_documents.copy_project(db, actor, project_id, fields, match)
+            updated = db.execute("SELECT updated_at FROM project_activity WHERE project_id = ?",
+                                 (fields["id"],)).fetchone()[0]
+            return Response(raw, status_code=201, media_type="application/json", headers={
+                **NO_STORE, "ETag": tag, "X-Story-Role": "owner", "X-Story-Updated-At": str(updated),
+            })
         if route == _DRAFTS:
             if version < 12:
                 raise catalog.CatalogError("Private drafts unavailable")
@@ -162,6 +183,7 @@ async def project_document(request: Request, project_id: str) -> Response:
     return await _serve(request, _STORY, project_id)
 
 
+@router.post(_STORY + "/copy")
 @router.post(_STORY + "/title")
 @router.get(_STORY + "/permissions")
 @router.post(_STORY + "/permissions")

@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Session } from '../api/accounts';
-import { createProject, listProjects, openProject, renameProject, type LibraryProject } from '../api/library';
+import { CopyUnconfirmed, copyProject, createProject, listProjects, openProject, renameProject, type LibraryProject } from '../api/library';
 import useProjectStore from '../store/useProjectStore';
 import ProjectsPage from './ProjectsPage';
 
@@ -16,7 +16,10 @@ vi.mock('../api/accounts', async importOriginal => ({
   get currentSession() { return auth.session; },
 }));
 vi.mock('../api/library', () => ({
-  createProject: vi.fn(), listProjects: vi.fn(), openProject: vi.fn(), renameProject: vi.fn(),
+  CopyUnconfirmed: class extends Error {
+    constructor() { super('Copy unconfirmed. Refresh projects and check Owned before trying again.'); }
+  },
+  copyProject: vi.fn(), createProject: vi.fn(), listProjects: vi.fn(), openProject: vi.fn(), renameProject: vi.fn(),
 }));
 
 const account = { id: 'ada', name: 'Ada', kind: 'full', admin: false } as const;
@@ -217,4 +220,173 @@ it.each(['signed out', 'disabled'] as const)('makes no library request when %s',
   await mount([]);
   expect(listProjects).not.toHaveBeenCalled();
   expect(host.querySelector('a')?.getAttribute('href') ?? null).toBe(state === 'signed out' ? '/account' : null);
+});
+
+const granted = { ...editor, canCopy: true };
+const copied = { ...harbor, id: 'copy', title: 'My version', updatedAt: harbor.updatedAt! + 12000 };
+const titleField = () => host.querySelector<HTMLInputElement>('form input')!;
+
+it('offers copies to full Owners and only individually authorized Editors', async () => {
+  await mount([
+    { ...harbor, canCopy: false }, granted, { ...editor, id: 'late', title: 'Late', canCopy: false },
+    { ...editor, id: 'early', title: 'Early' }, { ...viewer, canCopy: true }, { ...listener, canCopy: true },
+  ]);
+  expect(button('Copy project Harbor')).toBeDefined();
+  await click('Shared');
+  expect(button('Copy project Noon')).toBeDefined();
+  for (const title of ['Late', 'Early', 'Dawn', 'Dusk']) expect(button('Copy project ' + title)).toBeUndefined();
+});
+
+it('never offers guests a copy even with a stale grant or a downloaded project', async () => {
+  auth.session = { ...account, kind: 'guest' };
+  await mount([harbor, granted], new Set([harbor.id, granted.id]));
+  await click('Downloaded');
+  expect(titles()).toHaveLength(2);
+  expect(button('Copy project Noon')).toBeUndefined();
+  expect(button('Copy project Harbor')).toBeUndefined();
+});
+
+it('copies the exact selected story, explains the boundary and shows a confirmed private row', async () => {
+  const source = { ...granted, title: 'Harbor', id: '99999999e' };
+  await mount([harbor, source]);
+  const editorState = useProjectStore.getState();
+  await click('Shared');
+  await search('Harbor');
+  await click('Copy project 99999999 · Harbor');
+  const form = host.querySelector('form')!;
+  expect(form.textContent).toContain('99999999 · Harbor');
+  expect(form.textContent).toMatch(/independent.*private/i);
+  expect(form.textContent).toMatch(/latest saved timeline.*dialogue.*full recordings/i);
+  expect(form.textContent).toMatch(/members.*voice permissions.*drafts.*approved mix.*unplaced takes/i);
+  expect(form.querySelector('label')?.textContent).toContain('Copy title');
+  expect(document.activeElement).toBe(titleField());
+  titleField().value = '  My version  ';
+  vi.mocked(copyProject).mockResolvedValueOnce(copied);
+  await click('Create copy');
+  expect(copyProject).toHaveBeenCalledExactlyOnceWith(source, copied.title, expect.any(AbortSignal));
+  expect(button('Owned')?.getAttribute('aria-selected')).toBe('true');
+  expect(titles()).toEqual(['My version', '11111111 · Harbor']);
+  expect(host.querySelector('time')?.dateTime).toBe(new Date(copied.updatedAt).toISOString());
+  expect(host.querySelector('[role=status]')?.textContent).toBe('Private copy created.');
+  expect(button('Open My version')).toBeDefined();
+  expect(listProjects).toHaveBeenCalledOnce();
+  expect(openProject).not.toHaveBeenCalled();
+  expect(useProjectStore.getState()).toBe(editorState);
+});
+
+it('blocks only the open source while timeline edits remain unconfirmed, even mid-form', async () => {
+  const clean = { ...useProjectStore.getState().project, id: harbor.id };
+  const server = { accountId: account.id, id: harbor.id, role: 'owner' as const, revision: 3, etag: 'tag', clean };
+  useProjectStore.setState({ project: { ...clean }, server });
+  await mount([harbor, beacon]);
+  expect(button('Copy project Harbor')?.disabled).toBe(true);
+  expect(host.textContent).toMatch(/save.*timeline.*before copying/i);
+  expect(button('Copy project Beacon')?.disabled).toBe(false);
+  act(() => useProjectStore.setState({ project: clean }));
+  await click('Copy project Harbor');
+  titleField().value = copied.title;
+  act(() => useProjectStore.setState({ saving: true }));
+  expect(button('Create copy')?.disabled).toBe(true);
+  await act(async () => host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true })));
+  expect(copyProject).not.toHaveBeenCalled();
+  act(() => useProjectStore.setState({ saving: false }));
+  vi.mocked(copyProject).mockResolvedValueOnce(copied);
+  await click('Create copy');
+  expect(copyProject).toHaveBeenCalledExactlyOnceWith(harbor, copied.title, expect.any(AbortSignal));
+});
+
+it('requires a legal title and lets the writer cancel without copying', async () => {
+  await mount([harbor]);
+  await click('Copy project Harbor');
+  for (const invalid of ['    ', 'a\0b', '🎵'.repeat(161)]) {
+    titleField().value = invalid;
+    await click('Create copy');
+    expect(host.querySelector('[role=alert]')?.textContent).toContain('160');
+  }
+  await click('Cancel');
+  expect(host.querySelector('form')).toBeNull();
+  expect(copyProject).not.toHaveBeenCalled();
+});
+
+it('sends one copy request for duplicate submits and retires a late reply on account switch', async () => {
+  await mount([harbor]);
+  await click('Copy project Harbor');
+  titleField().value = '🎵'.repeat(160);
+  let done!: (row: LibraryProject) => void;
+  vi.mocked(copyProject).mockReturnValue(new Promise(resolve => { done = resolve; }));
+  await act(async () => {
+    const form = host.querySelector('form')!;
+    for (let n = 0; n < 2; n++) form.dispatchEvent(new Event('submit', { bubbles: true }));
+  });
+  expect(copyProject).toHaveBeenCalledExactlyOnceWith(harbor, '🎵'.repeat(160), expect.any(AbortSignal));
+  expect(button('Create copy')?.disabled).toBe(true);
+  expect(titles()).toEqual(['Harbor']);
+  auth.session = { ...account, id: 'someone-else' };
+  await mount([beacon]);
+  expect(vi.mocked(copyProject).mock.calls[0][2].aborted).toBe(true);
+  await act(async () => done(copied));
+  expect(titles()).toEqual(['Beacon']);
+  expect(host.textContent).not.toContain('Private copy created');
+});
+
+it('drops revoked copy controls after a failed attempt and refreshes without replay', async () => {
+  await mount([granted]);
+  await click('Shared');
+  await click('Copy project Noon');
+  titleField().value = copied.title;
+  vi.mocked(copyProject).mockRejectedValueOnce(new Error('Check your access to this project.'));
+  await click('Create copy');
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('Check your access');
+  expect(host.textContent).not.toContain('Private copy created');
+  expect(titles()).toEqual([]);
+  vi.mocked(listProjects).mockResolvedValueOnce([editor]);
+  await click('Refresh projects');
+  await click('Shared');
+  expect(titles()).toEqual(['Noon']);
+  expect(button('Copy project Noon')).toBeUndefined();
+  expect(copyProject).toHaveBeenCalledOnce();
+  expect(openProject).not.toHaveBeenCalled();
+});
+
+it('directs a lost reply to unfiltered Owned without assuming success or creating a duplicate', async () => {
+  await mount([granted]);
+  await click('Shared');
+  await search('Noon');
+  await click('Copy project Noon');
+  titleField().value = copied.title;
+  vi.mocked(copyProject).mockRejectedValueOnce(new CopyUnconfirmed());
+  await click('Create copy');
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('Refresh projects and check Owned');
+  expect(host.textContent).not.toContain('Private copy created');
+  expect(titles()).toEqual([]);
+  expect(button('Create copy')).toBeUndefined();
+  vi.mocked(listProjects).mockResolvedValueOnce([copied, granted]);
+  await click('Refresh projects');
+  expect(button('Owned')?.getAttribute('aria-selected')).toBe('true');
+  expect(titles()).toEqual([copied.title]);
+  expect(copyProject).toHaveBeenCalledOnce();
+  expect(openProject).not.toHaveBeenCalled();
+});
+
+it('retires an open copy form when the same account loses full access', async () => {
+  await mount([granted]);
+  await click('Shared');
+  await click('Copy project Noon');
+  titleField().value = 'Private';
+  auth.session = { ...account, kind: 'guest' };
+  await click('Create copy');
+  expect(copyProject).not.toHaveBeenCalled();
+  await mount([granted]);
+  expect(button('Copy project Noon')).toBeUndefined();
+  expect(host.querySelector('form')).toBeNull();
+});
+
+it('blocks an unconfirmed timeline save without affecting another account’s project', async () => {
+  const clean = { ...useProjectStore.getState().project, id: harbor.id };
+  const server = { accountId: account.id, id: harbor.id, role: 'owner' as const, revision: 3, etag: 'tag', clean };
+  useProjectStore.setState({ project: clean, server, saveError: { message: 'Unconfirmed', retry: vi.fn() } });
+  await mount([harbor]);
+  expect(button('Copy project Harbor')?.disabled).toBe(true);
+  act(() => useProjectStore.setState({ server: { ...server, accountId: 'not-ada' } }));
+  expect(button('Copy project Harbor')?.disabled).toBe(false);
 });
