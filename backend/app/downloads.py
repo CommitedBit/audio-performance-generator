@@ -52,13 +52,7 @@ def _snapshot(db: sqlite3.Connection, request: Request, project: str) -> _Snapsh
     # order, never the author's personal library or unplaced takes.
     raw, tag = story_documents.open_story(db, actor, project)
     document = json.loads(raw)
-    durations = {c["audioId"]: c["sourceDuration"] for c in document["project"]["clips"]}
-    pins = {source: (suffix, digest) for source, suffix, digest in db.execute(
-        "SELECT m.source_id, h.suffix, h.sha256 FROM project_audio p "
-        "JOIN media m ON m.id=p.media_id JOIN recording_hashes h ON h.media_id=m.id WHERE p.project_id=?",
-        (project,),
-    )}
-    audio = [story_audio.Attachment(source, duration, pins.get(source)) for source, duration in durations.items()]
+    audio = list(story_audio.attachments(db, project, document["project"]["clips"]).values())
     return _Snapshot(actor, role, document, tag, audio)
 
 

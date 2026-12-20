@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners and individually authorized Editors can request a private
+  stereo WAV of a saved revision from the gateway. Edits made during
+  rendering stay out of that mix. A missing source stops the entire
+  request and identifies the recording to repair.
 - Editors can finish syncing changes online after losing offline access.
   A downgrade holds edits and private drafts on the device. A delayed
   Projects response in another tab can no longer reopen a withdrawn
