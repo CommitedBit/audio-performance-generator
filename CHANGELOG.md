@@ -8,6 +8,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 
 ## [Unreleased]
 
+### Fixed
+- Generation rejects nonfinite numbers and invalid provider controls with HTTP
+  422 before queueing work, including out-of-range and fractional step counts.
+
 ## [0.3.2] - 2026-11-07
 
 ### Added
