@@ -43,6 +43,7 @@ export interface ProjectState {
     clean: Project;
     editReceipts?: boolean;
     mergeEdits?: boolean;
+    appendTakes?: boolean;
     liveVisit?: symbol;
     activity?: boolean;
     liveStopped?: 'denied' | 'diverged';

@@ -974,10 +974,16 @@ Voice. Gain starts at one and both fades start at zero. While the request
 is pending, you can keep writing or leave. The request may still finish.
 It leaves the approved mix unchanged.
 
+When two Editors add takes together, the gateway places them in the
+order it commits them. If Voice ends at 12 seconds and a two-second
+line arrives first, the next line starts at 14 seconds. Overlapping
+clips keep their positions. Music and effects use their own track ends.
+
 If the reply is lost, select **Retry placement**. The gateway checks the
 same recording again. A simultaneous request from another device or a
-retry cannot add it twice. Reopen the story if the shared timeline changed
-elsewhere. A later edit or removal survives a retry.
+retry cannot add it twice. If someone edited an existing clip or the
+gateway cannot verify the intervening changes, reopen the story to check
+the timeline. A later edit or removal survives a retry.
 
 With catalog 14, send `POST /v1/projects/{id}/takes/{audioId}/place`
 from the configured origin with an empty JSON object, the session cookie,
@@ -987,6 +993,15 @@ The first placement requires an exact match. A stale first request gets
 412. A replay of a recorded placement returns the current timeline, role
 and ETag without another write. A removed placement gets 409. An ordinary
 project save cannot publish a new private job in place of this action.
+
+With catalog 16, a project read or live snapshot advertising
+`X-Story-Append: 1` also accepts the open ETag in `X-Story-Base` in
+place of `If-Match`. This allows concurrent additions only when each
+intervening revision is a verified placement. A successful reply returns
+the updated story, role and ETag, echoes the original `X-Story-Base`
+and identifies this take with `X-Story-Clip-Id`. A retry can include
+later additions. A stale or unprovable base gets 412. Reopen after a
+gateway downgrade to resume with the older protocol.
 
 #### Draft API
 

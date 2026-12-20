@@ -1214,3 +1214,36 @@ it('keeps distinct timing options visible below one microsecond', async () => {
   expect(values[2].textContent).toBe('0.5 s');
   expect(values[5].textContent).toBe('0.50000001 s');
 });
+
+it('resumes live reads after two appends without sending another edit or losing the draft', async () => {
+  takes.mockResolvedValueOnce(Response.json({ takes: [late], next: null }));
+  const receive = await follow();
+  const upgrade = liveStory(2);
+  const doc = await upgrade.clone().json();
+  upgrade.headers.set('X-Story-Append', '1');
+  suspend();
+  await act(async () => receive(upgrade));
+  const previous = checkCursor(2, 2);
+  const save = suspend();
+  act(() => button('Add to timeline').click());
+  expect(previous.aborted).toBe(true);
+  const input = host.querySelector('textarea')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'My line');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const first = doc.project.clips[0];
+  doc.project.clips.push({ ...first, audioId: 'peer', id: 'peer', start: 1 },
+    { ...first, audioId: late.audioId, id: 'line', start: 2, duration: 3, sourceDuration: 3 });
+  const next = suspend();
+  await act(async () => save(Response.json(doc, { headers: { ETag: tag(4), 'X-Story-Role': 'editor',
+    'X-Story-Base': tag(2), 'X-Story-Clip-Id': 'line' } })));
+  expect(host.textContent).toContain('Added to timeline');
+  expect(host.querySelector('textarea')?.value).toBe('My line');
+  expect(request).toHaveBeenCalledTimes(5);
+  checkCursor(4, 4);
+  expect(store.getState().project.clips.map(c => c.start)).toEqual([0, 1, 2]);
+  suspend();
+  await act(async () => next(Response.json(doc, { headers: { ETag: tag(5), 'X-Story-Role': 'editor' } })));
+  expect(store.getState().server?.appendTakes).toBe(false);
+});

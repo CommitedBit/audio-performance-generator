@@ -184,15 +184,22 @@ def _command(
             elif route == _PLACE:
                 if fields != {}:
                     raise ValueError
-                if not match:
+                if not match and not bases:
                     return error(428, "Open the project before placing a take.")
-                raw, tag = story_documents.place_take(db, actor, project_id, resource, match)
+                if match and bases:
+                    raise story_documents.StaleRevision
+                raw, tag, clip_id = story_documents.place_take(
+                    db, actor, project_id, resource, bases or match, append=bool(bases),
+                )
+                if bases:
+                    headers.update({"X-Story-Base": bases[0], "X-Story-Clip-Id": clip_id})
             elif fields is None:
                 raw, tag = story_documents.open_story(db, actor, project_id)
                 if version >= 16:
                     headers["X-Story-Live"] = "1"
                     headers["X-Story-Activity"] = "1"
                     headers["X-Story-Merge"] = "1"
+                    headers["X-Story-Append"] = "1"
             else:
                 if project_id is not None and not match:
                     return error(428, "Open the project before saving.")
@@ -322,7 +329,8 @@ def _live_read(request: Request, project: str) -> Response:
                 return Response(status_code=204, headers=headers)
             raw, tag = snapshot
             return Response(raw, media_type="application/json", headers={
-                **headers, "X-Story-Edits": "1", "X-Story-Activity": "1", "X-Story-Merge": "1", "ETag": tag,
+                **headers, "X-Story-Edits": "1", "X-Story-Activity": "1", "X-Story-Merge": "1",
+                "X-Story-Append": "1", "ETag": tag,
             })
     except PermissionError:
         return error(403, "Action unavailable")

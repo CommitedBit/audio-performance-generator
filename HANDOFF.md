@@ -295,7 +295,12 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     while they retain editing rights. Catalog 14 adds explicit placement.
     The gateway checks current permissions and records the new clip and
     its receipt in one transaction. Older takes without a saved prompt
-    use a type label. Shared edits after placement can require reopening.
+    use a type label. With catalog 16, concurrent additions follow commit
+    order on the first matching track. Retry can confirm a clip even if
+    another take followed it. Other shared edits, missing history or an
+    older gateway can require reopening. Measure long append chains under
+    contention before release. Verification reads intervening snapshots
+    while holding the catalog writer lock.
   - Dialogue drafts can store an approved catalog voice. Only local
     Chatterbox serves these references. The worker checks permission again
     after waiting for the model and fails on a changed sample. Withdrawal

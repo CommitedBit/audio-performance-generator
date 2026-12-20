@@ -8,12 +8,12 @@ from . import catalog, records, roles, story_audio
 
 _PAGE_SIZE = 20
 # A source ID alone proves neither ownership nor the project of origin.
-_OWN = (
+_SOURCES = (
     " FROM generation_jobs j JOIN media m ON m.id=j.media_id AND m.kind='audio' "
     "AND m.owner_id=j.account_id AND m.source_id=j.audio_id "
     "JOIN private_takes t ON t.media_id=m.id AND t.project_id=j.project_id "
-    "WHERE j.account_id=? AND j.project_id=? AND j.status='done' "
 )
+_OWN = _SOURCES + "WHERE j.account_id=? AND j.project_id=? AND j.status='done' "
 # Removing a clip does not make a recording private again. It can remain
 # audible in an earlier revision or an independent copy. Both media_id
 # columns are NOT NULL. Read each set once instead of scanning the entire
@@ -94,6 +94,20 @@ def placement(db: sqlite3.Connection, actor: str, project: str, source: str) -> 
     if row is None:
         raise PermissionError
     return row
+
+
+def placed(db: sqlite3.Connection, project: str, clip: dict, base: int) -> sqlite3.Row | None:
+    """Check a prior author's recording and receipt without granting access to their unplaced work."""
+    # A PUT can restore an old clip with its original marker after removal.
+    # It cannot be a first placement if a prior version already used the audio.
+    return db.execute(
+        "SELECT j.kind, j.duration, p.prompt" + _SOURCES +
+        "JOIN take_placements p ON p.media_id=m.id JOIN recording_hashes h ON h.media_id=m.id "
+        "WHERE j.status='done' AND j.project_id=? AND j.audio_id=? AND p.clip_id=? "
+        "AND (h.suffix,j.mime) IN (('.wav','audio/wav'),('.mp3','audio/mpeg')) "
+        "AND NOT EXISTS (SELECT 1 FROM version_audio v WHERE v.project_id=j.project_id "
+        "AND v.revision<=? AND v.media_id=m.id)", (project, clip["audioId"], clip["id"], base),
+    ).fetchone()
 
 
 def require_placed(db: sqlite3.Connection, actor: str, project: str, added: set[str]) -> None:
