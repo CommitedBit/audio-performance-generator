@@ -47,10 +47,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it('opens only the timeline and shares one fresh verification across simultaneous clips', async () => {
+it('opens the verified timeline and author drafts and shares verification across simultaneous clips', async () => {
   const hashes = saved.audio.map(f => vi.spyOn(f.blob, 'arrayBuffer'));
   const result = await open();
-  expect(Object.keys(result).sort()).toEqual(['checkedAt', 'load', 'project']);
+  expect(Object.keys(result).sort()).toEqual(['checkedAt', 'drafts', 'etag', 'load', 'project']);
+  expect(result.drafts).toEqual(saved.drafts);
+  expect(result.etag).toBe(saved.etag);
   expect(result.checkedAt).toBe(checkedAt);
   expect(result.project).toMatchObject(saved.document.project);
   expect(result.project.clips[1]).toMatchObject({ projectId: 'sea', blobId: 'sea:a' });

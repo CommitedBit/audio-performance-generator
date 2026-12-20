@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Offline projects remember moves, trims, gain, fades and private draft
+  text in this browser after a restart. Wait for **Saved on this device**
+  before closing. These edits still need server sync.
 - Owners and individually authorized Editors, including guests, can
   download a saved project, full recordings and their own drafts to
   this browser. Projects checks the stored files before showing a

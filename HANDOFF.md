@@ -299,6 +299,13 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     download**. Relaunch offline and confirm the complete mix plays.
     Verify **Lock downloads** and signing out in a second window both
     hide the private timeline. Repeat as an individually granted guest.
+  - Move a clip, trim each edge, change gain and fades and edit private
+    text offline. Wait for **Saved on this device**. Restart offline,
+    compare playback, edit IDs, drafts and preferences. Check another
+    account on the same device and switch back. Exercise a full store,
+    retry and a competing window. Pending work prevents replacement.
+    Upload, expired access renewal and repairing a changed download
+    with pending local edits remain open.
   - In a persistent browser profile on a dedicated secure origin, load
     the production build with accounts. Wait for **Editor available
     offline** in Projects. Close all windows and stop the test server.

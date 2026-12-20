@@ -44,7 +44,7 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   Use a dedicated origin. An added bundle chunk needs an explicit cache
   decision. Only public build bytes belong here. Keep session checks, API
   calls and online media requests on the network. Only a failed initial
-  transport check in a controlled tab can offer private offline playback.
+  transport check in a controlled tab can offer private offline editing.
   HTTP errors and unreadable session responses keep the public shell
   empty. A failure during online editing must still hide private work.
   Check the active worker before reporting availability.
@@ -68,6 +68,16 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   Play. Share one inspection among simultaneous clip loads. A missing
   source must fail the whole mix. Never fall back to a server or legacy
   cache. Abort the visit and reset the timeline on close or access loss.
+- Keep offline changes separate from the verified package. Use
+  `downloadLock.ts` to exclude replacement while editing. Without Web
+  Locks, allow playback only. Check for pending work before staging a
+  replacement. `offlineWork.ts` binds edits and each author's submissions
+  to the account, project, revision, ETag and package digest. Compare
+  the previous generation in the same transaction as the write.
+  `offlineSession.ts` serializes snapshots and acknowledges only a
+  committed generation. Hide on access loss immediately and let
+  accepted writes finish under the original key. Keep online autosave,
+  generation, presence and draft requests out of the offline tree.
 - `frontend/src/api/projectJobs.ts` watches a single account's project
   request. Abort retires the watcher. Only the explicit cancel action can
   send DELETE. An uncertain POST or DELETE must never trigger an automatic

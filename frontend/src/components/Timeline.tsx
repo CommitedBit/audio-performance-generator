@@ -13,7 +13,7 @@ import './Timeline.css';
 
 const PIXELS_PER_SEC = 100;
 
-type Offline = { load: LoadAudio; signal: AbortSignal };
+type Offline = { load: LoadAudio; signal: AbortSignal; editable?: boolean };
 const localSource = Symbol();
 type PlaybackClip = Clip & { [localSource]?: Offline };
 
@@ -68,8 +68,13 @@ onAccessPaused(stopPrivateAudio);
 
 export default function Timeline({ offline }: { offline?: Offline }) {
   const server = useProjectStore(s => s.server);
-  const readOnly = !!offline || timelineLocked(server);
   const project = useProjectStore(s => s.project);
+  const local = offline?.signal;
+  const [retired, setRetired] = useState<AbortSignal>();
+  const closed = !!local && (local.aborted || retired === local);
+  // Offline changes need a matching base and durable, individually replayable edits.
+  const readOnly = timelineLocked(server) || (!!offline && (offline.editable !== true ||
+    closed || !server?.editReceipts || server.id !== project.id));
   const rawClips = useProjectStore(s => s.project.clips);
   const clips = useMemo(() => orderedClips(rawClips), [rawClips]);
   const updateClip = useProjectStore(s => s.updateClip);
@@ -89,20 +94,18 @@ export default function Timeline({ offline }: { offline?: Offline }) {
     message = `${clipLocation(affected, project.tracks)} — ${reasons[issue.reason]} ${action}`;
   }
 
-  const activeEdit = useRef<AbortController | null>(null);
+  const activeEdit = useRef<() => void>(null);
   const [preview, setPreview] = useState<{ clip: Clip; patch: Partial<Clip> } | null>(null);
-  const peers = useProjectActivity(!readOnly && project === server?.clean ? server : undefined, preview);
+  const peers = useProjectActivity(!offline && !readOnly && project === server?.clean ? server : undefined, preview);
 
-  // A release after navigating away must never commit the abandoned edit.
-  useLayoutEffect(() => () => activeEdit.current?.abort(), []);
+  // Retire a held gesture when the visit ends or permission changes.
+  useLayoutEffect(() => () => activeEdit.current?.(), [local, readOnly]);
 
   // The engine outlives this component; leaving the editor stops what it plays.
   // Bind to the mount so a late cleanup or completion cannot stop the next account.
   const [account] = useState(() => currentSession === 'disabled' ? undefined : accountSignal());
-  const local = offline?.signal;
   const scope = local ?? account;
   const visit = useRef<AbortSignal>(null);
-  const [retired, setRetired] = useState<AbortSignal>();
   const stop = useCallback(() => {
     if (scope?.aborted) return;
     if (local) stopPrivateAudio();
@@ -118,7 +121,12 @@ export default function Timeline({ offline }: { offline?: Offline }) {
       const current = useProjectStore.getState();
       if (current.project === project && current.playing) setPlaying(false);
     };
-    const abort = () => { close(); setRetired(local); };
+    const abort = () => {
+      // The pointer may release before React has rendered the lock.
+      activeEdit.current?.();
+      close();
+      setRetired(local);
+    };
     local.addEventListener('abort', abort, { once: true });
     return () => {
       local.removeEventListener('abort', abort);
@@ -127,7 +135,6 @@ export default function Timeline({ offline }: { offline?: Offline }) {
   }, [local, project, setPlaying]);
   useEffect(() => onAccountChange(() => setFailure(undefined)), []);
 
-  const closed = !!local && (local.aborted || retired === local);
   const play = () => {
     if (playing || closed || scope?.aborted) return;
     const active = () => {
@@ -161,7 +168,7 @@ export default function Timeline({ offline }: { offline?: Offline }) {
 
   const beginEdit = (e: React.PointerEvent<HTMLDivElement>, target: Clip, side?: TrimSide) => {
     e.stopPropagation();
-    if (activeEdit.current || e.button !== 0 || !e.isPrimary) return;
+    if (local?.aborted || activeEdit.current || e.button !== 0 || !e.isPrimary) return;
     e.preventDefault();
     const before = useProjectStore.getState();
     if (before.project !== project || readOnly) return;
@@ -174,8 +181,7 @@ export default function Timeline({ offline }: { offline?: Offline }) {
     if (!clip || server !== before.server) return;
     const { pointerId, clientX } = e;
     const controller = new window.AbortController();
-    activeEdit.current = controller;
-    const resume = holdUpdates();
+    const resume = offline ? undefined : holdUpdates();
     if (resume) controller.signal.addEventListener('abort', resume, { once: true });
     const options = { signal: controller.signal };
     let moved = false;
@@ -195,6 +201,7 @@ export default function Timeline({ offline }: { offline?: Offline }) {
       activeEdit.current = null;
       setPreview(null);
     };
+    activeEdit.current = cancel;
     const finish = (ev: PointerEvent) => {
       if (ev.pointerId !== pointerId) return;
       cancel();

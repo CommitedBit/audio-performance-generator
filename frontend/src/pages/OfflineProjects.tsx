@@ -2,12 +2,20 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { projectLabels } from '../api/accounts';
 import { offlineMarker } from '../api/accountScope';
 import { openOffline } from '../api/offlineFiles';
+import { holdDownload } from '../api/downloadLock';
+import { readWork, OfflineWorkError, type WorkBase } from '../api/offlineWork';
 import { editorWindow, offlineLibrary, lockDownloads, type Entry, type OfflineLibrary } from '../api/offlineLibrary';
 import { OfflineFileError } from '../engine/ClipAudioError';
 import Timeline from '../components/Timeline';
+import ClipSettings from '../components/ClipSettings';
+import OfflineDrafts from '../components/OfflineDrafts';
+import { offlineSession, type LocalSave } from '../store/offlineSession';
 import store from '../store/useProjectStore';
 
-type Opened = { entry: Entry; signal: AbortSignal; load: Awaited<ReturnType<typeof openOffline>>['load'] };
+type Opened = {
+  entry: Entry; drafts: WorkBase['drafts']; session: ReturnType<typeof offlineSession>;
+  audio: { signal: AbortSignal; load: Awaited<ReturnType<typeof openOffline>>['load']; editable: boolean };
+};
 const expired = (entry: Entry) => entry.role === 'editor' &&
   (Date.now() < entry.checkedAt || Date.now() >= entry.checkedAt + editorWindow);
 const renew = 'Reconnect and download again to check your offline permission.';
@@ -15,6 +23,7 @@ const renew = 'Reconnect and download again to check your offline permission.';
 export default function OfflineProjects({ retry, local }: { retry: () => void; local: boolean }) {
   const [library, setLibrary] = useState<OfflineLibrary>();
   const [opened, setOpened] = useState<Opened>();
+  const [progress, setProgress] = useState<LocalSave>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const visit = useRef<AbortController>(null);
@@ -26,6 +35,7 @@ export default function OfflineProjects({ retry, local }: { retry: () => void; l
     selected.current = null;
     store.setState(store.getInitialState(), true);
     setOpened(undefined);
+    setProgress(undefined);
     setBusy(false);
   }, []);
 
@@ -97,27 +107,46 @@ export default function OfflineProjects({ retry, local }: { retry: () => void; l
     selected.current = entry;
     const controller = visit.current = new AbortController();
     const { signal } = controller;
+    const lock = new AbortController();
+    const release = () => lock.abort();
+    signal.addEventListener('abort', release, { once: true });
     try {
-      const { project, load } = await openOffline(library.accountId, entry, signal);
-      if (signal.aborted) return;
-      if (!library.current()) return hide();
-      // Use the normal locked timeline without mounting autosave, generation
-      // or a live visit. Playback has its own private local source loader.
-      const server = { accountId: library.accountId, id: entry.id, clean: project,
-        revision: entry.revision, role: 'viewer' as const, etag: '' };
-      store.setState({ project, server });
-      setOpened({ entry, signal, load });
+      const { accountId } = library;
+      const current = () => {
+        if (signal.aborted) return false;
+        if (!library.current()) hide();
+        else if (expired(entry)) { close(); setError(renew); }
+        return !signal.aborted;
+      };
+      const access = await holdDownload(accountId, entry.id, 'exclusive', lock.signal);
+      if (access === 'busy') {
+        throw new OfflineFileError('This project is active in another window. Close it and try again.');
+      }
+      if (!current()) return;
+      const { project, load, drafts, etag } = await openOffline(accountId, entry, signal);
+      if (!current()) return;
+      const base = { accountId, ref: entry, project, drafts, etag };
+      const restored = await readWork(base, signal);
+      if (!current()) return;
+      const editable = access === 'held';
+      const session = offlineSession(base, restored, signal, current, setProgress, editable ? lock : undefined);
+      // An editable session releases the file after its last accepted write.
+      if (session) signal.removeEventListener('abort', release);
+      setOpened({ entry, drafts, session, audio: { signal, load, editable } });
       setBusy(false);
     } catch (reason) {
       if (signal.aborted) return;
       if (!library.current()) return hide();
       close();
-      setError(reason instanceof OfflineFileError ? reason.message : 'Could not open this download. Reconnect and try again.');
+      setError(reason instanceof OfflineFileError || reason instanceof OfflineWorkError
+        ? reason.message : 'Could not open this download. Reconnect and try again.');
     }
   }
 
   const projects = library?.projects ?? [];
   const label = projectLabels(projects);
+  const unsaved = progress?.work !== progress?.saved;
+  const changed = progress && (progress.work.edits.length > 0 || Object.keys(progress.work.drafts).length > 0);
   return <>
     <header className="appbar"><strong>Audio Performance Generator</strong></header>
     <main className="offline-projects">
@@ -125,18 +154,33 @@ export default function OfflineProjects({ retry, local }: { retry: () => void; l
         <div className="spacer">
           <h1>{opened?.entry.title ?? 'Offline editor'}</h1>
           <span className="muted small" role="status">{opened
-            ? 'Offline playback · Revision ' + opened.entry.revision + ' on this device'
+            ? 'Offline editor · Revision ' + opened.entry.revision + ' on this device'
             : busy ? 'Checking recordings…' : 'Server unavailable. Retry when connected.'}</span>
+          {progress && changed && <div className="small" role="status">
+            {unsaved ? !progress.error && 'Saving on this device…'
+              : <><strong>Saved on this device</strong> · <span>Waiting to sync with server</span></>}
+            {progress.work.edits.length > 0 && progress.work.edits === progress.saved.edits &&
+              <div className="muted">Timeline saved locally</div>}
+          </div>}
         </div>
-        {opened && <button onClick={close}>Close project</button>}
-        {library && <button onClick={() => { lockDownloads(); hide(); }}>Lock downloads</button>}
-        <button onClick={() => {
+        {opened && <button disabled={unsaved} onClick={close}>Close project</button>}
+        {library && <button disabled={unsaved && !progress?.error} onClick={() => {
+          if (unsaved && !window.confirm('Lock downloads and lose unsaved changes in this window?')) return;
+          lockDownloads();
+          hide();
+        }}>Lock downloads</button>}
+        <button disabled={unsaved} onClick={() => {
           close();
           if (library) history.replaceState(history.state, '', '/projects');
           retry();
         }}>Retry</button>
       </section>
       {error && <p className="error" role="alert">{error}</p>}
+      {opened && !opened.session && <p role="status">Playback only. Editing needs a browser with Web Locks.</p>}
+      {opened?.session && progress?.error && <div className="row">
+        <span className="error" role="alert">{progress.error} Keep this window open and retry.</span>
+        <button onClick={opened.session.retry}>Retry save</button>
+      </div>}
       {!opened && projects.length > 0 && (
         <section className="panel" aria-label="Downloaded projects">
           <h2>Downloaded projects</h2>
@@ -150,7 +194,11 @@ export default function OfflineProjects({ retry, local }: { retry: () => void; l
           </div>)}
         </section>
       )}
-      {(opened || projects.length === 0) && <Timeline key={opened?.entry.id ?? ''} offline={opened} />}
+      {(opened || projects.length === 0) && <Timeline key={opened?.entry.id ?? ''} offline={opened?.audio} />}
+      {opened?.session && progress && <>
+        <ClipSettings />
+        <OfflineDrafts originals={opened.drafts} edit={opened.session.edit} progress={progress} />
+      </>}
     </main>
   </>;
 }
