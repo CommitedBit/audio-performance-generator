@@ -1,17 +1,20 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { accountSignal, onAccessPaused, pausePlayback } from '../api/accountScope';
-import { HistoryError, nameVersion, playVersion, validName, versions, type SavedVersion } from '../api/versions';
-import projects, { type ProjectState } from '../store/useProjectStore';
+import { HistoryError, nameVersion, playVersion, restoreVersion, validName, versions, type SavedVersion } from '../api/versions';
+import projects, { timelineLocked, type ProjectState } from '../store/useProjectStore';
 import './VersionHistory.css';
 
 type Server = NonNullable<ProjectState['server']>;
-type Action = { item: SavedVersion; kind: 'play' } | { item: SavedVersion; kind: 'name'; name: string };
+type Restored = { from: number; etag: string };
+type Action = { item: SavedVersion; kind: 'play' } | { item: SavedVersion; kind: 'name'; name: string }
+  | { item: SavedVersion; kind: 'restore'; source: Server };
 type Page = {
   cursors: number[];
   rows?: SavedVersion[];
   more?: boolean;
   media?: { blob: Blob; revision: number };
-  busy?: 'loading' | 'saving' | 'playing';
+  busy?: 'loading' | 'saving' | 'playing' | 'restoring';
+  ahead?: boolean;
   error?: string;
 };
 
@@ -70,8 +73,47 @@ function NameForm({ item, cancel, save }: { item: SavedVersion; cancel: () => vo
   </form>;
 }
 
-function SavedVersions({ server }: { server: Server }) {
+function cleanVisit(state: ProjectState, server: Server) {
+  return state.server === server && server.role === 'owner' && !!server.liveVisit && state.project === server.clean &&
+    state.project.id === server.id && !state.gesture && !state.saving && !state.saveError && !state.pendingEdits.length;
+}
+
+// Claim the exact acknowledged snapshot before any asynchronous work.
+// Continue role checks, but defer timeline updates until the receipt so
+// the live stream cannot install the restore ahead of its confirmation.
+async function restore(source: Server, item: SavedVersion, signal: AbortSignal) {
+  const restoring = Symbol();
+  const pending = { ...source, restoring };
+  const release = () => {
+    const { server } = projects.getState();
+    if (server?.restoring === restoring) projects.setState({ server: { ...server, restoring: undefined } });
+  };
+  pausePlayback();
+  if (signal.aborted || !navigator.onLine || timelineLocked(source) ||
+    !cleanVisit(projects.getState(), source)) throw new HistoryError('changed');
+  signal.addEventListener('abort', release, { once: true });
+  try {
+    projects.setState({ server: pending, playing: false });
+    const receipt = await restoreVersion({ id: source.id, accountId: source.accountId, signal }, item, source.etag);
+    signal.throwIfAborted();
+    pausePlayback();
+    if (signal.aborted || !navigator.onLine || !cleanVisit(projects.getState(), pending)) throw new HistoryError('changed');
+    // One store notification. Autosave must never see the restored project
+    // paired with the old baseline, even for a single tick.
+    projects.setState({ server: { ...source, ...receipt, placement: undefined }, project: receipt.clean,
+      selectedClipId: undefined, playing: false });
+    return receipt.etag;
+  } finally {
+    signal.removeEventListener('abort', release);
+    release();
+  }
+}
+
+function SavedVersions({ server, reconnecting, restored }: {
+  server: Server; reconnecting: boolean; restored: (result?: Restored) => void;
+}) {
   const { accountId, id, liveVisit, etag, revision } = server;
+  const ready = projects(state => cleanVisit(state, server)) && !timelineLocked(server) && !reconnecting;
   const [page, show] = useState<Page>({ cursors: [] });
   const [editing, edit] = useState<number>();
   const send = useRef<(cursors: number[], action?: Action) => void>(null);
@@ -96,9 +138,9 @@ function SavedVersions({ server }: { server: Server }) {
     const session = accountSignal();
     async function run(cursors: number[], action?: Action) {
       // A delayed page or render cannot replace a newer choice. Never
-      // submit a second name change while its receipt is outstanding.
+      // submit a second change while its receipt is outstanding.
       if (writing || session.aborted) return;
-      writing = action?.kind === 'name';
+      writing = action?.kind === 'name' || action?.kind === 'restore';
       rendering = false;
       pending?.abort();
       pending = new AbortController();
@@ -106,8 +148,14 @@ function SavedVersions({ server }: { server: Server }) {
       const scope = { accountId, id, signal };
       edit(undefined);
       show(p => action ? { ...p, media: undefined, error: undefined,
-        busy: writing ? 'saving' : 'playing' } : { cursors, busy: 'loading' });
+        busy: action.kind === 'restore' ? 'restoring' : writing ? 'saving' : 'playing' } : { cursors, busy: 'loading' });
       try {
+        if (action?.kind === 'restore') {
+          restored();
+          const tag = await restore(action.source, action.item, signal);
+          restored({ from: action.item.revision, etag: tag });
+          return;
+        }
         if (action?.kind === 'play') {
           pausePlayback();
           rendering = true;
@@ -122,12 +170,15 @@ function SavedVersions({ server }: { server: Server }) {
         // A response from an older snapshot must not label it current.
         if (!cursors.length && revision && (!next.rows.length || next.rows[0].revision < revision ||
           (next.rows[0].revision === revision && next.rows[0].version !== etag))) throw new HistoryError('changed');
-        show({ ...next, cursors });
+        show({ ...next, cursors, ahead: !cursors.length && next.rows[0]?.revision > revision });
       } catch (error) {
         if (signal.aborted) return;
         const code = error instanceof HistoryError && error.message;
         if (code === 'access') show({ cursors: [], error: 'History access unavailable.' });
         else if (code === 'changed') show({ cursors: [], error: 'Version changed or expired. Refresh history.' });
+        else if (action?.kind === 'restore') show({ cursors: [], error: code === 'recording'
+          ? 'A recording is unavailable. Check the saved files and refresh history.'
+          : 'Restore unconfirmed. Refresh history and check the current version before trying again.' });
         else if (action?.kind === 'play') show(p => ({ ...p, busy: undefined, error: code === 'recording'
           ? 'A recording is unavailable. Check the saved files and try again.' : 'Playback unavailable. Try again.' }));
         else show({ cursors: [], error: action
@@ -147,17 +198,18 @@ function SavedVersions({ server }: { server: Server }) {
       pending?.abort();
       send.current = null;
     };
-  }, [accountId, id, liveVisit, etag, revision]);
+  }, [accountId, id, liveVisit, etag, revision, restored]);
 
-  const { rows, more, busy, cursors, media, error } = page;
+  const { rows, more, busy, cursors, media, error, ahead } = page;
   const save = (item: SavedVersion, name: string) => send.current?.(cursors, { kind: 'name', item, name });
   return <>
     <div className="row">
       <p className="muted spacer">Replaced versions stay for 30 days. Named versions stay until you remove the name.</p>
-      <button type="button" disabled={busy === 'saving'} onClick={() => send.current?.([])}>Refresh history</button>
+      <button type="button" disabled={busy === 'saving' || busy === 'restoring'} onClick={() => send.current?.([])}>Refresh history</button>
     </div>
     {busy && <p role="status">{busy === 'playing' ? 'Preparing playback…'
-      : busy === 'saving' ? 'Saving name…' : 'Loading versions…'}</p>}
+      : busy === 'restoring' ? 'Restoring version…' : busy === 'saving' ? 'Saving name…' : 'Loading versions…'}</p>}
+    {ahead && <p role="status">Wait for the live timeline to catch up or reopen this project before restoring.</p>}
     {error && <p role="alert" className="error">{error}</p>}
     {rows?.length === 0 && <p role="status">No saved versions on this page.</p>}
     <ol>
@@ -174,6 +226,17 @@ function SavedVersions({ server }: { server: Server }) {
             </div>
             <button type="button" disabled={!!busy} aria-label={'Play version ' + n}
               onClick={() => send.current?.(cursors, { kind: 'play', item })}>Play</button>
+            {date && <button type="button" aria-label={'Restore version ' + n}
+              disabled={!ready || !!busy || ahead || editing !== undefined || n >= revision}
+              onClick={() => {
+                if (!cleanVisit(projects.getState(), server) || !navigator.onLine) return;
+                if (window.confirm('Restore version ' + n + ' as version ' + (revision + 1) +
+                  '? This changes the shared timeline. Later edits stay in history under the usual 30-day and naming rules. ' +
+                  'Current Editors and Viewers can access these recordings again. ' +
+                  'Permissions, the approved Listener mix and private drafts stay unchanged.')) {
+                  send.current?.(cursors, { kind: 'restore', item, source: server });
+                }
+              }}>Restore</button>}
             <button type="button" disabled={!!busy} aria-label={(item.name ? 'Rename' : 'Name') + ' version ' + n}
               onClick={() => edit(n)}>{item.name ? 'Rename' : 'Name'}</button>
             {item.name && <button type="button" disabled={!!busy} aria-label={'Remove name from version ' + n}
@@ -193,19 +256,22 @@ function SavedVersions({ server }: { server: Server }) {
     <div className="row">
       {!!cursors.length && <button type="button" disabled={!!busy}
         onClick={() => send.current?.(cursors.slice(0, -1))}>Newer versions</button>}
-      {more && rows && <button type="button" disabled={!!busy}
+      {more && rows && <button type="button" disabled={!!busy || ahead}
         onClick={() => send.current?.([...cursors, rows[rows.length - 1].revision])}>Older versions</button>}
     </div>
   </>;
 }
 
-export default function VersionHistory({ server, dirty }: { server: Server; dirty: boolean }) {
+export default function VersionHistory({ server, dirty, reconnecting }: {
+  server: Server; dirty: boolean; reconnecting: boolean;
+}) {
+  const [result, restored] = useState<Restored>();
   const [online, setOnline] = useState(navigator.onLine);
   const [visit, setVisit] = useState<Pick<Server, 'id' | 'accountId' | 'liveVisit'>>();
   const open = visit?.id === server.id && visit.accountId === server.accountId && visit.liveVisit === server.liveVisit;
   useLayoutEffect(() => {
     const session = accountSignal();
-    const close = () => setVisit(undefined);
+    const close = () => { setVisit(undefined); restored(undefined); };
     const offline = () => { close(); setOnline(false); };
     const reconnect = () => setOnline(true);
     session.addEventListener('abort', close);
@@ -222,11 +288,14 @@ export default function VersionHistory({ server, dirty }: { server: Server; dirt
   }, [server.id, server.accountId, server.liveVisit]);
   if (!online) return null;
   return <section aria-label="Saved versions" className="panel version-history">
-    <button type="button" aria-expanded={open} onClick={() => setVisit(open ? undefined
-      : { id: server.id, accountId: server.accountId, liveVisit: server.liveVisit })}>Version history</button>
+    <button type="button" aria-expanded={open} onClick={() => {
+      restored(undefined);
+      setVisit(open ? undefined : { id: server.id, accountId: server.accountId, liveVisit: server.liveVisit });
+    }}>Version history</button>
     {open && <>
       {dirty && <p className="warn">Unsaved changes are excluded from version history.</p>}
-      <SavedVersions key={server.etag} server={server} />
+      {result?.etag === server.etag && <p role="status">Restored version {result.from} as version {server.revision}.</p>}
+      <SavedVersions key={server.etag} server={server} reconnecting={reconnecting} restored={restored} />
     </>}
   </section>;
 }

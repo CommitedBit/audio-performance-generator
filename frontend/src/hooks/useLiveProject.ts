@@ -7,7 +7,7 @@ import store, { type ProjectState } from '../store/useProjectStore';
 function ready(state: ProjectState) {
   const { server, project, saving, saveError, pendingEdits, gesture } = state;
   const phase = server?.placement?.phase;
-  return !!server?.liveVisit && !server.liveStopped && !gesture && !saving && !saveError &&
+  return !!server?.liveVisit && !server.liveStopped && !server.restoring && !gesture && !saving && !saveError &&
     !pendingEdits.length && project === server.clean && (!phase || phase === 'done' || phase === 'failed');
 }
 

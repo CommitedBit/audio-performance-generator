@@ -275,7 +275,10 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     exactly 30 days after replacement. Remove a name from an expired
     version and check another project using its recording. Keep the
     approved mix unchanged. Check the parked names at 17 before upgrading
-    again. Restore as a new edit remains pending.
+    again. Restore the named performance as a new edit. Check the next
+    revision in a Viewer tab and restore the intervening edit in turn.
+    An Editor save during confirmation should stop the restore. Verify
+    the Listener mix, grants and each person's private drafts survive.
   - Check access while a timeline save and a private draft are pending.
     Change an Editor to Viewer in another session. Playback should stop,
     the tab should hide unsaved work and delayed replies must stay hidden.

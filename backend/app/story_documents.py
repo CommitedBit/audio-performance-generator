@@ -81,7 +81,7 @@ def _saved(db: sqlite3.Connection, project: str) -> tuple[dict, int] | None:
     return document, row["revision"]
 
 
-def _retain(db: sqlite3.Connection, project: str, revision: int) -> None:
+def _retain(db: sqlite3.Connection, project: str, revision: int, timestamp: int | None = None) -> None:
     # The caller verified this exact body and its current playback links.
     # Copy both under the same write lock before either can be replaced.
     # Historical links protect media but never authorize a playback request.
@@ -92,7 +92,7 @@ def _retain(db: sqlite3.Connection, project: str, revision: int) -> None:
         raise catalog.CatalogError("Upgrade story storage before editing")
     if revision == 0:
         return
-    now = versions.now()
+    now = versions.now() if timestamp is None else timestamp
     if schema >= 18:
         versions.prune(db, project, now)
     saved = db.execute(
@@ -703,8 +703,18 @@ def save(
     # Resolve against the previous set of attachments. Never authorize a
     # source by first inserting the link that would grant access to it.
     media = story_audio.resolve(db, actor, project, data["clips"], attach=True)
+    return _replace(db, document, revision, media, changed=changed)
+
+
+def _replace(
+    db: sqlite3.Connection, document: dict, revision: int, media: set[str], *,
+    changed: bool, timestamp: int | None = None,
+) -> tuple[bytes, str]:
+    """Commit only links authorized by the caller for this exact document."""
+    data = document["project"]
+    project = data["id"]
     raw, etag = _snapshot(document, revision + 1)
-    _retain(db, project, revision)
+    _retain(db, project, revision, timestamp)
     db.execute("UPDATE projects SET title=? WHERE id=?", (data["name"], project))
     db.execute("DELETE FROM project_audio WHERE project_id=?", (project,))
     db.executemany("INSERT INTO project_audio (project_id, media_id) VALUES (?,?)",

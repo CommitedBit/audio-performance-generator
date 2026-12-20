@@ -43,7 +43,8 @@ function StoryEditor({ reconnecting }: { reconnecting: boolean }) {
   const viewer = server.role === 'viewer';
   const phase = server.placement?.phase;
   const choice = server.position;
-  const sync = phase === 'pending' ? 'Adding to timeline…' : phase === 'retry' ? 'Placement unconfirmed' :
+  const sync = server.restoring ? 'Restoring version…' :
+    phase === 'pending' ? 'Adding to timeline…' : phase === 'retry' ? 'Placement unconfirmed' :
     phase === 'changed' || phase === 'denied' ? 'Reopen project' :
     choice ? (choice.checking ? 'Checking saved clip…' : choice.timing ? 'Choose clip timing' : 'Choose a clip position') :
     saving ? 'Saving…' : dirty ? 'Unsaved edits' : 'Synced to server';
@@ -125,7 +126,7 @@ function StoryEditor({ reconnecting }: { reconnecting: boolean }) {
       {!timelineLocked(server) && <ClipSettings />}
       {!viewer && <ListenerMix key={server.accountId + ':' + server.id + ':' + server.role} server={server}
         canPreview={!saving && !dirty && !failure && !timelineLocked(server) && project.clips.length > 0} />}
-      {server.role === 'owner' && <VersionHistory server={server} dirty={dirty || saving === true} />}
+      {server.role === 'owner' && <VersionHistory server={server} reconnecting={reconnecting} dirty={dirty || saving === true} />}
       {!viewer && <PrivateDrafts key={server.id} />}
     </>
   );

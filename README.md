@@ -1359,8 +1359,20 @@ enter a name such as *Original narrator*, then choose **Save name**.
 Choose **Play** to hear that version even after replacing the voice.
 Playback leaves the current timeline, private drafts and approved Listener
 mix unchanged. It requires the original recordings and their saved
-checksums. A missing or changed file prevents playback. Restore as a new
-edit is still pending.
+checksums. A missing or changed file prevents playback and restoration.
+
+Choose **Restore** beside a past performance and confirm the change.
+The title, tracks and clips become a new version. Current Editors and
+Viewers regain access to the recordings used by that performance. Check
+who has access before confirming. Memberships, permissions and private
+drafts stay as they are. Listeners keep hearing their approved mix until
+you or an authorized Editor change it.
+
+To undo a restore, restore the version you replaced. Name it if you want
+to keep it longer than 30 days. Names stay with their original versions.
+If someone saves while you decide, review their changes before trying
+again. If you lose the connection during a restore, reopen the project
+and check the newest version before repeating the action.
 
 The current version stays available. Each replaced version expires exactly
 30 days (720 hours) after replacement, measured in server seconds. A name
@@ -1377,8 +1389,9 @@ receipts. An offline change that requires an expired comparison may need
 manual reconciliation. Monitor catalog size, including dormant projects.
 
 History requests use the signed-in Owner's session, `X-Story-Account`
-and `X-Story-Project`. Both POST requests require the configured HTTPS
-origin and the selected row's quoted `version` in `If-Match`.
+and `X-Story-Project`. All POST requests require the configured HTTPS
+origin. For naming and playback, send the selected row’s quoted
+`version` in `If-Match`.
 
 - `GET /v1/projects/{id}/versions` returns up to 20 saved versions, newest
   first. Each has a revision number, version tag, optional name and
@@ -1392,6 +1405,12 @@ origin and the selected row's quoted `version` in `If-Match`.
   It returns a private stereo WAV, `X-Story-Version` and
   `X-Story-Mix-SHA256`. It cannot authorize publication. An expired
   version returns 404. An unavailable recording returns 422.
+- `POST /v1/projects/{id}/versions/{revision}/restore` takes an empty
+  body, the **current** tag in `If-Match` and the **earlier** tag in
+  `X-Story-Version`. Success returns 200 with the restored document,
+  a new `ETag` and the earlier tag in `X-Story-Version`. Missing tags
+  return 428, stale selections 409 and expired versions 404. Missing or
+  changed audio returns 422. There is no automatic retry.
 
 ### Render a private mix of the saved timeline
 
