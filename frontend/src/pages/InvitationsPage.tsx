@@ -1,8 +1,8 @@
-import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { accountRequest, requestSession, type Session } from '../api/accounts';
+import { accountRequest, requestSession, type Project, type Session } from '../api/accounts';
+import ProjectAccess from './ProjectAccess';
 
-type Project = { id: string; title: string; role: 'owner' | 'editor' | 'viewer' | 'listener' };
 type Access = { session: Session; projects: Project[] };
 
 function projectLabels(projects: Project[]) {
@@ -65,6 +65,7 @@ const loginProps = {
 };
 
 function InvitationForms() {
+  const [expanded, setExpanded] = useState<string>();
   const [access, setAccess] = useState<Access>();
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -84,10 +85,23 @@ function InvitationForms() {
     return () => ac.abort();
   }, [revision]);
 
-  function refresh() {
+  const refresh = useCallback((reason?: string) => {
+    setExpanded(undefined);
     setAccess(undefined);
     setRevision(n => n + 1);
-  }
+    if (reason) {
+      setCode('');
+      setNotice('');
+      setError(reason);
+    }
+  }, []);
+
+  const updateProject = useCallback((project: Project) => {
+    // A fresh access check can remove ownership and its invitation controls.
+    setAccess(prev => prev && {
+      ...prev, projects: prev.projects.map(p => p.id === project.id ? project : p),
+    });
+  }, []);
 
   const account = typeof access?.session === 'object' ? access.session : null;
   const label = projectLabels(access?.projects ?? []);
@@ -100,6 +114,7 @@ function InvitationForms() {
       const form = event.currentTarget;
       const data = Object.fromEntries(new FormData(form));
       form.reset();
+      setExpanded(undefined);
       setCode('');
       setNotice('');
       setError('');
@@ -160,10 +175,26 @@ function InvitationForms() {
             <>
               <p>Signed in as {account.name} · {account.kind === 'full' ? 'Full account' : 'Guest'}</p>
               <h2>Your projects</h2>
-              <p className="muted">These projects manage access only. The editor and existing audio remain separate.</p>
-              {access.projects.length
-                ? <ul>{access.projects.map(p => <li key={p.id}>{label(p)} · {p.role}</li>)}</ul>
-                : <p>No projects yet.</p>}
+              <p className="muted">Choose a project to check sharing and track names. Timeline clips and audio generation remain separate.</p>
+              {access.projects.length ? (
+                <ul className="project-list">
+                  {access.projects.map(p => (
+                    <li key={p.id}>
+                      <button type="button" aria-expanded={expanded === p.id}
+                        aria-label={'Project access for ' + label(p)} onClick={() => {
+                          setCode('');
+                          setNotice('');
+                          setError('');
+                          setExpanded(expanded === p.id ? undefined : p.id);
+                        }}>{label(p)} · {p.role}</button>
+                      {expanded === p.id && (
+                        <ProjectAccess id={p.id} label={label(p)} accountId={account.id}
+                          onUpdate={updateProject} onDenied={refresh} />
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ) : <p>No projects yet.</p>}
               {account.kind === 'full' ? (
                 <form method="post" onSubmit={submit('create')}>
                   <label>Project title<input name="title" required maxLength={160} /></label>

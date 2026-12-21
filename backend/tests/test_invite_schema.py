@@ -28,7 +28,7 @@ def test_upgrade_and_park_sharing(tmp_path):
     with catalog.connect(path) as db:
         db.execute("INSERT INTO accounts VALUES ('a', 'Anna', 'full'), ('b', 'Ben', 'guest')")
         db.execute("INSERT INTO projects VALUES ('p', 'a', 'Story')")
-    catalog.migrate(path)
+    catalog.migrate(path, target=3)
     with catalog.connect(path) as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 3
         db.execute("INSERT INTO memberships VALUES ('p', 'b', 'viewer')")
@@ -36,7 +36,7 @@ def test_upgrade_and_park_sharing(tmp_path):
         for project, role in ((None, "viewer"), ("p", None), ("p", "owner"), ("bad", "editor")):
             with pytest.raises(sqlite3.IntegrityError):
                 db.execute("INSERT INTO invitations VALUES (?, 'a', 'eve', ?, ?, 500)", (b'y', project, role))
-    catalog.migrate(path)
+    catalog.migrate(path, target=3)
     with catalog.connect(path) as db:
         assert db.execute("SELECT count(*) FROM invitations").fetchone()[0] == 1
     for target in (2, 1, 0, 2, 3, 0, 3):

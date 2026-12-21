@@ -97,7 +97,8 @@ app.include_router(project_api.router)
 async def gateway_auth(request, call_next):
     # Only these exact routes authenticate independently. A browser
     # session never substitutes for the model services' existing key.
-    if request.scope["path"] in {session_api.PATH, *project_api.PATHS}:
+    path = request.scope["path"]
+    if path == session_api.PATH or project_api.handles(path):
         return await call_next(request)
     return await api_key_middleware(request, call_next)
 

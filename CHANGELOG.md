@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Project Owners can change roles and remove members. Owners and Editors
+  can rename shared tracks, Viewers can read them and Listeners only see
+  the approved mix status. Removing access also cancels older invitations
+  for the same login and story.
 - Administrators can invite full accounts. Full accounts can create private
   project records and invite guests to individual stories. Each invitation
   works once, and existing accounts can join multiple projects.
