@@ -28,6 +28,8 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   denies access to IndexedDB before a cache write can start.
 - Playback errors identify the clip, track and start time when audio
   cannot load. A missing server file now includes instructions to retry.
+- Leaving the editor stops a pending audio download. A late download,
+  cache write or decode can no longer add a clip after you return.
 
 ## [0.3.2] - 2026-11-07
 

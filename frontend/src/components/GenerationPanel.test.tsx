@@ -6,6 +6,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { set } from 'idb-keyval';
+import * as api from '../api/client';
 import type { JobInfo, ModelsResponse } from '../api/client';
 import useProjectStore from '../store/useProjectStore';
 import GenerationPanel from './GenerationPanel';
@@ -73,8 +74,8 @@ function queuedServer(): string[] {
   return calls;
 }
 
-/** A server whose music job is done as soon as it is submitted: audio a1, 12.5 s long. */
-function doneServer() {
+/** A server whose music job is done as soon as it is submitted. */
+function doneServer(audio?: Response, duration = 12.5) {
   const done: JobInfo = {
     ...QUEUED,
     status: 'done',
@@ -82,7 +83,7 @@ function doneServer() {
     queue_position: null,
     audio_id: 'a1',
     audio_url: '/v1/audio/a1',
-    meta: { duration: 12.5 },
+    meta: { duration },
   };
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const call = `${init.method ?? 'GET'} ${String(input)}`;
@@ -90,7 +91,7 @@ function doneServer() {
     // A string body, not a Blob: Node's Response reads a Blob through .stream(),
     // which jsdom 30's Blob lacks. Browsers' Blobs have it, and the app only
     // ever receives Blobs from fetch, so this is a fixture concern alone.
-    if (call === 'GET /api/v1/audio/a1') return new Response('RIFF');
+    if (call === 'GET /api/v1/audio/a1') return audio ?? new Response('RIFF');
     return json(done);
   });
 }
@@ -125,6 +126,7 @@ const initialStore = useProjectStore.getState();
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.mocked(set).mockReset();
   document.body.innerHTML = '';
   useProjectStore.setState(initialStore, true);
 });
@@ -145,6 +147,141 @@ describe('GenerationPanel', () => {
     expect(calls.filter(c => c.startsWith('DELETE '))).toEqual([`DELETE ${JOB_URL}`]);
     // And it stopped watching: no poll after the unmount.
     expect(calls.at(-1)).toBe(`DELETE ${JOB_URL}`);
+  });
+
+  // A finished job can still be in flight when the editor is left. Its
+  // completion must not append a clip to the next visit's shared project.
+  it.each(['download', 'cache', 'read', 'decode'])('abandons a late %s after unmount', async stage => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    const held = new Promise<void>(resolve => (release = resolve));
+    const steps: string[] = [];
+    const step = async (name: string) => {
+      steps.push(name);
+      if (stage === name) await held;
+    };
+    const audio = new Response('RIFF');
+    vi.spyOn(audio, 'blob').mockImplementation(async () => {
+      await step('download');
+      return Object.assign(new Blob(), {
+        arrayBuffer: async () => {
+          await step('read');
+          return new ArrayBuffer(8);
+        },
+      });
+    });
+    vi.mocked(set).mockImplementationOnce(() => step('cache'));
+    const close = vi.fn();
+    vi.stubGlobal('AudioContext', class {
+      close = close;
+      async decodeAudioData() {
+        await step('decode');
+        return { duration: 4 };
+      }
+    });
+    doneServer(audio, 0); // no measured duration, so the panel must decode it
+    const old = await generateMusic('old prompt');
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(steps.at(-1)).toBe(stage);
+    act(() => old.root.unmount());
+
+    doneServer();
+    const fresh = await generateMusic('fresh prompt');
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    const before = useProjectStore.getState().project.clips;
+    expect(before).toMatchObject([{ label: 'fresh prompt', duration: 12.5 }]);
+    const writes = vi.mocked(set).mock.calls.length;
+    const started = [...steps];
+    release();
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    act(() => fresh.root.unmount());
+
+    expect(set).toHaveBeenCalledTimes(writes);
+    expect(steps).toEqual(started);
+    expect(useProjectStore.getState().project.clips).toBe(before);
+    if (stage === 'decode') expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('stops polling the old project and clears its job status on replacement', async () => {
+    vi.useFakeTimers();
+    const calls = queuedServer();
+    const { host, root } = await generateMusic('pending music');
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(host.textContent).toContain('queued');
+
+    act(() => useProjectStore.setState(({ project }) => ({
+      project: { ...project, tracks: project.tracks.map(t => ({ ...t })) },
+    })));
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+
+    expect(calls.filter(c => c.endsWith(JOB_URL))).toEqual([`DELETE ${JOB_URL}`]);
+    expect(host.textContent).not.toContain('queued');
+    expect(host.querySelector('textarea')!.disabled).toBe(false);
+    act(() => root.unmount());
+  });
+
+  it.each(['success', 'failure'])('abandons a settled API %s before the panel resumes', async outcome => {
+    vi.useFakeTimers();
+    doneServer();
+    let settle!: () => void;
+    const pending = new Promise<Awaited<ReturnType<typeof api.generateAudio>>>((resolve, reject) => {
+      settle = () => outcome === 'success'
+        ? resolve({ job: { ...QUEUED, status: 'done', audio_id: 'a1', meta: { duration: 2 } }, blob: new Blob() })
+        : reject(new Error('old request failed'));
+    });
+    const generate = vi.spyOn(api, 'generateAudio').mockReturnValueOnce(pending);
+    const { root, host } = await generateMusic('old prompt');
+    generate.mockRestore();
+    const { project } = useProjectStore.getState();
+    const next = { ...project, tracks: project.tracks.map(t => ({ ...t })) };
+    // Resume the panel after the store changes but before React commits.
+    await act(async () => {
+      settle();
+      useProjectStore.setState({ project: next });
+      await Promise.resolve();
+    });
+    const error = host.querySelector('.error')?.textContent;
+    act(() => root.unmount());
+    expect(error).toBeUndefined();
+    expect(set).not.toHaveBeenCalled();
+    expect(useProjectStore.getState().project).toBe(next);
+  });
+
+  // Edits keep the original tracks. Opening another copy can reuse every
+  // id, including the project id, while replacing the tracks themselves.
+  it.each(['edit', 'different project', 'reopened project'])('handles a pending clip during a project change (%s)', async change => {
+    vi.useFakeTimers();
+    doneServer();
+    let release!: () => void;
+    vi.mocked(set).mockImplementationOnce(() => new Promise<void>(resolve => (release = resolve)));
+    const { root } = await generateMusic('under the rain');
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(set).toHaveBeenCalledOnce();
+
+    act(() => {
+      const store = useProjectStore.getState();
+      const { project } = store;
+      if (change === 'edit') {
+        store.addClip('track-music', 'first', 3);
+        store.moveClip(useProjectStore.getState().project.clips[0].id, 2);
+      } else {
+        const next = change === 'different project'
+          ? { ...project, id: 'second' }
+          : { ...project, tracks: project.tracks.map(t => ({ ...t })) };
+        useProjectStore.setState({ project: next });
+      }
+    });
+    const before = useProjectStore.getState().project;
+    release();
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    act(() => root.unmount());
+
+    const current = useProjectStore.getState().project;
+    if (change === 'edit') {
+      expect(current.clips).toMatchObject([{ start: 2 }, { start: 5, label: 'under the rain' }]);
+    } else {
+      expect(current).toBe(before);
+    }
   });
 
   // The clip used to carry only its IndexedDB key. Once the browser evicted
