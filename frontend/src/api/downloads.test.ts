@@ -385,6 +385,39 @@ async function complete() {
   return structuredClone(old) as typeof manifest & { integrity?: string };
 }
 
+it.each(['transient', 'missing', 'denied', 'attempt', 'changed', 'damage', 'cancel'])(
+  'rechecks a just-published recording only after a transient missing blob (%s)', async fault => {
+    const copy = await complete();
+    const stop = new AbortController();
+    disk.get.mockClear();
+    const unavailable = new DOMException('unreadable', fault === 'denied' ? 'NotReadableError' : 'NotFoundError');
+    const read = vi.spyOn(Blob.prototype, 'arrayBuffer').mockImplementationOnce(async () => {
+      if (fault === 'attempt') pending = { token: 'other' };
+      if (fault === 'changed') {
+        const replacement = structuredClone(old) as Package & { integrity?: string };
+        delete replacement.integrity;
+        old = await sealPackage({ ...replacement, checkedAt: 151 }, stop.signal);
+      }
+      if (fault === 'damage') {
+        Object.assign(copy.audio[1], { blob: new Blob(['xyz'], { type: 'audio/wav' }) });
+        old = copy;
+      }
+      if (fault === 'cancel') queueMicrotask(() => stop.abort());
+      throw unavailable;
+    });
+    if (fault === 'missing') read.mockRejectedValue(unavailable);
+    const result = inspectDownloads([row], stop.signal);
+    if (fault === 'cancel') {
+      await expect(result).rejects.toThrow();
+      expect(rememberDownloads).not.toHaveBeenCalled();
+      return;
+    }
+    expect((await result).get(row.id)).toBe(fault === 'transient' ? 'verified' : 'incomplete');
+    expect(read).toHaveBeenCalledTimes(['transient', 'damage'].includes(fault) ? 3 : fault === 'missing' ? 2 : 1);
+    expect(disk.get).toHaveBeenCalledTimes(fault === 'transient' ? 6 : fault === 'denied' ? 2 : 4);
+    expect(send).toHaveBeenCalledTimes(4);
+  });
+
 it('publishes only a freshly inspected download for this account and role', async () => {
   expect(await status()).toEqual(new Map());
   await complete();

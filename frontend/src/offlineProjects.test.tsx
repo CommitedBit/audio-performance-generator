@@ -55,6 +55,16 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it('keeps the pending position choice intact until Projects completes its sync', async () => {
+  restore.mockResolvedValue({ project: story.project, work: { edits: [], drafts: {} }, decisions: [{ use: 'saved' }] });
+  await launch();
+  await click('Open offline Empty Harbor');
+  expect(host().textContent).toContain('Reconnect and open Projects to finish syncing your position choice.');
+  expect(host().textContent).not.toContain('The waves');
+  expect(write).not.toHaveBeenCalled();
+  expect(open.mock.calls[0][2].aborted).toBe(true);
+});
+
 it('opens only the explicitly selected offline story and clears its timeline on close', async () => {
   await launch();
   expect(host().textContent).toContain('Empty Harbor');

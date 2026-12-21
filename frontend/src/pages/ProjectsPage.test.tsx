@@ -6,7 +6,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Session } from '../api/accounts';
 import { invalidateInspection } from '../api/accountScope';
-import { syncOffline } from '../api/offlineSync';
+import { syncOffline, type OfflineChoice } from '../api/offlineSync';
 import { DownloadError, downloadProject, inspectDownloads } from '../api/downloads';
 import { hasPendingDrafts } from '../store/useDrafts';
 import { CopyUnconfirmed, copyProject, createProject, listProjects, openProject, renameProject, type LibraryProject } from '../api/library';
@@ -88,6 +88,76 @@ async function search(value: string) {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
   await act(async () => input.dispatchEvent(new Event('input', { bubbles: true })));
 }
+
+const initialChoice: OfflineChoice = {
+  editId: 'offline', clipId: 'voice', mine: 18, saved: 14, label: 'Footsteps', revision: 3, etag: 'v3',
+  accountId: account.id, projectId: harbor.id, generation: 'original',
+};
+
+function positions(choice = initialChoice) {
+  return new Map([[harbor.id, { state: 'conflict' as const, timeline: false, drafts: true, choice }]]);
+}
+
+it.each(['mine', 'saved'] as const)('compares both starts and checks a single %s click against a fresh library', async use => {
+  vi.mocked(syncOffline).mockResolvedValueOnce(positions());
+  await mount([harbor]);
+  const group = host.querySelector('fieldset');
+  expect(group?.querySelector('legend')?.textContent).toContain('Timeline conflict');
+  expect(group?.textContent).toContain('Footsteps');
+  expect(button('Rename Harbor')?.disabled).toBe(true);
+  expect(group?.textContent).toMatch(/Your offline position\s*18 s/);
+  expect(group?.textContent).toMatch(/Saved position\s*14 s/);
+  expect(host.textContent).toContain('Private drafts synced to server.');
+  expect(host.textContent).not.toContain('Timeline synced to server.');
+  const fresh = { ...harbor, updatedAt: 200 };
+  vi.mocked(listProjects).mockResolvedValueOnce([fresh]).mockResolvedValueOnce([{ ...fresh, revision: 4 }]);
+  vi.mocked(syncOffline).mockResolvedValueOnce(new Map([[harbor.id, {
+    state: 'synced', timeline: true, drafts: true,
+  }]]));
+  const buttonToClick = button(use === 'mine' ? 'Use my position' : 'Keep saved position')!;
+  await act(async () => { buttonToClick.click(); buttonToClick.click(); });
+  expect(syncOffline).toHaveBeenCalledTimes(2);
+  expect(syncOffline).toHaveBeenLastCalledWith([fresh], account.id, expect.any(AbortSignal),
+    expect.any(Function), expect.any(Function), { ...initialChoice, use });
+  expect(host.querySelector('fieldset')).toBeNull();
+  expect(host.textContent).toContain('Timeline synced to server.');
+});
+
+it('shows a third position and keeps an unrelated choice when a stale click is refused', async () => {
+  const second = { ...initialChoice, projectId: beacon.id, label: 'Water' };
+  vi.mocked(syncOffline).mockResolvedValueOnce(positions().set(beacon.id,
+    { state: 'conflict', timeline: false, drafts: true, choice: second }));
+  await mount([harbor, beacon]);
+  const latest = { ...initialChoice, revision: 5, etag: 'v5', saved: 16 };
+  vi.mocked(syncOffline).mockResolvedValueOnce(positions(latest));
+  vi.mocked(listProjects).mockResolvedValue([{ ...harbor, revision: 5 }, beacon]);
+  await click('Use my position');
+  expect(host.textContent).toContain('Review both positions again');
+  expect(host.textContent).toContain('16 s');
+  expect(host.textContent).toContain('18 s');
+  expect(host.textContent).toContain('Water');
+  const first = host.querySelector('fieldset')!;
+  expect(first.textContent).not.toContain('14 s');
+  await click('Keep saved position');
+  expect(vi.mocked(syncOffline).mock.calls[2][5]).toEqual({ ...latest, use: 'saved' });
+});
+
+it.each(['denied', 'newer', 'other-account', 'other-project'])(
+  'hides stale position actions after a %s refresh', async fault => {
+    const row = fault === 'newer' ? { ...harbor, revision: 4 } : fault === 'denied' ?
+      { ...harbor, role: 'viewer' as const } : harbor;
+    const choice = { ...initialChoice, accountId: fault === 'other-account' ? 'other' : account.id,
+      projectId: fault === 'other-project' ? 'other' : harbor.id };
+    vi.mocked(syncOffline).mockResolvedValueOnce(positions(choice));
+    vi.mocked(listProjects).mockResolvedValueOnce([harbor]).mockResolvedValueOnce([row]);
+    await mount([row]);
+    if (fault === 'denied') await click('Shared');
+    expect(titles()).toEqual(['Harbor']);
+    expect(host.textContent).not.toContain('Footsteps');
+    expect(button('Use my position')).toBeUndefined();
+    expect(button('Keep saved position')).toBeUndefined();
+    if (fault === 'newer') expect(host.textContent).toContain('Refresh to compare');
+  });
 
 it('syncs before showing Projects, refreshes the changed story and keeps local checks read only', async () => {
   const after = { ...harbor, revision: 8 };

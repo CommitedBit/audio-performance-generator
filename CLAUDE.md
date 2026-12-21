@@ -86,6 +86,14 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   retaining its original base revision and edit ID. A recovered reply
   can describe a later story. Using its current ETag as the parent
   could hide an intervening change. Keep draft request IDs separate.
+- Offer position choices only for a verified move conflict. Reconstruct
+  the original local clip from its downloaded base and confirmed
+  ancestors even when a prior receipt includes another writer's move.
+  Recheck the comparison under the lock on every click. Save the choice
+  and new request ID alongside the original queue before replay. Only
+  this move uses the new base. Keep the previous receipt chain for
+  unrelated edits. Block further offline editing while a choice awaits
+  confirmation. Older clients reject that work record (format 2).
 - After all receipts, mark the stale package incomplete before clearing
   that exact work generation. An interrupted retry can recognize its
   own marker. Refresh the package only from an authorized manifest,

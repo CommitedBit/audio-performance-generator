@@ -960,12 +960,22 @@ kind of work you changed. Open the story to check the result. If another
 Editor moved your clip while you shortened its end, you should see both
 changes. Your draft stays private and does not start an audio job.
 
+If you and another Editor move the same clip, **Projects** shows its
+name and both start times in seconds. Choose **Use my position** to
+apply your last offline move or **Keep saved position** to leave the
+server position in place. Other edits still sync separately. You can
+close this page before choosing. Reopen **Projects** on this device
+to compare again. If the story changes, review the new times.
+
 A lost reply can leave a change waiting for confirmation. **Refresh**
-retries the original requests. A timeline conflict keeps local work on
-this device. Choosing between competing changes is still pending for
-downloads. Keep the browser data. After a successful sync, wait for
-**Download verified** before disconnecting. If the recordings have
-changed, you may need to download the story again.
+retries the original requests, including a choice you already saved.
+Finish syncing that choice before editing offline again. If a conflict
+has no position buttons, keep this browser's data. Changes such as a
+competing left trim may need further work to resolve safely.
+
+After a successful sync, wait for **Download verified** before
+disconnecting. If the recordings have changed, you may need to
+download the story again.
 
 If a save fails, keep the window open, check browser storage and choose
 **Retry save**. Locking after a failed save asks before dropping unsaved
@@ -1478,7 +1488,7 @@ loads, VRAM use and audio quality are unverified until
 
 **Not built yet:**
 - Mixdown and export.
-- Resolving offline conflicts and repairing downloads with pending edits.
+- Resolving offline conflicts beyond competing moves and repairing downloads with pending edits.
 - Undo.
 - The planned LLM director (see [docs/plan.md](docs/plan.md)).
 

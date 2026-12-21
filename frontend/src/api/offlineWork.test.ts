@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { newId } from '../lib/id';
 import { submission } from './drafts';
-import { acknowledgeWork, hasWork, OfflineWorkError, readWork, writeWork, type OfflineWork, type WorkBase } from './offlineWork';
+import {
+  acknowledgeWork, decideMove, hasWork, OfflineWorkError, readWork, writeWork,
+  type MoveDecision, type OfflineWork, type WorkBase,
+} from './offlineWork';
 
 const disk = vi.hoisted(() => ({ open: vi.fn(), put: vi.fn() }));
 vi.mock('idb-keyval', async importOriginal => ({ ...await importOriginal(), createStore: disk.open }));
@@ -334,4 +337,100 @@ it('reopens storage on Refresh after the shorter sync deadline cancels a blocked
   }
   expect(await inspect()).toBe('unavailable');
   expect(await inspect()).toBe(false);
+});
+
+const positions: WorkBase = { ...base,
+  project: { ...base.project, clips: [clip, { ...clip, id: 'echo' }] },
+};
+const echo = { ...move, editId: newId(), clipId: 'echo', after: 2 };
+const level = { ...move, editId: newId(), kind: 'gain', before: 1, after: .5 } as const;
+const last = { ...move, editId: newId(), before: 6, after: 9 };
+const queue: OfflineWork = { ...work, edits: [move, echo, level, last] };
+const choice: MoveDecision = {
+  editId: move.editId, clipId: 'line', mine: 9, saved: 12, revision: 5,
+  etag: '"5-' + 'c'.repeat(64) + '"', use: 'saved', requestId: newId(),
+};
+const second: MoveDecision = {
+  ...choice, clipId: 'echo', editId: echo.editId, mine: 2, use: 'mine', requestId: newId(),
+};
+const newer: MoveDecision = {
+  ...choice, saved: 7, revision: 6, etag: '"6-' + 'd'.repeat(64) + '"', use: 'mine', requestId: newId(),
+};
+
+it('persists one choice per clip and refreshes only the disputed edit without rewriting the queue', async () => {
+  const original = await writeWork(positions, queue, undefined, signal);
+  const { project, decisions } = await readWork(positions, signal);
+  expect(decisions).toBeUndefined();
+  const incoming = { ...choice };
+  const recording = decideMove(positions, original, incoming, signal);
+  incoming.use = 'mine';
+  const first = await recording;
+  expect(first).not.toBe(original);
+  expect(await readWork(positions, signal)).toEqual({ work: queue, project, generation: first, decisions: [choice] });
+  const both = await decideMove(positions, first, second, signal);
+  const replaced = await decideMove(positions, both, newer, signal);
+  expect(new Set([original, first, both, replaced]).size).toBe(4);
+  expect(await readWork(positions, signal)).toEqual({ work: queue, project, generation: replaced, decisions: [newer, second] });
+  await expect(writeWork(positions, queue, replaced, signal)).rejects.toThrow(OfflineWorkError);
+  await expect(acknowledgeWork(positions, both, signal)).rejects.toThrow(OfflineWorkError);
+  await acknowledgeWork(positions, replaced, signal);
+  expect(await hasWork('ada', 'sea', signal)).toBe(false);
+});
+
+it('rejects invalid comparisons and malformed stored decisions on every read or write', async () => {
+  const original = await writeWork(positions, queue, undefined, signal);
+  const initial = rows.get(key);
+  const patches = [{ editId: level.editId }, { editId: newId() }, { editId: echo.editId }, { clipId: 'echo' },
+    { mine: 6 }, { saved: 9 }, { saved: Infinity }, { saved: -1 }, { saved: '12' },
+    { revision: 3, etag: base.etag }, { revision: 5.5 }, { revision: 6 },
+    { etag: '"05-' + 'c'.repeat(64) + '"' }, { etag: 'bad' }, { use: 'both' }, { requestId: 'x' },
+    { requestId: echo.editId }, { requestId: voice.requestId }, { extra: true }];
+  for (const patch of patches) {
+    await expect(decideMove(positions, original, { ...choice, ...patch } as MoveDecision, signal)).rejects.toThrow(OfflineWorkError);
+    expect(rows.get(key)).toBe(initial);
+  }
+  const committed = await decideMove(positions, original, choice, signal);
+  const row = rows.get(key) as object;
+  for (const decisions of [undefined, [], new Array(1), [choice, newer], [choice, { ...second, requestId: choice.requestId }],
+    ...patches.map(patch => [{ ...choice, ...patch }])]) {
+    const broken = { ...row, decisions };
+    rows.set(key, broken);
+    await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(decideMove(positions, committed, newer, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(acknowledgeWork(positions, committed, signal)).rejects.toThrow(OfflineWorkError);
+    expect(rows.get(key)).toBe(broken);
+  }
+});
+
+it('protects a decision against stale clicks, mismatched downloads and a racing tab', async () => {
+  const start = await writeWork(positions, queue, undefined, signal);
+  await expect(decideMove({ ...positions, accountId: 'bea' }, start, choice, signal)).rejects.toThrow(OfflineWorkError);
+  await expect(decideMove({ ...positions, etag: 'other' }, start, choice, signal)).rejects.toThrow(OfflineWorkError);
+  const first = decideMove(positions, start, choice, signal);
+  const racing = decideMove(positions, start, second, signal);
+  const generation = await first;
+  await expect(racing).rejects.toThrow(OfflineWorkError);
+  for (const invalid of [{ ...choice, requestId: newId() }, { ...choice, revision: 4,
+    etag: '"4-' + 'f'.repeat(64) + '"', requestId: newId() }, { ...newer, requestId: choice.requestId },
+    { ...newer, editId: last.editId }, { ...second, requestId: choice.requestId }]) {
+    await expect(decideMove(positions, generation, invalid, signal)).rejects.toThrow(OfflineWorkError);
+  }
+  expect(await readWork(positions, signal)).toMatchObject({ work: queue, generation, decisions: [choice] });
+});
+
+it('keeps prior alternatives until the new choice commits, including abort and quota failures', async () => {
+  const generation = await writeWork(positions, queue, undefined, signal);
+  const first = await decideMove(positions, generation, choice, signal);
+  const original = rows.get(key);
+  const leave = new AbortController();
+  beforeCommit = async () => leave.abort();
+  await expect(decideMove(positions, first, newer, leave.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  await tail;
+  expect(rows.get(key)).toBe(original);
+  beforeCommit = async () => { throw new DOMException('private details', 'QuotaExceededError'); };
+  await expect(decideMove(positions, first, newer, signal)).rejects.toThrow(/free space/i);
+  expect(rows.get(key)).toBe(original);
+  beforeCommit = async () => {};
+  const updated = await decideMove(positions, first, newer, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ work: queue, generation: updated, decisions: [newer] });
 });
