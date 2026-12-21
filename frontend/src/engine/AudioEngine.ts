@@ -36,6 +36,10 @@ export class AudioEngine {
     this.loadAudio = loadAudio;
   }
 
+  clearDecodedAudio(): void {
+    this.buffers.clear();
+  }
+
   /**
    * Play `clips` from the top of the timeline, stopping whatever was playing.
    *

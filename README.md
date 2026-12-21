@@ -428,7 +428,7 @@ Voice cloning: only clone a voice you have permission to use.
 
 The backend has an opt-in SQLite catalog for account, device, project and
 media identities. The running services do not initialize it or import existing
-files. Media permissions and saving the full timeline still need integration.
+files. The full timeline still needs integration.
 
 For a disposable rehearsal, run this from `backend/` in the development environment.
 
@@ -453,7 +453,10 @@ Use a dedicated database on local storage. Keep writer transactions short.
 The schema and its version change together. Version two adds credentials
 and sessions. Version three adds invitations and project memberships.
 Version four adds shared track names. Version five adds individual Editor
-permissions. **Downgrading below five revokes all individual grants.**
+permissions. Version six adds private takes, project audio references and
+one-use worker tickets. A downgrade to five parks the audio references,
+discards tickets and disables account media requests until re-upgrade.
+**Downgrading below five revokes all individual grants.**
 Earlier versions cannot keep grants synchronized with role changes.
 Reissue grants explicitly after upgrading again. Downgrading to three parks those
 names and disables project detail and role changes.
@@ -471,11 +474,11 @@ scans, moves or grants access to files.
 
 ### Optional gateway sign-in
 
-Use a private test installation. **Account sessions do not protect existing
-model, audio or voice routes.** Those still use the shared key described
-under Security. Signing out leaves that key and local media caches in the
-browser. Keep the installation isolated while project permissions and cache
-separation are unfinished.
+Use a private test installation with a fresh HTTPS origin, a dedicated
+media volume and separate browser profiles. Earlier installations can
+have publicly cached recordings or a saved service key. Signing out cannot
+recall downloaded material. Account switching across open tabs and local
+draft isolation still need verification.
 
 1. Choose a new catalog in a private, writable directory on local storage.
    Set `STORY_CATALOG` to the absolute file path. From `backend/` run
@@ -484,12 +487,13 @@ separation are unfinished.
    names are case-insensitive and use 1–64 ASCII letters, digits, dots,
    underscores or hyphens. Setup refuses an existing account and never
    promotes one. There is no HTTP setup endpoint.
-2. Give the gateway the same catalog and set `STORY_ORIGIN` to the exact
+2. Give the gateway **and every worker** the same local catalog, the same
+   media directories and identical settings. Set `STORY_ORIGIN` to the exact
    public HTTPS origin, including a non-default port if applicable and no
    trailing slash. Serve the editor and `/api/` on that origin. Preserve
-   Origin and cookie headers through the proxy. These settings are opt-in
-   gateway process variables. The default Compose files leave accounts off.
-3. Open **Server → Account**. Sign in, check the session or sign out.
+   Origin and cookie headers through the proxy. Keep workers on a private
+   network. The default Compose files leave accounts off.
+3. Open **Account**. Sign in, check the session or sign out.
    Switching accounts invalidates the previous browser session on the server.
    Other devices keep their own sessions. Confirming a change closes any
    unsaved timeline in that tab once the change succeeds.
@@ -503,7 +507,7 @@ limiter or password recovery flow.
 
 ### Invitations and private project records
 
-For an existing v2, v3 or v4 test catalog, first stop the gateway and keep a private
+For a v2 through v5 test catalog, first stop all services and keep a private
 copy of the database. From `backend/` with the same `STORY_CATALOG` set,
 upgrade using the current migration code. Fresh administrator setup already
 installs the current schema.
@@ -521,7 +525,7 @@ catalog.migrate(path)
 PYTHON
 ```
 
-Restart the gateway. Open **Server → Account → Invitations** on the same
+Restart all services. Open **Account → Invitations** on the same
 HTTPS origin. The page lists project titles and your role. Select a title
 to check your current access. Track names here belong to the server project.
 The separate editor still runs in memory. These controls do not yet save
@@ -615,15 +619,50 @@ The project Owner can use their own samples. Editors require a grant even
 for a sample they own. A demotion or removal ends every individual grant
 received on that story. Rejoining or returning to Editor starts with none.
 
-These controls record permissions in the catalog. They do not yet operate
-the mix, download, copy or voice-generation workflows. Legacy model and
-recording routes still use the service key. Existing samples require separate
-registration before they appear here.
+The mix, offline download, copy and voice picker workflows still need
+integration. Existing samples require separate registration.
 
 The gateway serves `GET` and `POST` at `/v1/projects/{project_id}/permissions`
 and `/v1/voice-permissions`. Each write sets one permission explicitly.
 Only the sample owner sees the original voice label. The Editor receives
 catalog IDs without the sample files or storage names.
+
+### Recording access in account mode
+
+Configure the gateway and workers together. With both account variables
+absent the existing shared-key behavior applies. **Never run a legacy
+service against the private media volume**, including during rollback.
+Stop access first, keep the catalog and files together, and use a separate
+data directory for legacy operation. An incomplete configuration or an
+older catalog blocks private media access.
+
+- The editor checks the same-origin session before starting. Only an
+  installation reporting accounts disabled (404) uses a saved key or
+  custom API host. Account mode uses the browser session through
+  `/api`, skips the old audio cache and requests fresh playback bytes.
+  A stale `X-Story-Account` fails if another tab switched users.
+- The gateway issues a single-use, 30-second ticket per internal request
+  to `/_story/v1/…`. Workers check the ticket against the method, route,
+  query and live session. Health probes can request model discovery only.
+  Keep internal HTTP traffic private and exclude credentials, cookies
+  and `X-Story-Relay` from logs. The service key cannot unlock these
+  account routes. The gateway handles sign-in.
+- Without `X-Story-Project`, full accounts can generate personal takes.
+  With this header the server checks the project and allows an Owner or
+  Editor to generate and manage their own jobs in that project. Job
+  history remains in process memory. An unplaced take stays private to
+  its creator within its original scope. Removal blocks new requests
+  for that project, even with the recording ID.
+- A project recording becomes readable by an Owner, Editor or Viewer
+  only when explicitly attached to that timeline. This release step
+  defines the access check. The editor still works on a personal timeline.
+  Listener mixes are pending. The server refuses unregistered files,
+  global storage reports and recording or sample deletion in account mode.
+- Full accounts can upload voice samples. Their names appear only in
+  the uploader's library. Provider discovery omits clone and remote voice
+  lists. The service checks local sample use against ownership or an
+  individual project grant before synthesis. Keep this rehearsal local
+  until the voice picker and project timeline are connected.
 
 ## Status
 

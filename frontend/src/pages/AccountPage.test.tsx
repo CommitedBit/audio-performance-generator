@@ -173,5 +173,7 @@ it.each(['Switch account', 'Sign out'])('waits for %s before opening a new timel
   await act(async () => finish(action === 'Sign out'
     ? new Response(null, { status: 204 })
     : new Response(JSON.stringify(bob))));
-  expect(host.querySelector('textarea')).toBeTruthy();
+  if (action === 'Sign out') expect(host.textContent).toContain('Sign in');
+  else expect(host.querySelector('textarea')).toBeTruthy();
+  expect(host.textContent).toContain('0 clips');
 });

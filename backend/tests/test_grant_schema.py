@@ -19,7 +19,7 @@ def seeded(tmp_path):
         project = records.create_project(db, owner, "Harbor")
         voice = records.register_media(db, owner, "voice", "original")
         db.execute("INSERT INTO memberships VALUES (?, ?, 'editor')", (project, editor))
-    catalog.migrate(path)
+    catalog.migrate(path, target=5)
     return path, owner, editor, project, voice
 
 
@@ -41,7 +41,7 @@ def test_v5_constraints_and_rollback(seeded):
                     (project, owner, voice, owner), (project, editor, voice, "missing")):
             with pytest.raises(sqlite3.IntegrityError):
                 db.execute("INSERT INTO voice_grants VALUES (?, ?, ?, ?)", row)
-    catalog.migrate(path)
+    catalog.migrate(path, target=5)
     with catalog.connect(path) as db:
         assert db.execute("SELECT count(*) FROM editor_grants").fetchone()[0] == 1
         assert db.execute("SELECT count(*) FROM voice_grants").fetchone()[0] == 1

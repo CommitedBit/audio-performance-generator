@@ -7,7 +7,7 @@
  * change.
  */
 
-const API_BASE: string = import.meta.env.VITE_API_BASE ?? '/api';
+import { currentSession, mediaApiBase as API_BASE } from './accounts';
 
 export type Capability = 'voice' | 'music' | 'sfx';
 
@@ -87,7 +87,7 @@ export class ApiError extends Error {
 
 // -- access key ---------------------------------------------------------------
 //
-// When the server sets API_KEY, requests from this client must carry it.
+// Only legacy installations use the shared server key.
 // The user enters it once on the Server page and it is kept in this browser.
 //
 // It is deliberately NOT injected by nginx. A proxy that attaches the key to
@@ -118,6 +118,13 @@ export function setApiKey(key: string): void {
 }
 
 function withAuth(init?: RequestInit): RequestInit {
+  if (currentSession !== 'disabled') {
+    const headers = new Headers(init?.headers);
+    if (typeof currentSession === 'object') headers.set('X-Story-Account', currentSession.id);
+    return {
+      ...init, headers, credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
+    };
+  }
   const key = getApiKey();
   if (!key) return init ?? {};
   // Headers() accepts every HeadersInit shape and leaves FormData uploads
@@ -128,6 +135,7 @@ function withAuth(init?: RequestInit): RequestInit {
 }
 
 function authError(): ApiError {
+  if (currentSession !== 'disabled') return new ApiError(401, 'Sign in on the Account page and try again.');
   return new ApiError(
     401,
     getApiKey()

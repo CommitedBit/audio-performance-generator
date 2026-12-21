@@ -1,0 +1,302 @@
+"""Recording access shared by the gateway and standalone model service."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from contextvars import ContextVar
+from dataclasses import dataclass
+from pathlib import Path
+
+from fastapi import Request, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.datastructures import MutableHeaders
+from starlette.routing import get_route_path
+
+from . import catalog, grants, records, roles, session_api, sessions, storage
+from .auth import api_key_middleware
+from .config import get_settings
+from .session_api import error
+
+_PREFIX = "/_story"
+_MEDIA = re.compile(r"/v1/(audio|voices|jobs|models|storage)(?:/|$)")
+_FAILURES = (catalog.CatalogError, sqlite3.Error, OSError)
+
+
+@dataclass(frozen=True)
+class Actor:
+    path: Path
+    account_id: str
+    project_id: str | None
+
+
+_actor: ContextVar[Actor | None] = ContextVar("actor", default=None)
+_session: ContextVar[bytes | None] = ContextVar("session_digest", default=None)
+
+
+def current() -> Actor | None:
+    return _actor.get()
+
+
+def _enabled() -> bool:
+    # A half-configured install must never fall back to public media.
+    return "STORY_CATALOG" in os.environ or "STORY_ORIGIN" in os.environ
+
+
+def _require_schema(db: sqlite3.Connection) -> None:
+    if db.execute("PRAGMA user_version").fetchone()[0] < 6:
+        raise catalog.CatalogError("Upgrade recording access first")
+
+
+def _full(db: sqlite3.Connection, actor: Actor) -> None:
+    if not db.execute("SELECT 1 FROM accounts WHERE id=? AND kind='full'", (actor.account_id,)).fetchone():
+        raise PermissionError
+
+
+def _generate(db: sqlite3.Connection, actor: Actor) -> None:
+    if actor.project_id is None:
+        _full(db, actor)
+    else:
+        roles.require(db, actor.account_id, actor.project_id, "generate")
+
+
+def authorize_generation(actor: Actor, voice_id: str | None, provider_id: str) -> None:
+    with catalog.connect(actor.path) as db:
+        _require_schema(db)
+        _generate(db, actor)
+        if not voice_id or voice_id == "default" or (
+            provider_id == "stub-voice" and voice_id in ("stub-a", "stub-b")
+        ):
+            return
+        row = db.execute("SELECT id, owner_id FROM media WHERE kind='voice' AND source_id=?", (voice_id,)).fetchone()
+        if not row:
+            raise PermissionError
+        if actor.project_id is not None:
+            grants.require(db, actor.account_id, actor.project_id, "voice", voice_id=row["id"])
+        elif row["owner_id"] != actor.account_id:
+            raise PermissionError
+
+
+def record_audio(actor: Actor, source_id: str) -> None:
+    # A completed job never attaches itself to the timeline. Keep its original
+    # scope even when the requester was removed while the model was running.
+    with catalog.connect(actor.path) as db:
+        _require_schema(db)
+        media = records.register_media(db, actor.account_id, "audio", source_id)
+        if actor.project_id is not None:
+            db.execute("INSERT INTO private_takes VALUES (?, ?)", (media, actor.project_id))
+
+
+class _Recording(FileResponse):
+    async def __call__(self, scope, receive, send):
+        # Starlette replaces FileResponse entirely on malformed and unsatisfiable
+        # ranges. Apply the policy to the final headers, including 400 and 416.
+        async def private_send(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["Cache-Control"] = "no-store"
+                headers["X-Content-Type-Options"] = "nosniff"
+            await send(message)
+
+        await super().__call__(scope, receive, private_send)
+
+
+def _audio(db: sqlite3.Connection, actor: Actor, source: str) -> Response:
+    args = (source, actor.account_id)
+    if actor.project_id is None:
+        row = db.execute(
+            "SELECT 1 FROM media m WHERE m.kind='audio' AND m.source_id=? AND m.owner_id=? "
+            "AND NOT EXISTS (SELECT 1 FROM private_takes t WHERE t.media_id=m.id)", args,
+        ).fetchone()
+    else:
+        role = roles.require(db, actor.account_id, actor.project_id, "readTimeline")
+        row = db.execute(
+            "SELECT 1 FROM media m WHERE m.kind='audio' AND m.source_id=? AND ("
+            "(m.owner_id=? AND ? AND EXISTS (SELECT 1 FROM private_takes t WHERE t.media_id=m.id "
+            "AND t.project_id=?)) OR EXISTS (SELECT 1 FROM project_audio p WHERE p.media_id=m.id "
+            "AND p.project_id=?))", (*args, role in ("owner", "editor"), actor.project_id, actor.project_id),
+        ).fetchone()
+    if row and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", source):
+        # Legacy metadata includes private prompts and is not a trusted MIME source.
+        for suffix, mime in ((".wav", "audio/wav"), (".mp3", "audio/mpeg")):
+            path = get_settings().audio_dir / (source + suffix)
+            if not path.is_symlink() and path.is_file():
+                return _Recording(path, media_type=mime)
+    return error(404, "unknown audio id")
+
+
+def _voices(db: sqlite3.Connection, actor: Actor) -> Response:
+    voices = []
+    for (source,) in db.execute("SELECT source_id FROM media WHERE kind='voice' AND owner_id=? ORDER BY source_id",
+                                (actor.account_id,)):
+        path = get_settings().voices_dir / (source + ".json")
+        if path.is_symlink():
+            continue
+        try:
+            item = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if isinstance(item, dict) and item.get("id") == source and isinstance(item.get("name"), str):
+            voices.append({key: item[key] for key in ("id", "name", "bytes", "created_at", "suffix") if key in item})
+    return JSONResponse({"voices": voices})
+
+
+async def save_voice(data: bytes, name: str, suffix: str) -> dict:
+    def save():
+        actor = current()
+        item = storage.save_voice_reference(data, name, suffix=suffix)
+        if actor:
+            with catalog.connect(actor.path) as db:
+                _require_schema(db)
+                _full(db, actor)
+                records.register_media(db, actor.account_id, "voice", item["id"])
+        return item
+
+    return await run_in_threadpool(save)
+
+
+def public_models(payload: dict) -> dict:
+    # Shared discovery is cached across accounts. Keep personal references
+    # and remote voice libraries out of it, including on the model service.
+    if not _enabled():
+        return payload
+    return {**payload, "providers": [
+        {**p, "voices": [v for v in p.get("voices", []) if not v.get("cloned") and not p.get("remote")]}
+        for p in payload["providers"]
+    ]}
+
+
+def _issue(path: Path, method: str, route: str) -> str:
+    token = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(token.encode()).digest()
+    actor = current()
+    now = int(time.time())
+    with catalog.connect(path) as db:
+        _require_schema(db)
+        db.execute("DELETE FROM media_relays WHERE expires_at<=?", (now,))
+        db.execute("INSERT INTO media_relays VALUES (?, ?, ?, ?, ?, ?)",
+                   (digest, method, route, now + 30, _session.get(), actor.project_id if actor else None))
+    return token
+
+
+async def upstream_request(route: str, method: str = "GET") -> tuple[str, dict]:
+    """Forward only a one-use reference. Older workers won't route this prefix."""
+    if not _enabled():
+        return route, {}
+    path = session_api.configured_catalog()
+    if isinstance(path, Response):
+        raise catalog.CatalogError("Account configuration unavailable")
+    token = await run_in_threadpool(_issue, path, method, route)
+    return _PREFIX + route, {"X-Story-Relay": token}
+
+
+def _redeem(db: sqlite3.Connection, request: Request, path: Path) -> Actor | Response | None:
+    values = request.headers.getlist("x-story-relay")
+    if len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", values[0]):
+        return error(401, "Invalid relay")
+    digest = hashlib.sha256(values[0].encode()).digest()
+    query = request.scope["query_string"].decode("latin-1")
+    route = get_route_path(request.scope) + ("?" + query if query else "")
+    now = int(time.time())
+    row = db.execute(
+        "SELECT r.session_digest, s.account_id, r.project_id FROM media_relays r "
+        "LEFT JOIN sessions s ON s.digest=r.session_digest AND s.expires_at>? "
+        "WHERE r.digest=? AND r.method=? AND r.route=? AND r.expires_at>?",
+        (now, digest, request.method, route, now),
+    ).fetchone()
+    if not row:
+        return error(401, "Invalid relay")
+    db.execute("DELETE FROM media_relays WHERE digest=?", (digest,))
+    if row["session_digest"] is None:
+        # The schema permits anonymous discovery only, for liveness probes.
+        return None
+    if not row["account_id"]:
+        return error(401, "Sign in required")
+    return Actor(path, row["account_id"], row["project_id"])
+
+
+def _check(request: Request, path: Path, internal: bool) -> Actor | Response | None:
+    route = get_route_path(request.scope)
+    with catalog.connect(path) as db:
+        _require_schema(db)
+        if internal:
+            actor = _redeem(db, request, path)
+            if not isinstance(actor, Actor):
+                return actor
+        else:
+            identity = sessions.current_in(db, request.cookies.get(session_api.COOKIE))
+            if not identity or request.headers.getlist("x-story-account") not in ([], [identity["id"]]):
+                return error(401, "Sign in required")
+            scope = request.headers.getlist("x-story-project")
+            if len(scope) > 1:
+                return error(403, "Invalid project")
+            actor = Actor(path, identity["id"], scope[0] if scope else None)
+        # Return denials inside the transaction so a consumed relay stays
+        # spent even when the requester just lost their membership.
+        try:
+            return _access(db, actor, route, request.method)
+        except PermissionError:
+            return error(403, "Access denied")
+
+
+def _access(db: sqlite3.Connection, actor: Actor, route: str, method: str) -> Actor | Response:
+    if route.startswith("/v1/audio/") and method == "GET":
+        return _audio(db, actor, route.removeprefix("/v1/audio/"))
+    if route.startswith("/v1/storage") or (method == "DELETE" and not route.startswith("/v1/jobs/")):
+        return error(403, "Operation unavailable")
+    if route.startswith("/v1/voices"):
+        if method == "GET" and route == "/v1/voices":
+            return _voices(db, actor)
+        if method == "POST":
+            _full(db, actor)
+    if route.startswith("/v1/audio/") or (route.startswith("/v1/jobs") and actor.project_id is not None):
+        _generate(db, actor)
+    return actor
+
+
+async def middleware(request: Request, call_next, *, upstream: bool) -> Response:
+    route = get_route_path(request.scope)
+    # Standalone installs also need a reliable startup probe, even when
+    # the service expects a key. Sign-in itself stays on the gateway.
+    if upstream and route == session_api.PATH and request.method == "GET":
+        return await session_api.session(request)
+    internal = upstream and route.startswith(_PREFIX + "/")
+    if internal:
+        route = route.removeprefix(_PREFIX)
+    if not _enabled() or not _MEDIA.match(route) or request.method == "OPTIONS":
+        return await api_key_middleware(request, call_next)
+    path = session_api.configured_catalog() if internal else session_api.configuration(request)
+    if isinstance(path, Response):
+        return error(503, "Account configuration unavailable") if path.status_code == 404 else path
+    if internal:
+        routed = request.scope.get("root_path", "") + route
+        request.scope.update(path=routed, raw_path=routed.encode())
+    try:
+        result = await run_in_threadpool(_check, request, path, internal)
+        if isinstance(result, Response):
+            response = result
+        else:
+            actor_token = _actor.set(result)
+            cookie = request.cookies.get(session_api.COOKIE)
+            session_token = _session.set(hashlib.sha256(cookie.encode()).digest() if cookie and not internal else None)
+            try:
+                response = await call_next(request)
+                # Inline speech can outlast a sign-out or account switch.
+                if (not internal and request.method == "POST" and response.status_code < 300
+                        and not await run_in_threadpool(sessions.current, path, cookie)):
+                    return error(401, "Sign in required")
+            finally:
+                _session.reset(session_token)
+                _actor.reset(actor_token)
+    except PermissionError:
+        return error(403, "Access denied")
+    except _FAILURES:
+        return error(503, "Recording access unavailable")
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response

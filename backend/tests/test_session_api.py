@@ -28,8 +28,10 @@ def test_gateway_only_and_no_remote_setup(client, tmp_path, monkeypatch):
     assert client.get(URL).status_code == 503
     assert not (tmp_path / "catalog.db").exists()
     assert client.post("/v1/setup", headers={"X-API-Key": "server-only"}).status_code == 404
-    assert client.get("/v1/models").status_code == 401
+    assert client.get("/v1/models").status_code == 503
     monkeypatch.delenv("STORY_CATALOG")
+    assert client.get(URL).status_code == 503
+    monkeypatch.delenv("STORY_ORIGIN")
     assert client.get(URL).status_code == 404
 
 
@@ -78,7 +80,9 @@ def test_installer_and_rotation(client, tmp_path, monkeypatch):
     assert client.get(URL).json() == reply.json()
     assert client.post(URL, json={"login": "bob", "password": "wrong"}).status_code == 401
     assert client.get(URL).json() == reply.json()
-    assert client.get("/v1/models").status_code == 401
+    monkeypatch.setattr(gateway, "UPSTREAMS", {})
+    monkeypatch.setattr(gateway, "_CACHE", None)
+    assert client.get("/v1/models").status_code == 200
 
     switched = client.post(URL, json={"login": "bob", "password": SECRET})
     assert switched.json() == {"id": bob, "name": "Bob", "kind": "full", "admin": False}

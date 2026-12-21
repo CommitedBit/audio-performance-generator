@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError } from '../api/client';
 import useProjectStore, { orderedClips } from '../store/useProjectStore';
 import type { Clip, TrackType } from '../types/timeline';
+import { currentSession } from '../api/accounts';
 import { loadClipAudio } from '../hooks/useIndexedAudio';
 import { AudioEngine, runPlayback } from '../engine/AudioEngine';
 import { type TrimSide, trimClip } from '../lib/trim';
@@ -64,6 +65,8 @@ export default function Timeline() {
   const play = () => {
     if (playing) return;
     setError(null);
+    // A previous decode cannot authorize another play after server revocation.
+    if (currentSession !== 'disabled') engine.clearDecodedAudio();
     // Nothing is awaited before engine.play, so it runs inside this click
     // and can resume the AudioContext.
     runPlayback(() => engine.play(clips), setPlaying).catch((err: unknown) => {

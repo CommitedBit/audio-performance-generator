@@ -524,3 +524,28 @@ describe('Timeline gestures', () => {
     expect(host.querySelector('.clip')?.textContent).toBe('Who goes there?');
   });
 });
+
+it('checks the server again before replaying even a previously decoded private clip', async () => {
+  const accounts = await import('../api/accounts');
+  const mode = vi.spyOn(accounts, 'currentSession', 'get')
+    .mockReturnValue({ id: 'a', name: 'Ada', kind: 'full', admin: false });
+  const request = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce({ ok: true, status: 200, blob: async () => AUDIO } as Response)
+    .mockResolvedValueOnce(new Response(null, { status: 403 }));
+  vi.stubGlobal('fetch', request);
+  try {
+    withClips(clip({ blobId: 'personal-cache', audioId: 'private' }));
+    const { host } = await renderTimeline();
+    await click(host, 'Play');
+    expect(sources).toHaveLength(1);
+    await click(host, 'Stop');
+    await click(host, 'Play');
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      '/api/v1/audio/private', '/api/v1/audio/private',
+    ]);
+    expect(sources).toHaveLength(1);
+    expect(host.querySelector('.error')?.textContent).toContain('403');
+  } finally {
+    mode.mockRestore();
+  }
+});

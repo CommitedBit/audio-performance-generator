@@ -87,7 +87,9 @@ def test_no_legacy_key_or_stale_tab_authority(client, monkeypatch, tmp_path):
             assert reply.status_code == status
             assert reply.headers["cache-control"] == "no-store"
     login(client, "admin")
-    assert client.get("/v1/models").status_code == 401
+    monkeypatch.setattr(gateway, "UPSTREAMS", {})
+    monkeypatch.setattr(gateway, "_CACHE", None)
+    assert client.get("/v1/models").status_code == 200
     assert client.get(PROJECTS, headers={"X-Story-Account": "other"}).status_code == 401
     assert client.post(PROJECTS, json={"title": "Oops"}, headers={"X-Story-Account": "other"}).status_code == 401
     assert client.get(PROJECTS).json() == {"projects": []}
