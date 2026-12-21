@@ -103,6 +103,7 @@ def check_audio_sane(data: bytes, *, rms_floor: float = 1e-4) -> None:
     import numpy as np
 
     with wave.open(io.BytesIO(data), "rb") as wf:
+        channels = wf.getnchannels()
         frames = wf.readframes(wf.getnframes())
     if not frames:
         raise SilentOutputError("model returned zero audio frames")
@@ -117,10 +118,11 @@ def check_audio_sane(data: bytes, *, rms_floor: float = 1e-4) -> None:
             f"output is effectively silent (rms={rms:.2e} < {rms_floor:.0e}); "
             "check the model loaded on the right device and produced real audio"
         )
-    # A constant signal has energy but no information -- catches DC offset and
-    # a stuck decoder, which an RMS check alone would pass.
-    if float(np.std(arr)) < rms_floor:
-        raise SilentOutputError(f"output is a constant signal (std={float(np.std(arr)):.2e})")
+    # Interleaved DC offsets can look like motion. Check variation over time
+    # in each channel, using float64 so long constant clips stay constant.
+    peak_std = max(float(np.std(ch, dtype=np.float64)) for ch in arr.reshape(-1, channels).T)
+    if peak_std < rms_floor:
+        raise SilentOutputError(f"output is a constant signal (std={peak_std:.2e})")
 
 
 def wav_duration(data: bytes) -> float:
