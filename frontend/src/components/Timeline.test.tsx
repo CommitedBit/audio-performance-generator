@@ -167,6 +167,35 @@ describe('Timeline playback', () => {
     expect(host.querySelector('.error')?.textContent).toContain('audio missing');
   });
 
+  it('Stop aborts a stalled server fetch and Play immediately retries the clip', async () => {
+    withClips(clip({ blobId: 'stalled', audioId: 'a1' }));
+    vi.mocked(get).mockResolvedValue(undefined);
+    const requests: RequestInit[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      requests.push(init);
+      if (requests.length === 1) {
+        return new Promise<Response>((_, reject) => {
+          init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+        });
+      }
+      return { ok: true, blob: async () => AUDIO };
+    });
+    const { host } = await renderTimeline();
+
+    await click(host, 'Play');
+    expect(requests).toHaveLength(1);
+    await click(host, 'Stop');
+    expect(requests[0].signal?.aborted).toBe(true);
+    expect(button(host, 'Play').disabled).toBe(false);
+    expect(host.querySelector('.error')).toBeNull();
+
+    await click(host, 'Play');
+    expect(requests).toHaveLength(2);
+    expect(requests[1].signal?.aborted).toBe(false);
+    expect(sources.map(s => s.started)).toEqual([true]);
+    expect(host.querySelector('.error')).toBeNull();
+  });
+
   // The sources were never kept, so nothing could stop them once started.
   it('Stop silences what Play started and gives Play back', async () => {
     withClips(clip(), clip({ id: 'c2', blobId: 'b2', start: 7 }));

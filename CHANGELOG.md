@@ -15,6 +15,8 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   A stereo clip can still carry sound on just one side.
 - Cancel interrupted timeline moves and trims without changing the clip.
   A second pointer can no longer finish another pointer’s edit.
+- Stop cancels outstanding playback requests. Play can retry a stalled
+  clip immediately, and a late load cannot restart or replace the audio.
 
 ## [0.3.2] - 2026-11-07
 
