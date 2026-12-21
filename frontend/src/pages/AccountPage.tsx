@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { InvalidLogin, requestSession, type Session } from '../api/accounts';
 import useProjectStore from '../store/useProjectStore';
+import { hasPendingDrafts } from '../store/useDrafts';
 
 export default function AccountPage({ onChanging }: { onChanging: (busy: boolean) => void }) {
   const [session, setSession] = useState<Session>();
@@ -24,7 +25,7 @@ export default function AccountPage({ onChanging }: { onChanging: (busy: boolean
   async function update(method: 'GET' | 'POST' | 'DELETE', body?: string) {
     if (busy) return;
     form.current?.reset();
-    if (method !== 'GET' && useProjectStore.getState().project.clips.length &&
+    if (method !== 'GET' && (useProjectStore.getState().project.clips.length || hasPendingDrafts()) &&
       !window.confirm('This will close unsaved timelines and prompts in other open tabs as well. Existing recordings will remain. Continue?')) {
       return;
     }

@@ -4,6 +4,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { requestSession } from '../api/accounts';
+import * as audio from '../api/client';
 import { resetAccountScope } from '../api/accountScope';
 import App from '../App';
 import store from '../store/useProjectStore';
@@ -21,13 +22,19 @@ beforeEach(async () => {
   store.setState(store.getInitialState(), true);
   document.body.appendChild(host);
   root = createRoot(host);
-  vi.stubGlobal('fetch', request.mockReset().mockResolvedValueOnce(Response.json(actor)));
+  // The timeline cases count only shared project traffic. A private read
+  // must not consume a response reserved for the next timeline save.
+  request.mockReset().mockResolvedValueOnce(Response.json(actor));
+  vi.stubGlobal('fetch', (path: string, options?: RequestInit) =>
+    path.startsWith('/api/v1/projects/river/drafts/') && options?.method === 'GET'
+      ? Promise.resolve(Response.json({ drafts: [] })) : request(path, options));
   await requestSession('GET');
   request.mockClear();
 });
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -73,6 +80,59 @@ it('places Projects in the account navigation and leaves Viewer playback read-on
   expect(request).not.toHaveBeenCalled();
 });
 
+it('keeps project words and clips intact when an earlier personal generation finishes', async () => {
+  vi.spyOn(audio, 'fetchModels').mockResolvedValue({
+    device: 'local', defaults: { voice: 'voice', music: null, sfx: null },
+    providers: [{
+      id: 'voice', name: 'Voice', capability: 'voice', license: 'MIT', requires_gpu: false,
+      remote: false, available: true, unavailable_reason: '', description: '', loaded: true,
+      params: [], voices: [{ id: 'v', name: 'Voice', description: '', cloned: false }],
+    }],
+  });
+  let finish!: (result: Awaited<ReturnType<typeof audio.generateAudio>>) => void;
+  const generate = vi.spyOn(audio, 'generateAudio').mockReturnValue(new Promise(resolve => { finish = resolve; }));
+  await act(async () => root.render(<App />));
+  function type(text: string) {
+    const input = host.querySelector('textarea')!;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  act(() => type('Personal rehearsal'));
+  act(() => button('Generate Voice').click());
+  await act(async () => select('editor'));
+  act(() => type('New words for River'));
+  await act(async () => finish({
+    job: { id: 'job', kind: 'speech', status: 'done', progress: 1, message: '', audio_id: 'take',
+      audio_url: '/v1/audio/take', error: null, queue_position: null, meta: { duration: 1 } },
+    blob: new Blob(['take']),
+  }));
+  expect(generate).toHaveBeenCalledOnce();
+  expect(host.querySelector('textarea')?.value).toBe('New words for River');
+  expect(store.getState().project).toBe(project);
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('warns on close and leaving the page for a private change alone', async () => {
+  select('owner');
+  await act(async () => root.render(<App />));
+  const input = host.querySelector('textarea');
+  expect(input).not.toBeNull();
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'Private');
+    input!.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(host.textContent).toContain('Synced to server');
+  const leaving = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(leaving);
+  expect(leaving.defaultPrevented).toBe(true);
+  const confirm = vi.fn<(message: string) => boolean>(() => false);
+  vi.stubGlobal('confirm', confirm);
+  act(() => button('Close project').click());
+  expect(confirm.mock.calls[0][0]).toMatch(/draft/i);
+  expect(host.querySelector('textarea')?.value).toBe('Private');
+  expect(request).not.toHaveBeenCalled();
+});
+
 it('preserves a dirty editor on save failure and cancelled close', async () => {
   select('editor');
   await act(async () => root.render(<App />));
@@ -86,6 +146,27 @@ it('preserves a dirty editor on save failure and cancelled close', async () => {
   await act(async () => button('Close project').click());
   expect(store.getState().project.clips[0].start).toBe(2);
   expect(store.getState().server?.revision).toBe(1);
+});
+
+it('protects an unsaved draft at sign-out even when the story has no clips', async () => {
+  select('owner');
+  const empty = { ...project, clips: [] };
+  store.setState(s => ({ project: empty, server: { ...s.server!, clean: empty } }));
+  await act(async () => root.render(<App />));
+  const input = host.querySelector('textarea')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'Not yet saved');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  const confirm = vi.fn(() => false);
+  vi.stubGlobal('confirm', confirm);
+  request.mockResolvedValueOnce(Response.json(actor));
+  await act(async () => host.querySelector<HTMLAnchorElement>('a[href="/account"]')!.click());
+  await act(async () => button('Sign out').click());
+  expect(confirm).toHaveBeenCalledOnce();
+  expect(request.mock.calls.some(([, options]) => options?.method === 'DELETE')).toBe(false);
+  await act(async () => host.querySelector<HTMLAnchorElement>('a[href="/"]')!.click());
+  expect(host.querySelector('textarea')?.value).toBe('Not yet saved');
 });
 
 it('saves only completed pointer changes and ignores cancellations, no-ops and private UI changes', async () => {
