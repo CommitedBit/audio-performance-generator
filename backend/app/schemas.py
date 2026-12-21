@@ -10,6 +10,8 @@ class GenerateBody(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=5000, description="Text to speak, or a description of the audio")
     provider: str | None = Field(None, description="Provider id; omitted means the server's default for this capability")
     voice_id: str | None = None
+    # Keep the alias long enough to reject a clone sent to a non-speech route.
+    voice: str | None = Field(None, exclude=True)
     # No global upper bound: providers advertise their own (ACE-Step 600 s,
     # Stable Audio 3 medium 380 s, ElevenLabs SFX 22 s) and the model service
     # validates against the resolved provider's `seconds` param. A single cap
@@ -59,6 +61,14 @@ class SpeechBody(GenerateBody):
 
     def resolved_voice(self) -> str | None:
         return self.voice or self.voice_id
+
+    def project_voice(self) -> str | None:
+        # OpenAI clients may leave voice_id at its default alongside voice.
+        # Never let the alias silently hide a specific request, even at the
+        # gateway where only the resolved field goes on to the worker.
+        if self.voice and self.voice_id and self.voice_id not in ("default", self.voice):
+            raise ValueError("conflicting voices")
+        return self.resolved_voice()
 
 
 class JobRef(BaseModel):

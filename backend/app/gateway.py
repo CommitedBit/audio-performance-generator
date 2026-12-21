@@ -356,15 +356,32 @@ async def speech(body: SpeechBody, wait: bool = Query(True)):
     prompt = body.resolved_prompt()
     if not prompt or not prompt.strip():
         raise HTTPException(422, "prompt/input is empty")
+    actor = media_access.current()
+    if actor and actor.project_id is not None:
+        try:
+            voice_id = body.project_voice()
+        except ValueError:
+            raise HTTPException(403, "Access denied") from None
+    else:
+        if any(value and value.startswith("clone:") for value in (body.voice, body.voice_id)):
+            raise HTTPException(403, "Access denied")
+        voice_id = body.resolved_voice()
     service, provider = await _resolve_service("voice", body.provider)
+    if (actor and voice_id and voice_id != "default" and provider != "chatterbox"
+            and not (provider == "stub-voice" and voice_id in ("stub-a", "stub-b"))):
+        raise HTTPException(403, "Access denied")
     payload = body.model_dump(exclude_none=True)
-    payload.update({"prompt": prompt, "provider": provider, "voice_id": body.resolved_voice()})
+    payload.update({"prompt": prompt, "provider": provider, "voice_id": voice_id})
     payload.pop("voice", None)
     payload.pop("input", None)
     return await _forward(service, f"/v1/audio/speech?wait={str(wait).lower()}", payload)
 
 
 async def _generate(capability: str, body: GenerateBody):
+    voices = (body.voice, body.voice_id)
+    if (any(value and value.startswith("clone:") for value in voices)
+            or (media_access.current() and any(value and value != "default" for value in voices))):
+        raise HTTPException(403, "Access denied")
     service, provider = await _resolve_service(capability, body.provider)
     payload = body.model_dump(exclude_none=True)
     payload["provider"] = provider

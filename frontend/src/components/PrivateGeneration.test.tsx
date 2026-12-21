@@ -19,6 +19,10 @@ const account = { id: 'guest', kind: 'guest', name: 'Editor', admin: false };
 const queued = { status: 'queued', id: 'models:one' };
 const running = { ...queued, status: 'running' };
 const done = { ...queued, status: 'done', audio_id: 'wave' };
+const id = 'a'.repeat(32);
+const clone = 'clone:' + id;
+const permissions = vi.fn();
+const allowed = (voices = [id]) => Response.json({ id: 'story', role: 'editor', effective: { voices } });
 let settings: { model: string; voice: string; seconds: number | null };
 let text: string;
 let host: HTMLElement;
@@ -44,7 +48,9 @@ beforeEach(async () => {
   text = '  Rain  ';
   start.mockReset().mockImplementation(() => new Promise(res => { resolve = res; }));
   cancel.mockReset();
+  permissions.mockReset().mockImplementation(() => allowed());
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.endsWith('/story/permissions')) return permissions();
     if (url.endsWith('/session')) return Response.json(account);
     if (url.endsWith('/takes')) return Response.json({ takes: [], next: null });
     if (url.endsWith('/models')) {
@@ -54,6 +60,7 @@ beforeEach(async () => {
       return Response.json({
         providers: [
           { ...audio, id: 'cloud', remote: true }, { ...audio, id: 'down', available: false }, audio,
+          { ...audio, id: 'chatterbox', name: 'Chatterbox', voices: [] },
           { ...audio, id: 'sound', capability: 'sfx', params: [{ name: 'seconds', minimum: 1, maximum: 30 }] },
           { ...audio, id: 'song', capability: 'music' },
         ],
@@ -223,4 +230,91 @@ it('shows an uncertain outcome without silently retrying after a lost response',
   expect(host.textContent).toContain('Generation unconfirmed');
   expect(host.textContent).not.toContain('private path');
   expect(cancel).not.toHaveBeenCalled();
+});
+
+const chooser = () => host.querySelector<HTMLSelectElement>('select[aria-label="Approved voice"]');
+
+it('requests the current story grants on demand and autosaves the selected reference with the local model', async () => {
+  await mount();
+  expect(permissions).not.toHaveBeenCalled();
+  await click('Load approved voices');
+  const list = chooser()!;
+  expect([...list.options].map(o => o.value)).toEqual(['', clone]);
+  act(() => {
+    list.value = clone;
+    list.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  expect([...host.querySelectorAll('input')].map(i => i.value)).toEqual(['chatterbox', clone]);
+  expect(host.querySelector('textarea')?.value).toBe(text);
+  expect(button(generate)?.disabled).toBe(true);
+  expect(host.textContent).toContain('Saving private draft');
+  expect(start).not.toHaveBeenCalled();
+});
+
+it('rechecks a saved clone and sends its exact catalog token', async () => {
+  settings = { model: 'chatterbox', voice: clone, seconds: null };
+  await mount();
+  expect(chooser()?.value).toBe(clone);
+  await click(generate);
+  expect(start.mock.calls[0].slice(0, 4)).toEqual(['story', 'guest', 'voice',
+    { prompt: text, provider: 'chatterbox', voiceId: clone }]);
+});
+
+it('drops old approvals while refreshing and blocks generation without changing the draft on withdrawal', async () => {
+  settings = { model: 'chatterbox', voice: clone, seconds: null };
+  await mount();
+  let finish!: (v: Response) => void;
+  permissions.mockReturnValueOnce(new Promise<Response>(res => { finish = res; }));
+  await click('Refresh approved voices');
+  expect(button(generate)?.disabled).toBe(true);
+  await act(async () => finish(allowed([])));
+  expect(host.textContent).toContain('This voice is no longer approved for this story.');
+  await click(generate);
+  expect(start).not.toHaveBeenCalled();
+  expect(host.querySelector('textarea')?.value).toBe(text);
+  expect(host.querySelectorAll('input')[1].value).toBe(clone);
+});
+
+it.each([{ id: 'other' }, { role: 'viewer' }, { effective: { voices: [id, id] } },
+  { effective: { voices: [id, 'private/path'] } }])('ignores an invalid approval response %o', async change => {
+  settings = { model: 'chatterbox', voice: clone, seconds: null };
+  permissions.mockResolvedValueOnce(Response.json({ id: 'story', role: 'editor', effective: { voices: [id] }, ...change }));
+  await mount();
+  expect(host.textContent).toContain('Could not check approved voices.');
+  expect(host.textContent).not.toContain('private/path');
+  expect(button(generate)?.disabled).toBe(true);
+  expect(chooser()).toBeNull();
+});
+
+it('discards a late approval from an earlier visit to the same story', async () => {
+  settings = { model: 'chatterbox', voice: clone, seconds: null };
+  let finish!: (v: Response) => void;
+  permissions.mockReturnValueOnce(new Promise<Response>(res => { finish = res; })).mockResolvedValueOnce(allowed([]));
+  await mount();
+  await act(async () => open());
+  await act(async () => finish(allowed()));
+  expect(permissions).toHaveBeenCalledTimes(2);
+  expect(button(generate)?.disabled).toBe(true);
+  expect(host.textContent).toContain('This voice is no longer approved for this story.');
+});
+
+it('never sends an approved clone to another provider', async () => {
+  settings = { model: 'local', voice: clone, seconds: null };
+  await mount();
+  expect(chooser()?.value).toBe(clone);
+  await click(generate);
+  expect(button(generate)?.disabled).toBe(true);
+  expect(start).not.toHaveBeenCalled();
+});
+
+it('checks approvals again after a denied clone request without resubmitting', async () => {
+  settings = { model: 'chatterbox', voice: clone, seconds: null };
+  start.mockRejectedValue(new Error('Check your access to this project.'));
+  await mount();
+  permissions.mockResolvedValueOnce(allowed([]));
+  await click(generate);
+  expect(permissions).toHaveBeenCalledTimes(2);
+  expect(start).toHaveBeenCalledOnce();
+  expect(button(generate)?.disabled).toBe(true);
+  expect(host.textContent).toContain('This voice is no longer approved for this story.');
 });
