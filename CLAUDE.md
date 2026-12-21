@@ -208,6 +208,13 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   second tab on the same account. Those gaps must still be checked for
   conflicts with the next gesture in the queue, including edits that
   changed a value and changed it back.
+- Only the administrator command with `--create` starts a backup. Keep
+  the recipient public and recovery identity off the server. Recheck
+  authority when opening the SQLite snapshot, release the reader before
+  copying media and use only that snapshot for inventory. Preserve
+  retired recordings still referenced by copies. Scrub transient access
+  from the copy alone. Publish after encrypted readback on a separate
+  mounted filesystem. A failed attempt must preserve the last success.
 - Catalog 20 permanently removes a project only on explicit confirmation
   by its Owner for that exact Trash entry. Check ownership directly in
   the writer transaction because Trash blocks normal project roles.

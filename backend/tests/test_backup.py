@@ -1,0 +1,338 @@
+"""Only an authenticated administrator can request a new encrypted backup."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import secrets
+import stat
+import tarfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+import pyrage
+import pytest
+
+from app import backup, catalog, records, sessions
+
+
+@pytest.fixture
+def server(tmp_path, monkeypatch):
+    path = tmp_path / "private" / "story.sqlite"
+    path.parent.mkdir(mode=0o700)
+    data = tmp_path / "data"
+    (data / "audio").mkdir(parents=True)
+    (data / "voices").mkdir()
+    drive = tmp_path / "external"
+    drive.mkdir(mode=0o700)
+    identity = pyrage.x25519.Identity.generate()
+    monkeypatch.setenv("DATA_DIR", str(data))
+    monkeypatch.setenv("STORY_CATALOG", str(path))
+    monkeypatch.setenv("STORY_BACKUP_DIR", str(drive))
+    monkeypatch.setenv("STORY_BACKUP_RECIPIENT", str(identity.to_public()))
+    password = secrets.token_hex(20)
+    catalog.migrate(path)
+    sessions.bootstrap(path, "admin", password)
+    return path, drive, password, identity
+
+
+@pytest.fixture
+def mounted(server, monkeypatch):
+    # The test runner has one filesystem. Exercise the real refusal separately.
+    monkeypatch.setattr(backup, "_separate_storage", lambda *_: True)
+    return server
+
+
+EMPTY = {"lastAttempt": None, "lastSuccess": None}
+
+
+def test_status_and_authentication_cannot_start_a_backup(server):
+    path, drive, password, _ = server
+    with catalog.connect(path) as db:
+        for login, kind in (("owner", "full"), ("guest", "guest")):
+            account = records.create_account(db, login, kind=kind)
+            sessions.enroll(db, account, login, password)
+            if kind == "full":
+                records.create_project(db, account, "Private")
+    before = path.read_bytes()
+    for who in ("guest", "owner", "unknown", "admin"):
+        for create in (False, True):
+            with pytest.raises(PermissionError):
+                backup.run(who, password if who != "admin" else password + "!", create=create)
+    assert backup.run("Admin", password) == EMPTY
+    assert path.read_bytes() == before and not list(drive.iterdir())
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_recheck_authority_at_snapshot(server, monkeypatch):
+    path, drive, password, _ = server
+    derive = sessions._derive
+
+    def revoke(*args):
+        with catalog.connect(path) as db:
+            db.execute("UPDATE credentials SET admin=0")
+        return derive(*args)
+
+    monkeypatch.setattr(sessions, "_derive", revoke)
+    with pytest.raises(PermissionError):
+        backup.run("admin", password, create=True)
+    assert not list(drive.iterdir()) and list(path.parent.iterdir()) == [path]
+
+
+def test_reject_same_filesystem_including_a_missing_mount(server):
+    _, drive, password, _ = server
+    result = backup.run("admin", password, create=True)
+    assert result["lastAttempt"]["reason"] == "storage"
+    assert result["lastSuccess"] is None and not list(drive.iterdir())
+
+
+@pytest.mark.parametrize("problem", ["alias", "open", "data", "local", "relative", "missing"])
+def test_private_existing_destination_only(mounted, monkeypatch, problem):
+    path, drive, password, _ = mounted
+    target = drive
+    if problem == "alias":
+        target = drive.with_name("alias")
+        target.symlink_to(drive)
+    if problem == "open":
+        drive.chmod(0o755)
+    if problem == "data":
+        target = drive.with_name("data") / "copy"
+        target.mkdir(mode=0o700)
+    if problem == "local":
+        target = path.parent
+    if problem == "relative":
+        monkeypatch.chdir(drive.parent)
+        target = drive.relative_to(drive.parent)
+    if problem == "missing":
+        target = drive / "missing"
+    monkeypatch.setenv("STORY_BACKUP_DIR", str(target))
+    result = backup.run("admin", password, create=True)
+    assert result["lastAttempt"]["reason"] == "storage"
+    assert result["lastSuccess"] is None and not list(drive.iterdir())
+
+
+def test_encrypted_tar_receipt_and_fresh_status(mounted, monkeypatch):
+    path, drive, password, identity = mounted
+    monkeypatch.setenv("ELEVENLABS_API_KEY", secrets.token_hex(32))
+    with catalog.connect(path) as db:
+        owner = db.execute("SELECT id FROM accounts").fetchone()[0]
+        records.create_project(db, owner, "A private rehearsal")
+    before = path.read_bytes()
+    report = backup.run("admin", password, create=True)
+    success = report["lastSuccess"]
+    assert success and success == report["lastAttempt"]
+    assert success["status"] == "success" and success["startedAt"] <= success["finishedAt"]
+    result = drive / success["file"]
+    assert result.name == f"story-{success['id']}.tar.age"
+    assert stat.S_IMODE(result.stat().st_mode) == 0o600
+    assert list(drive.iterdir()) == [result]
+    encrypted = result.read_bytes()
+    assert hashlib.sha256(encrypted).hexdigest() == success["sha256"] and len(encrypted) == success["bytes"]
+    assert encrypted.startswith(b"age-encryption.org/v1\n")
+    assert b"A private rehearsal" not in encrypted and b"SQLite format" not in encrypted
+    clear = pyrage.decrypt(encrypted, [identity])
+    assert b"A private rehearsal" in clear
+    for secret in (password, str(identity), os.environ["ELEVENLABS_API_KEY"]):
+        assert secret.encode() not in clear and secret not in json.dumps(report)
+    with tarfile.open(fileobj=io.BytesIO(clear)) as archive:
+        assert sorted(archive.getnames()) == ["catalog.sqlite3", "manifest.json"]
+        assert all(m.isfile() and m.mode == 0o600 for m in archive)
+        db = archive.extractfile("catalog.sqlite3").read()
+        manifest = json.load(archive.extractfile("manifest.json"))
+        assert manifest["files"] == [{"path": "catalog.sqlite3", "bytes": len(db),
+                                      "sha256": hashlib.sha256(db).hexdigest()}]
+    assert path.read_bytes() == before
+    monkeypatch.delenv("STORY_BACKUP_DIR")
+    monkeypatch.delenv("STORY_BACKUP_RECIPIENT")
+    assert backup.run("admin", password) == report and list(drive.iterdir()) == [result]
+    assert not any(p.is_dir() for p in path.parent.iterdir())
+
+
+@pytest.mark.parametrize("problem", ["recipient", "disk", "corrupt", "collision", "snapshot"])
+def test_failed_attempt_preserves_last_success(mounted, monkeypatch, problem):
+    path, drive, password, _ = mounted
+    good = backup.run("admin", password, create=True)["lastSuccess"]
+    saved = drive / good["file"]
+    original = saved.read_bytes()
+    reason = "publish"
+
+    def fail(*args, **kwargs):
+        raise OSError("private failure")
+
+    encrypt = pyrage.encrypt_io
+
+    def partial(reader, writer, recipients):
+        writer.write(b"partial")
+        fail()
+
+    def damage(reader, writer, recipients):
+        encrypt(reader, writer, recipients)
+        writer.flush()
+        os.pwrite(writer.fileno(), b"!", 5)
+
+    if problem == "recipient":
+        reason = "recipient"
+        monkeypatch.setenv("STORY_BACKUP_RECIPIENT", "invalid")
+    if problem == "disk":
+        monkeypatch.setattr(pyrage, "encrypt_io", partial)
+    if problem == "corrupt":
+        monkeypatch.setattr(pyrage, "encrypt_io", damage)
+    if problem == "collision":
+        monkeypatch.setattr(backup, "token_hex", lambda n: good["id"])
+    if problem == "snapshot":
+        reason = "snapshot"
+        monkeypatch.setattr(backup.backup_snapshot, "capture", fail)
+    report = backup.run("admin", password, create=True)
+    assert report["lastAttempt"]["status"] == "failed" and report["lastAttempt"]["reason"] == reason
+    assert report["lastSuccess"] == good and "private failure" not in json.dumps(report)
+    assert list(drive.iterdir()) == [saved] and saved.read_bytes() == original
+    assert not any(p.is_dir() for p in path.parent.iterdir())
+    assert backup.run("admin", password) == report
+
+
+def test_single_flight_reports_running_and_interrupted(mounted, monkeypatch):
+    _, drive, password, _ = mounted
+    waiting, release = Event(), Event()
+
+    def pause(*args, **kwargs):
+        waiting.set()
+        assert release.wait(10)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as change:
+        change.setattr(backup.backup_snapshot, "capture", pause)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            request = pool.submit(backup.run, "admin", password, create=True)
+            try:
+                assert waiting.wait(10)
+                active = backup.run("admin", password)
+                assert active["lastAttempt"]["status"] == "running" and active["lastSuccess"] is None
+                with pytest.raises(BlockingIOError):
+                    backup.run("admin", password, create=True)
+            finally:
+                release.set()
+            with pytest.raises(KeyboardInterrupt):
+                request.result()
+    stopped = backup.run("admin", password)
+    assert stopped["lastAttempt"]["status"] == "interrupted" and not list(drive.iterdir())
+    assert stopped["lastAttempt"]["id"] == active["lastAttempt"]["id"]
+    assert backup.run("admin", password, create=True)["lastSuccess"]
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+def test_fresh_snapshot_after_storage_preparation(mounted, monkeypatch, revoke):
+    path, drive, password, identity = mounted
+    completed = []
+
+    def available(*args):
+        # Storage may take time to respond. Writers must remain free, and
+        # changes that commit here must be reflected at the backup cutoff.
+        with catalog.connect(path) as db:
+            owner = db.execute("SELECT id FROM accounts").fetchone()[0]
+            records.create_project(db, owner, "Later work")
+            if revoke:
+                db.execute("UPDATE credentials SET admin=0")
+        completed.append(backup.time.time_ns() // 1_000_000)
+        return True
+
+    monkeypatch.setattr(backup, "_separate_storage", available)
+    result = backup.run("admin", password, create=True)
+    assert completed
+    if revoke:
+        assert result["lastAttempt"]["status"] == "failed" and not list(drive.iterdir())
+    else:
+        packed = pyrage.decrypt((drive / result["lastSuccess"]["file"]).read_bytes(), [identity])
+        with tarfile.open(fileobj=io.BytesIO(packed)) as archive:
+            assert json.load(archive.extractfile("manifest.json"))["snapshotAt"] >= completed[0]
+            assert b"Later work" in archive.extractfile("catalog.sqlite3").read()
+
+
+def test_manifest_bytes_must_reach_the_tar_intact(mounted, monkeypatch):
+    _, drive, password, _ = mounted
+    add = tarfile.TarFile.addfile
+
+    def corrupt(self, member, stream):
+        if member.name == "manifest.json":
+            stream = io.BytesIO(b"x" * member.size)
+        return add(self, member, stream)
+
+    monkeypatch.setattr(tarfile.TarFile, "addfile", corrupt)
+    result = backup.run("admin", password, create=True)
+    assert result["lastAttempt"]["status"] == "failed"
+    assert result["lastSuccess"] is None and not list(drive.iterdir())
+
+
+@pytest.mark.parametrize("when", ["checking", "copying"])
+def test_disconnected_destination_cannot_be_replaced_during_copy(mounted, monkeypatch, when):
+    _, drive, password, _ = mounted
+    module, name = ((backup, "_separate_storage") if when == "checking"
+                    else (backup.backup_snapshot, "capture"))
+    original = getattr(module, name)
+
+    def switch(*args, **kwargs):
+        result = original(*args, **kwargs)
+        drive.rename(drive.with_name("removed"))
+        drive.mkdir(mode=0o700)
+        return result
+
+    monkeypatch.setattr(module, name, switch)
+    result = backup.run("admin", password, create=True)
+    assert result["lastAttempt"]["status"] == "failed"
+    assert not list(drive.iterdir()) and not list(drive.with_name("removed").iterdir())
+
+
+def test_incomplete_inventory_cannot_publish(mounted, monkeypatch):
+    _, drive, password, _ = mounted
+    capture = backup.backup_snapshot.capture
+
+    def drop(db, data, stage, **kwargs):
+        capture(db, data, stage, **kwargs)
+        manifest = stage / "manifest.json"
+        manifest.write_text(json.dumps({**json.loads(manifest.read_bytes()), "files": []}))
+
+    monkeypatch.setattr(backup.backup_snapshot, "capture", drop)
+    result = backup.run("admin", password, create=True)
+    assert result["lastAttempt"]["status"] == "failed" and not list(drive.iterdir())
+
+
+def test_short_encryption_cannot_publish(mounted, monkeypatch):
+    _, drive, password, _ = mounted
+
+    def short(source, output, recipients):
+        output.write(b"partial")
+
+    monkeypatch.setattr(pyrage, "encrypt_io", short)
+    result = backup.run("admin", password, create=True)
+    assert result["lastAttempt"]["status"] == "failed" and not list(drive.iterdir())
+
+
+def test_corrupt_status_fails_closed_without_overwriting_it(mounted, monkeypatch, capsys):
+    path, drive, password, _ = mounted
+    bad = path.with_name(path.name + ".backup.json")
+    bad.write_text('{"lastAttempt":null,"lastSuccess":{"status":"success","file":"private"}}')
+    before = bad.read_bytes()
+    monkeypatch.setattr(backup, "getpass", lambda _: password)
+    assert backup.main(["admin", "--create"]) == 1
+    out = capsys.readouterr()
+    assert not out.out and "private" not in out.err
+    assert before == bad.read_bytes() and not list(drive.iterdir())
+
+
+def test_cli_requires_explicit_action_and_keeps_failures_private(mounted, monkeypatch, capsys):
+    _, drive, password, _ = mounted
+    monkeypatch.setattr(backup, "getpass", lambda _: password)
+    assert backup.main(["admin"]) == 0 and not list(drive.iterdir())
+    assert json.loads(capsys.readouterr().out) == EMPTY
+    with pytest.raises(SystemExit):
+        backup.main(["admin", "--cre"])
+    assert not list(drive.iterdir())
+    capsys.readouterr()
+    assert backup.main(["admin", "--create"]) == 0 and len(list(drive.iterdir())) == 1
+    assert json.loads(capsys.readouterr().out)["lastSuccess"]
+    monkeypatch.delenv("STORY_BACKUP_RECIPIENT")
+    assert backup.main(["admin", "--create"]) == 1
+    assert json.loads(capsys.readouterr().out)["lastAttempt"]["status"] == "failed"
+    assert backup.main(["guest"]) == 1
+    out = capsys.readouterr()
+    assert not out.out and out.err == "Backup unavailable. Check administrator access and configuration.\n"
