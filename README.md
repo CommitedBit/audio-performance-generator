@@ -291,6 +291,12 @@ The same rule applies to the stack as a whole:
 - **No silent cloud fallback.** ElevenLabs is never the automatic default unless
   `ALLOW_CLOUD_DEFAULT=1`. A Chatterbox that failed to load would otherwise send
   your script to a paid API.
+- **Generated recordings are checked before saving.** The worker rejects
+  incomplete WAVs, malformed MP3 frames, inconsistent Xing or Info counts,
+  silence and constant signals. MP3 output needs local FFmpeg on the worker's
+  PATH. Both Docker images include it. A missing decoder fails the job.
+  A stream without length metadata can still look complete if it loses
+  only whole frames. Preview takes before placing them.
 - **Health is reported per capability**, and only a local model counts as `ok`.
   `/health/ready` checks named models (`REQUIRED_PROVIDERS`), because a
   capability can look fine while running on a fallback, such as MusicGen

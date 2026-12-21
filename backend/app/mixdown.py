@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import story_audio
+from . import pcm, story_audio
 
 _RATE = 44_100
 _MAX_BYTES = 512 * 1024 * 1024
@@ -39,45 +39,12 @@ class _Copy(io.BufferedWriter):
         return super().write(data)
 
 
-def _decode_mp3(path: Path) -> Path:
-    # Only the gateway image's local decoder can read compressed takes.
-    # A seekable copy lets it honour encoder delay and end padding. Preserve
-    # the native channels and sample rate until after trimming.
-    output = path.with_suffix(".wav")
-    limit = 256 * 1024 * 1024
-    subprocess.run([
-        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",
-        "-f", "mp3", "-i", str(path), "-map", "0:a:0", "-map_metadata", "-1",
-        "-c:a", "pcm_s16le", "-fs", str(limit), str(output),
-    ], check=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if output.stat().st_size >= limit:
-        raise ValueError("Decoded recording too large")
-    return output
-
-
-def _samples(reader: wave.Wave_read, start: int, count: int) -> np.ndarray:
-    reader.setpos(start)
-    raw = reader.readframes(count)
-    width, channels = reader.getsampwidth(), reader.getnchannels()
-    if len(raw) != count * channels * width:
-        raise ValueError("Truncated recording")
-    # Work in signed 16-bit units, but retain fractional bits until the final sum.
-    if width == 1:
-        values = (np.frombuffer(raw, "u1").astype(np.float64) - 128) * 256
-    elif width == 3:
-        octets = np.frombuffer(raw, "u1").reshape(-1, 3)
-        values = octets[:, 2].view("i1").astype(np.float64) * 256 + octets[:, 1] + octets[:, 0] / 256
-    else:
-        values = np.frombuffer(raw, f"<i{width}").astype(np.float64) / (1 << (8 * (width - 2)))
-    return values.reshape(count, channels)
-
-
 def _resample(reader: wave.Wave_read, first: int, end: int, origin: Fraction, n: int):
     """Convert only the selected passage, padding the filter with silence at either cut."""
     rate = reader.getframerate()
     if rate == _RATE and origin == first:
         for i in range(0, n, _BLOCK):
-            yield i, _samples(reader, first + i, min(n - i, _BLOCK))
+            yield i, pcm.samples(reader, first + i, min(n - i, _BLOCK))
         return
 
     # A windowed sinc attenuates content above the lower Nyquist limit.
@@ -107,7 +74,7 @@ def _resample(reader: wave.Wave_read, first: int, end: int, origin: Fraction, n:
         kernels = bank[ticks % period] if bank is not None else kernel(ticks)
         low = max(first, int(base[0]) + 1 - radius)
         high = min(end, int(base[-1]) + radius + 1)
-        block = _samples(reader, low, high - low)
+        block = pcm.samples(reader, low, high - low)
         indices = base[:, None] + taps
         # Never interpolate against trimmed speech, including at a fractional offset.
         valid = (indices >= low) & (indices < high)
@@ -186,14 +153,10 @@ def render(clips: list[dict], sources: dict[str, story_audio.Attachment]) -> byt
                     suffix, _, size = item.measure(copy)
                 remaining -= size
                 if suffix == ".mp3":
-                    path = _decode_mp3(path)
+                    path = pcm.decode_mp3(path)
                 with wave.open(str(path), "rb") as reader:
-                    if (reader.getnchannels() not in (1, 2) or reader.getsampwidth() not in (1, 2, 3, 4)
-                            or not 0 < reader.getframerate() <= 192000):
-                        raise ValueError("Unsupported recording")
-                    # MP3 timing includes the header frame and codec padding.
-                    if abs(reader.getnframes() / reader.getframerate() - item.duration) > 0.15:
-                        raise ValueError("Incomplete decoding")
+                    pcm.check_format(reader)
+                    pcm.check_duration(reader, item.duration)
                     for clip in placements:
                         finish = max(finish, _place(track, reader, clip))
         except (FileNotFoundError, EOFError, wave.Error, ValueError, subprocess.SubprocessError):

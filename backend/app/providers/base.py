@@ -11,6 +11,7 @@ import threading
 import time
 import wave
 from dataclasses import dataclass, field
+from typing import BinaryIO
 
 
 class Capability(str, enum.Enum):
@@ -98,29 +99,34 @@ class SilentOutputError(RuntimeError):
     """
 
 
-def check_audio_sane(data: bytes, *, rms_floor: float = 1e-4) -> None:
-    """Reject silent or DC-constant output. Raises SilentOutputError."""
+def check_audio_sane(data: bytes | BinaryIO, *, rms_floor: float = 1e-4,
+                     expected_duration: float | None = None) -> None:
+    """Measure signal across the whole recording without copying the full decode into memory."""
     import numpy as np
 
-    with wave.open(io.BytesIO(data), "rb") as wf:
-        channels = wf.getnchannels()
-        frames = wf.readframes(wf.getnframes())
-    if not frames:
-        raise SilentOutputError("model returned zero audio frames")
+    from .. import pcm
 
-    arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-    if arr.size == 0:
-        raise SilentOutputError("model returned zero audio samples")
+    with wave.open(io.BytesIO(data) if isinstance(data, bytes) else data, "rb") as wf:
+        pcm.check_format(wf)
+        count = wf.getnframes()
+        if not count:
+            raise SilentOutputError("model returned zero audio frames")
+        if expected_duration is not None:
+            pcm.check_duration(wf, expected_duration)
+        # Interleaving two different DC offsets must not manufacture a signal.
+        # Accumulate per channel, including quiet passages between lines.
+        total = np.zeros(wf.getnchannels())
+        energy = np.zeros_like(total)
+        for start in range(0, count, 65536):
+            samples = pcm.samples(wf, start, min(65536, count - start)) / 32768.0
+            total += samples.sum(axis=0)
+            energy += np.square(samples).sum(axis=0)
 
-    rms = float(np.sqrt(np.mean(arr**2)))
+    rms = float(np.sqrt(energy.mean() / count))
     if rms < rms_floor:
-        raise SilentOutputError(
-            f"output is effectively silent (rms={rms:.2e} < {rms_floor:.0e}); "
-            "check the model loaded on the right device and produced real audio"
-        )
-    # Interleaved DC offsets can look like motion. Check variation over time
-    # in each channel, using float64 so long constant clips stay constant.
-    peak_std = max(float(np.std(ch, dtype=np.float64)) for ch in arr.reshape(-1, channels).T)
+        raise SilentOutputError(f"output is effectively silent (rms={rms:.2e} < {rms_floor:.0e})")
+    variance = energy / count - np.square(total / count)
+    peak_std = float(np.sqrt(max(0.0, float(variance.max()))))
     if peak_std < rms_floor:
         raise SilentOutputError(f"output is a constant signal (std={peak_std:.2e})")
 
@@ -140,7 +146,25 @@ _MP3_KBPS = {
 }
 
 
-def mp3_duration(data: bytes, *, strict: bool = False) -> float:
+def _check_mp3_totals(header: bytes, frames: int, size: int) -> None:
+    # Losing an entire final frame leaves a perfectly parseable prefix.
+    # The optional Xing/Info counts exclude the tag frame from the audio
+    # frame count, but include it in the byte count. Neither includes ID3.
+    mono = header[3] >> 6 == 3
+    mpeg1 = header[1] >> 3 & 3 == 3
+    offset = 4 + ((17 if mono else 32) if mpeg1 else (9 if mono else 17))
+    if header[offset:offset + 4] not in (b"Xing", b"Info"):
+        return
+    flags = int.from_bytes(header[offset + 4:offset + 8], "big")
+    pos = offset + 8
+    for bit, expected in ((1, frames - 1), (2, size)):
+        if flags & bit:
+            if pos + 4 > len(header) or int.from_bytes(header[pos:pos + 4], "big") != expected:
+                raise ValueError("incomplete MP3 stream")
+            pos += 4
+
+
+def mp3_duration(data: bytes, *, strict: bool = False, check_totals: bool = False) -> float:
     """Length of an MP3 (MPEG Layer III) stream, by walking its frame headers.
 
     Stdlib only: the usual library for this (mutagen) is GPL. Skips an ID3v2
@@ -154,11 +178,15 @@ def mp3_duration(data: bytes, *, strict: bool = False) -> float:
         size = (data[6] & 0x7F) << 21 | (data[7] & 0x7F) << 14 | (data[8] & 0x7F) << 7 | (data[9] & 0x7F)
         pos = 10 + size + (10 if data[5] & 0x10 else 0)       # footer flag
 
+    start = pos
+    first_frame = b""
     seconds = 0.0
     frames = 0
+    audio_end = len(data)
     end = len(data) - 4
     while pos <= end:
         if strict and len(data) - pos == 128 and data[pos:pos + 3] == b"TAG":
+            audio_end = pos
             pos += 128  # trailing ID3v1 tag
             break
         b1, b2 = data[pos + 1], data[pos + 2]
@@ -174,15 +202,19 @@ def mp3_duration(data: bytes, *, strict: bool = False) -> float:
         kbps = _MP3_KBPS[3 if version == 3 else 2][kbps_index]
         samples = 1152 if version == 3 else 576
         length = samples // 8 * kbps * 1000 // rate + ((b2 >> 1) & 0x1)
+        if not frames and check_totals:
+            first_frame = data[pos:pos + length]
         seconds += samples / rate
         frames += 1
         pos += length
-    # A stored story needs complete frames. The generation estimate has
-    # historically counted even a final frame cut short after its header.
+    # Both storage and generation require complete frames. Keep the
+    # permissive estimate available for callers inspecting partial data.
     if strict and pos != len(data):
         raise ValueError("incomplete MPEG Layer III frame")
     if not frames:
         raise ValueError("no MPEG Layer III frames found")
+    if check_totals:
+        _check_mp3_totals(first_frame, frames, audio_end - start)
     return seconds
 
 

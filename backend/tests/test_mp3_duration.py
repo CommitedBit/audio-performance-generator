@@ -9,8 +9,9 @@ measured length.
 from __future__ import annotations
 
 import pytest
-from helpers import FakeProvider, wait_for_job
+from helpers import FakeProvider, make_wav, wait_for_job
 
+from app import pcm
 from app.providers.base import AudioResult, Capability, SilentOutputError, mp3_duration
 
 # MPEG-1 Layer III, no CRC, 128 kbps, 44.1 kHz: 1152 samples and 417 bytes per
@@ -62,7 +63,15 @@ class Mp3Provider(FakeProvider):
         return AudioResult(audio=self._mp3, sample_rate=44100, duration=0.0, provider_id=self.id, mime="audio/mpeg")
 
 
-def test_api_reports_the_measured_mp3_length(api, use_providers):
+def test_api_reports_the_measured_mp3_length(api, use_providers, monkeypatch):
+    # These synthetic headers carry no signal. Provide a decoded waveform
+    # of a slightly different length so this still tests the stored timing.
+    def decode(path):
+        output = path.with_suffix(".wav")
+        output.write_bytes(make_wav(2.6, 44100))
+        return output
+
+    monkeypatch.setattr(pcm, "decode_mp3", decode)
     use_providers(Mp3Provider(_frames(MPEG1_128K_44K, 417, 100)))
     job = wait_for_job(api, api.post("/v1/audio/speech?wait=false", json={"input": "hi", "provider": "cloud-voice"}).json()["id"])
     assert job["status"] == "done"

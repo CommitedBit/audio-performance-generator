@@ -166,6 +166,8 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   existing audio and voice files untouched.
 
 ### Fixed
+- Generation now rejects incomplete WAVs, silent or undecodable MP3s and
+  MP3s with missing declared frames before saving a take or marking it ready.
 - Refreshing Projects cancels older download checks in the same tab.
   An earlier Editor grant can no longer put a withdrawn story back in
   the offline list.
