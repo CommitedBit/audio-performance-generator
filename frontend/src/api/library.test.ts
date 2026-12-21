@@ -211,3 +211,255 @@ it('limits the download index to completed, verified packages for this account',
   expect([...downloadedIds('owner', grants)]).toEqual([row.id]);
   expect([...downloadedIds('owner', null)]).toEqual([]);
 });
+
+async function lostReply() {
+  send.mockResolvedValueOnce(response());
+  await openProject(row, signal());
+  const server = store.getState().server!;
+  store.getState().moveClip('c', 5);
+  const sent = store.getState().project;
+  send.mockRejectedValueOnce(new Error('Connection dropped'));
+  await expect(saveProject(signal())).rejects.toThrow(/reach/);
+  expect(send).toHaveBeenCalledTimes(2);
+  const saved = structuredClone(doc);
+  saved.project.clips[0].start = 5;
+  expect(JSON.parse(String(send.mock.calls[1][1]?.body))).toEqual(saved);
+  expect(store.getState().server).toBe(server);
+  send.mockClear();
+  return { sent, saved, server };
+}
+
+it.each([false, true])('recovers the exact lost save without repeating its PUT, newer edits %s', async newer => {
+  const { sent, saved } = await lostReply();
+  if (newer) store.getState().updateClip('c', { gain: .9 });
+  const local = store.getState().project;
+  const onSubmit = vi.fn();
+  send.mockResolvedValueOnce(response(saved, 'owner', 2));
+  await saveProject(signal(), { sent, onSubmit });
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send.mock.calls[0][1]?.method).toBe('GET');
+  expect(new Headers(send.mock.calls[0][1]?.headers).get('X-Story-Account')).toBe(actor.id);
+  expect(onSubmit).not.toHaveBeenCalled();
+  expect(store.getState().server?.clean).toBe(sent);
+  expect(store.getState().server?.etag).toBe(tag(2));
+  expect(store.getState().project).toBe(local);
+  if (newer) {
+    send.mockImplementationOnce(async (_, init) => response(JSON.parse(String(init?.body)), 'owner', 3));
+    await saveProject(signal());
+    expect(new Headers(send.mock.calls[1][1]?.headers).get('If-Match')).toBe(tag(2));
+    expect(store.getState().server?.clean).toBe(local);
+  }
+});
+
+it('retries the latest edit only when the original ETag and original document still match', async () => {
+  const { sent } = await lostReply();
+  store.getState().moveClip('c', 7);
+  const local = store.getState().project;
+  const onSubmit = vi.fn();
+  send.mockResolvedValueOnce(response()).mockImplementationOnce(async (_, init) => {
+    expect(onSubmit.mock.calls[0][0]).toBe(local);
+    store.getState().moveClip('c', 9);
+    return response(JSON.parse(String(init?.body)), 'owner', 2);
+  });
+  await saveProject(signal(), { sent, onSubmit });
+  expect(send.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'PUT']);
+  expect(new Headers(send.mock.calls[1][1]?.headers).get('If-Match')).toBe(tag(1));
+  expect(JSON.parse(String(send.mock.calls[1][1]?.body)).project.clips[0].start).toBe(7);
+  expect(store.getState().server?.clean).toBe(local);
+  expect(store.getState().project.clips[0].start).toBe(9);
+});
+
+it('keeps the correct pending snapshot across failed checks and a second lost PUT', async () => {
+  const { sent, server } = await lostReply();
+  store.getState().moveClip('c', 8);
+  const local = store.getState().project;
+  const onSubmit = vi.fn();
+  send.mockRejectedValueOnce(new Error('No connection'));
+  await expect(saveProject(signal(), { sent, onSubmit })).rejects.toThrow();
+  expect(onSubmit).not.toHaveBeenCalled();
+  send.mockResolvedValueOnce(response()).mockRejectedValueOnce(new Error('Second reply lost'));
+  await expect(saveProject(signal(), { sent, onSubmit })).rejects.toThrow();
+  expect(onSubmit).toHaveBeenCalledTimes(1);
+  expect(onSubmit.mock.calls[0][0]).toBe(local);
+  expect(store.getState().server).toBe(server);
+  expect(store.getState().project).toBe(local);
+  send.mockResolvedValueOnce(response(JSON.parse(String(send.mock.calls[2][1]?.body)), 'owner', 2));
+  await saveProject(signal(), { sent: local, onSubmit });
+  expect(store.getState().server?.clean).toBe(local);
+  expect(send.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET', 'PUT', 'GET']);
+});
+
+it('never retries a changed base, wrong role, different project or merely similar acknowledgment', async () => {
+  const { sent, saved, server } = await lostReply();
+  store.getState().moveClip('c', 6);
+  const local = store.getState().project;
+  const newer = structuredClone(saved);
+  newer.project.clips[0].start = 6;
+  const responses = [
+    response(newer, 'owner', 2), response(saved, 'owner', 3), response(saved, 'editor', 2),
+    response(doc, 'editor'), response(doc, 'viewer'), response(saved, 'owner', 1),
+    response({ ...saved, project: { ...saved.project, id: 'other' } }, 'owner', 2),
+    response({ ...saved, extra: true }, 'owner', 2),
+    response({ ...saved, project: { ...saved.project, extra: true } }, 'owner', 2),
+    response({ ...saved, project: { ...saved.project, tracks: [{ ...saved.project.tracks[0], extra: true }] } }, 'owner', 2),
+    Response.json(doc, { headers: { ETag: tag(1).replaceAll('a', 'b'), 'X-Story-Role': 'owner' } }),
+  ];
+  const onSubmit = vi.fn();
+  for (const value of responses) {
+    send.mockResolvedValueOnce(value);
+    await expect(saveProject(signal(), { sent, onSubmit })).rejects.toThrow();
+    expect(store.getState().server).toBe(server);
+    expect(store.getState().project).toBe(local);
+  }
+  expect(onSubmit).not.toHaveBeenCalled();
+  expect(send.mock.calls.map(([, init]) => init?.method)).toEqual(responses.map(() => 'GET'));
+});
+
+it.each([true, false])('discards a late retry check after reopening the same ID, committed %s', async saved => {
+  const pending = await lostReply();
+  const replacement = { ...pending.server };
+  const value = saved ? response(pending.saved, 'owner', 2) : response();
+  vi.spyOn(value, 'json').mockImplementation(async () => {
+    store.setState({ server: replacement });
+    return saved ? pending.saved : doc;
+  });
+  send.mockResolvedValueOnce(value);
+  const onSubmit = vi.fn();
+  await saveProject(signal(), { sent: pending.sent, onSubmit });
+  expect(store.getState().server).toBe(replacement);
+  expect(onSubmit).not.toHaveBeenCalled();
+  expect(send.mock.calls.map(([, init]) => init?.method)).toEqual(['GET']);
+});
+
+it('stops between the retry check and a new PUT if account scope expires', async () => {
+  const { sent, server } = await lostReply();
+  send.mockResolvedValueOnce(response());
+  await expect(saveProject(signal(), { sent, onSubmit: () => resetAccountScope() })).rejects.toThrow();
+  expect(send.mock.calls.map(([, init]) => init?.method)).toEqual(['GET']);
+  expect(store.getState().server).toBe(server);
+  expect(store.getState().project).toBe(sent);
+});
+
+it('blocks reopening and renaming a project during its save', async () => {
+  const { sent } = await lostReply();
+  store.setState({ saving: true });
+  await expect(openProject(row, signal())).rejects.toThrow(/sav/i);
+  await expect(renameProject(row, 'New name', signal())).rejects.toThrow(/sav/i);
+  expect(send).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+  expect(store.getState().project).toBe(sent);
+});
+
+it.each([false, true])('allows an outgoing acknowledgment during confirmed switch unless local edits follow %s', async edit => {
+  const { sent, server } = await lostReply();
+  store.setState({ saving: true });
+  const item = { ...row, id: 'other' };
+  send.mockImplementationOnce(async () => {
+    store.setState({ saving: false, server: { ...server, clean: sent, revision: 2, etag: tag(2) } });
+    if (edit) store.getState().moveClip('c', 10);
+    return response({ ...doc, project: { ...doc.project, id: item.id } });
+  });
+  expect(await openProject(item, signal())).toBe(!edit);
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/save.*finish/i));
+  expect(store.getState().server?.id).toBe(edit ? row.id : item.id);
+  if (edit) expect(store.getState().project.clips[0].start).toBe(10);
+});
+
+it('protects the lost save from a rename even after refreshing the library', async () => {
+  const { sent, saved, server } = await lostReply();
+  const saveError = { message: 'Save failed', retry: vi.fn() };
+  store.setState({ saveError });
+  for (const revision of [1, 2]) {
+    await expect(renameProject({ ...row, revision }, 'Reef', signal())).rejects.toThrow(/retry/i);
+  }
+  expect(send).not.toHaveBeenCalled();
+  expect(store.getState().server).toBe(server);
+  expect(store.getState().saveError).toBe(saveError);
+
+  const other = { ...row, id: 'other' };
+  send.mockResolvedValueOnce(response({ ...other, title: 'Bay', revision: 2 }, 'owner', 2));
+  await renameProject(other, 'Bay', signal());
+  expect(store.getState().server).toBe(server);
+  send.mockResolvedValueOnce(response(saved, 'owner', 2));
+  await saveProject(signal(), { sent });
+  expect(store.getState().server?.clean).toBe(sent);
+});
+
+it('preserves edits made after a rename started and checks the returned title and revision', async () => {
+  send.mockResolvedValueOnce(response());
+  await openProject(row, signal());
+  const before = store.getState().server;
+  const renamed = { ...row, title: 'Reef', revision: 2 };
+  for (const wrong of [{ ...renamed, title: 'Unrelated' }, { ...renamed, revision: 3 }]) {
+    send.mockResolvedValueOnce(response(wrong, 'owner', wrong.revision));
+    await expect(renameProject(row, 'Reef', signal())).rejects.toThrow();
+    expect(store.getState().server).toBe(before);
+  }
+  send.mockImplementationOnce(async () => {
+    store.getState().moveClip('c', 9);
+    store.setState({ saving: true });
+    return response(renamed, 'owner', 2);
+  });
+  await renameProject(row, 'Reef', signal());
+  const { server, project } = store.getState();
+  expect(project.name).toBe('Reef');
+  expect(project.clips[0].start).toBe(9);
+  expect(server?.clean.clips[0].start).toBe(2);
+  expect(server?.etag).toBe(tag(2));
+  expect(server?.clean).not.toBe(project);
+});
+
+it('ignores an obsolete rename when a newer timeline save has already won', async () => {
+  send.mockResolvedValueOnce(response());
+  await openProject(row, signal());
+  send.mockImplementationOnce(async () => {
+    store.getState().moveClip('c', 11);
+    await saveProject(signal());
+    return response({ ...row, title: 'Reef', revision: 2 }, 'owner', 2);
+  }).mockImplementationOnce(async (_, init) => response(JSON.parse(String(init?.body)), 'owner', 2));
+  await renameProject(row, 'Reef', signal());
+  const { server, project } = store.getState();
+  expect(project.name).toBe(row.title);
+  expect(project.clips[0].start).toBe(11);
+  expect(server?.clean).toBe(project);
+});
+
+it('rejects a different saving role or a retry for another story without losing the local edit', async () => {
+  const { sent, saved, server } = await lostReply();
+  await expect(saveProject(signal(), { sent: { ...sent, id: 'other' } })).rejects.toThrow();
+  expect(send).not.toHaveBeenCalled();
+  send.mockResolvedValueOnce(response(saved, 'editor', 2));
+  await expect(saveProject(signal())).rejects.toThrow();
+  expect(store.getState().server).toBe(server);
+  expect(store.getState().project).toBe(sent);
+});
+
+it.each([
+  { status: 202, etag: tag(2) },
+  { status: 200, etag: tag(2).replace('2-', '02-') },
+])('does not acknowledge an unconfirmed retry response %#', async ({ status, etag }) => {
+  const { sent, saved, server } = await lostReply();
+  send.mockResolvedValueOnce(Response.json(saved, { status, headers: { ETag: etag, 'X-Story-Role': 'owner' } }));
+  await expect(saveProject(signal(), { sent })).rejects.toThrow();
+  expect(store.getState().server).toBe(server);
+  expect(store.getState().project).toBe(sent);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it('does not apply a same-story reopen overtaken by an outgoing save', async () => {
+  const { server, sent } = await lostReply();
+  send.mockImplementationOnce(async () => {
+    store.setState({ saving: true });
+    return response();
+  });
+  expect(await openProject(row, signal())).toBe(false);
+  store.setState({ saving: false });
+  send.mockImplementationOnce(async () => {
+    store.setState({ server: { ...server, clean: sent, revision: 2, etag: tag(2) } });
+    return response();
+  });
+  expect(await openProject(row, signal())).toBe(false);
+  expect(store.getState().project).toBe(sent);
+  expect(store.getState().server?.clean).toBe(sent);
+});

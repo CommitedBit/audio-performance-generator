@@ -659,17 +659,26 @@ by title or sort alphabetically or by most recent edit. **Refresh** checks
 the current account's access again. Owners can rename a project here.
 
 Choose **Open** to load the server timeline and check your current role.
-Owners and Editors can move and trim clips. Choose **Save changes** before
-leaving. If the story changed on the server, keep the editor open to
-review your unsaved work. Reopening the server version discards local
-changes after confirmation. Viewers can play the timeline. Listeners
-see no timeline, revision or edit date. The last approved mix will be
-available when mix delivery is implemented.
+Owners and Editors can move a clip or drag its edges to trim it. Release
+the pointer to save. For levels, choose a clip under **Clip settings**.
+Gain 1 keeps the original level. Enter fade times in seconds. Press Enter
+or leave the field to apply a typed value. Escape cancels it. Viewers
+can play the timeline. Listeners see no timeline, revision or edit date.
+The last approved mix will be available when mix delivery is implemented.
+
+The editor saves automatically, even if you visit Projects while a save
+is running. New edits made during a save go into the next update. Wait
+for **Synced to server** before closing the tab or signing out.
+If **Unsaved edits** appears, keep the tab open. **Retry save** checks
+whether the last update arrived before sending more changes. If someone
+else changed the story, the editor keeps your edits in this tab and
+stops saving. Review your changes before reopening the story. Confirming
+a reopen discards unsaved edits. A save already sent may still finish.
 
 **Close project** returns to the personal editor. Personal generation
 and its scratch timeline remain separate from the server project.
-An empty story starts with three tracks. Adding project takes and
-automatic saving are pending. **Downloaded** lists only visible projects
+An empty story starts with three tracks. Adding project takes is pending.
+**Downloaded** lists only visible projects
 with a completed, verified download receipt for this account on this
 device. The download installer and offline reopening are pending. Playing
 a recording online never creates such a receipt.
@@ -768,7 +777,7 @@ requests from the creator. Keep legacy services on separate storage.
 
 These revisions accumulate in the catalog, including the full document
 for each edit. Monitor available disk space. Automatic expiry, naming,
-preview, restore and editor autosave are pending.
+preview and restore are pending.
 
 ### Project roles
 

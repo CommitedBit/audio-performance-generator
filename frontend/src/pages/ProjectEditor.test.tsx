@@ -4,13 +4,15 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { requestSession } from '../api/accounts';
+import { resetAccountScope } from '../api/accountScope';
 import App from '../App';
 import store from '../store/useProjectStore';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const actor = { id: 'ada', name: 'Ada', kind: 'full', admin: false };
 const project = { ...store.getInitialState().project, id: 'river', name: 'River',
-  clips: [{ id: 'c', blobId: 'k', trackId: 'track-voice', start: 0, offset: 0, duration: 1, label: 'Wave' }] };
+  clips: [{ id: 'c', blobId: 'k', trackId: 'track-voice', start: 0, offset: 0, duration: 1, label: 'Wave',
+    audioId: 'a', projectId: 'river', gain: 1, sourceDuration: 1, fadeIn: 0, fadeOut: 0 }] };
 const host = document.createElement('div');
 let root: ReturnType<typeof createRoot>;
 const request = vi.fn<typeof fetch>();
@@ -29,9 +31,33 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function select(role: 'editor' | 'viewer') {
+function tag(revision: number) {
+  return '"' + revision + '-' + 'b'.repeat(64) + '"';
+}
+
+function select(role: 'owner' | 'editor' | 'viewer') {
   store.setState({ project, server: { id: project.id, accountId: actor.id, role,
-    clean: project, revision: 1, etag: '"1-old"' } });
+    clean: project, revision: 1, etag: tag(1) } });
+}
+
+function button(name: string) {
+  return [...host.querySelectorAll('button')].find(b => b.textContent === name)!;
+}
+
+function write(index: number) {
+  const [, options] = request.mock.calls[index];
+  expect(options?.method).toBe('PUT');
+  return JSON.parse(String(options?.body));
+}
+
+function saved(index: number, revision: number, role = 'editor') {
+  return Response.json(write(index), { headers: { ETag: tag(revision), 'X-Story-Role': role } });
+}
+
+function suspend() {
+  let resume!: (value: Response) => void;
+  request.mockReturnValueOnce(new Promise(resolve => { resume = resolve; }));
+  return resume;
 }
 
 it('places Projects in the account navigation and leaves Viewer playback read-only', async () => {
@@ -39,7 +65,7 @@ it('places Projects in the account navigation and leaves Viewer playback read-on
   await act(async () => root.render(<App />));
   expect(host.querySelector('a[href="/projects"]')).toBeTruthy();
   expect(host.querySelector('h1')?.textContent).toBe('River');
-  expect(host.querySelector('textarea, .left-handle, .right-handle')).toBeNull();
+  expect(host.querySelector('textarea, .left-handle, .right-handle, [aria-label="Clip settings"]')).toBeNull();
   expect(host.textContent).toMatch(/Viewer/);
   expect(host.textContent).not.toContain('Save changes');
   expect(host.querySelector('.clip')?.textContent).toBe('Wave');
@@ -50,18 +76,220 @@ it('places Projects in the account navigation and leaves Viewer playback read-on
 it('preserves a dirty editor on save failure and cancelled close', async () => {
   select('editor');
   await act(async () => root.render(<App />));
-  function button(name: string) {
-    return [...host.querySelectorAll('button')].find(b => b.textContent === name)!;
-  }
-  expect(button('Save changes').disabled).toBe(true);
-  act(() => store.getState().moveClip('c', 2));
-  expect(host.textContent).toContain('Unsaved edits');
+  expect(button('Save changes')).toBeUndefined();
   request.mockResolvedValueOnce(new Response(null, { status: 412 }));
-  await act(async () => button('Save changes').click());
+  await act(async () => store.getState().moveClip('c', 2));
+  expect(host.textContent).toContain('Unsaved edits');
   expect(host.querySelector('[role=alert]')?.textContent).toMatch(/changed/);
-  expect(button('Save changes').disabled).toBe(false);
+  expect(button('Retry save').disabled).toBe(false);
   vi.stubGlobal('confirm', vi.fn(() => false));
   await act(async () => button('Close project').click());
   expect(store.getState().project.clips[0].start).toBe(2);
   expect(store.getState().server?.revision).toBe(1);
+});
+
+it('saves only completed pointer changes and ignores cancellations, no-ops and private UI changes', async () => {
+  select('owner');
+  await act(async () => root.render(<App />));
+  const pointer = (type: string, clientX: number, target: EventTarget = document, pointerId = 1) =>
+    act(() => { target.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId, isPrimary: true, clientX })); });
+  act(() => {
+    store.getState().moveClip('c', 0);
+    store.getState().updateClip('c', { gain: 1 });
+    store.getState().updateClip('missing', { start: 1 });
+    store.getState().setPlaying(true);
+  });
+  const clip = host.querySelector('.clip')!;
+  pointer('pointerdown', 100, clip);
+  pointer('pointermove', 120);
+  pointer('pointercancel', 120);
+  pointer('pointerup', 120);
+  pointer('pointerdown', 100, clip);
+  pointer('pointermove', 50);
+  pointer('pointerup', 50);
+  expect(store.getState().project).toBe(project);
+  expect(request).not.toHaveBeenCalled();
+  for (const [i, selector, x, start, offset, duration] of [
+    [0, '.clip', 150, 0.5, 0, 1],
+    [1, '.left-handle', 125, 0.75, 0.25, 0.75],
+    [2, '.right-handle', 75, 0.75, 0.25, 0.5],
+  ] as const) {
+    const resume = suspend();
+    pointer('pointerdown', 100, host.querySelector(selector)!);
+    pointer('pointermove', 120);
+    pointer('pointerup', 120, document, 2);
+    expect(request).toHaveBeenCalledTimes(i);
+    pointer('pointerup', x);
+    expect(write(i).project.clips[0]).toMatchObject({ start, offset, duration });
+    expect(host.textContent).toContain('Saving…');
+    await act(async () => resume(saved(i, i + 2, 'owner')));
+    expect(host.textContent).toContain('Synced to server');
+  }
+});
+
+it('serializes writes across navigation and drains just the latest edit using the acknowledged tag', async () => {
+  select('owner');
+  await act(async () => root.render(<App />));
+  const first = suspend();
+  act(() => store.getState().moveClip('c', 2));
+  expect(button('Close project').disabled).toBe(true);
+  act(() => {
+    store.getState().updateClip('c', { gain: 0.25 });
+    store.getState().updateClip('c', { fadeIn: 0.1, fadeOut: 0.2 });
+  });
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(write(0).project.clips[0]).toMatchObject({ start: 2, gain: 1 });
+  request.mockResolvedValueOnce(Response.json({ projects: [
+    { id: 'river', title: 'River', role: 'owner', revision: 1, updatedAt: 1 },
+  ] }));
+  await act(async () => host.querySelector<HTMLAnchorElement>('a[href="/projects"]')!.click());
+  expect(host.textContent).toContain('Saving…');
+  const second = suspend();
+  await act(async () => first(saved(0, 2, 'owner')));
+  expect(request).toHaveBeenCalledTimes(3);
+  expect(new Headers(request.mock.calls[2][1]?.headers).get('If-Match')).toBe(tag(2));
+  expect(write(2).project.clips[0]).toMatchObject({ start: 2, gain: 0.25, fadeIn: 0.1, fadeOut: 0.2 });
+  expect(host.textContent).toContain('Saving…');
+  expect(store.getState().server?.clean.clips[0].gain).toBe(1);
+  await act(async () => second(saved(2, 3, 'owner')));
+  expect(host.textContent).toContain('Synced to server');
+  expect(store.getState().server?.clean).toBe(store.getState().project);
+});
+
+it('keeps a failed write pending until explicit retry, then reconciles a lost reply before draining', async () => {
+  select('editor');
+  await act(async () => root.render(<App />));
+  request.mockResolvedValueOnce(new Response(null, { status: 504 }));
+  await act(async () => store.getState().moveClip('c', 2));
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('Retry save');
+  act(() => store.getState().moveClip('c', 4));
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toContain('Unsaved edits');
+  request.mockResolvedValueOnce(saved(0, 2));
+  const second = suspend();
+  await act(async () => button('Retry save').click());
+  expect(request.mock.calls[1][1]?.method).toBe('GET');
+  expect(write(2).project.clips[0].start).toBe(4);
+  expect(store.getState().server?.clean.clips[0].start).toBe(2);
+  expect(host.textContent).toContain('Saving…');
+  await act(async () => second(saved(2, 3)));
+  expect(store.getState().server?.revision).toBe(3);
+  expect(button('Retry save')).toBeUndefined();
+});
+
+it('remembers the actual retry submission across another lost reply', async () => {
+  select('editor');
+  await act(async () => root.render(<App />));
+  request.mockRejectedValueOnce(new Error('offline'));
+  await act(async () => store.getState().moveClip('c', 1));
+  act(() => store.getState().moveClip('c', 2));
+  const remote = write(0);
+  remote.project.clips[0].start = 0;
+  request.mockResolvedValueOnce(Response.json(remote, { headers: { ETag: tag(1), 'X-Story-Role': 'editor' } }))
+    .mockRejectedValueOnce(new Error('timeout'));
+  await act(async () => button('Retry save').click());
+  expect(write(2).project.clips[0].start).toBe(2);
+  request.mockResolvedValueOnce(saved(2, 2));
+  await act(async () => button('Retry save').click());
+  expect(request).toHaveBeenCalledTimes(4);
+  expect(host.textContent).toContain('Synced to server');
+});
+
+it.each([200, 500])('retires a previous write on a fresh open even for the same id (%s)', async status => {
+  select('editor');
+  await act(async () => root.render(<App />));
+  const first = suspend();
+  act(() => store.getState().moveClip('c', 1));
+  const fresh = { ...project, name: 'Another visit' };
+  act(() => store.setState({ project: fresh, server: { ...store.getState().server!, clean: fresh } }));
+  expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  const second = suspend();
+  act(() => store.getState().moveClip('c', 3));
+  await act(async () => first(status === 200 ? saved(0, 2) : new Response(null, { status })));
+  expect(host.textContent).toContain('Another visit');
+  expect(host.textContent).toContain('Saving…');
+  expect(host.querySelector('[role=alert]')).toBeNull();
+  expect(store.getState().project.clips[0].start).toBe(3);
+  await act(async () => second(saved(1, 2)));
+  expect(host.textContent).toContain('Synced to server');
+});
+
+it('saves project additions without local keys and retires the writer on account change', async () => {
+  select('editor');
+  await act(async () => root.render(<App />));
+  const first = suspend();
+  act(() => store.getState().addClip('track-music', 'cache', 2, { audioId: 'music' }));
+  expect(store.getState().project.clips[1].projectId).toBe('river');
+  expect(write(0).project.clips[1]).toMatchObject({ label: '', audioId: 'music', duration: 2 });
+  expect(write(0).project.clips[1]).not.toHaveProperty('blobId');
+  act(() => resetAccountScope());
+  expect(store.getState().saving).toBeFalsy();
+  expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  await act(async () => first(saved(0, 2)));
+  act(() => store.getState().moveClip('c', 5));
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(store.getState().server?.revision).toBe(1);
+});
+
+it('drains a dirty rename against the new tag when a rename overtook the first write', async () => {
+  select('owner');
+  await act(async () => root.render(<App />));
+  const first = suspend();
+  act(() => store.getState().moveClip('c', 1));
+  const second = suspend();
+  const clean = { ...project, name: 'Harbor' };
+  act(() => store.setState(s => ({ server: { ...s.server!, clean, etag: tag(2), revision: 2 },
+    project: { ...s.project, name: clean.name } })));
+  expect(new Headers(request.mock.calls[1][1]?.headers).get('If-Match')).toBe(tag(2));
+  expect(write(1).project.name).toBe('Harbor');
+  await act(async () => first(new Response(null, { status: 412 })));
+  await act(async () => second(saved(1, 3, 'owner')));
+  expect(host.textContent).toContain('Synced to server');
+  expect(store.getState().server?.clean.clips[0].start).toBe(1);
+});
+
+it('ignores a stale retry after a deliberate discard and skips other accounts and Viewers', async () => {
+  select('editor');
+  await act(async () => root.render(<App />));
+  request.mockRejectedValueOnce(new Error('offline'));
+  await act(async () => store.getState().moveClip('c', 1));
+  const failed = store.getState().saveError!;
+  act(() => select('viewer'));
+  expect(host.textContent).toContain('Synced to server');
+  expect(button('Retry save')).toBeUndefined();
+  act(() => store.setState({ project: { ...project } }));
+  expect(store.getState().saving).toBeFalsy();
+  act(() => {
+    store.setState(s => ({ server: { ...s.server!, accountId: 'other', role: 'owner' } }));
+    expect(store.getState().saving).toBeFalsy();
+    select('editor');
+  });
+  act(() => failed.retry());
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it('commits the focused setting before dragging the same clip without losing either edit', async () => {
+  select('editor');
+  await act(async () => root.render(<App />));
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="Gain"]')!;
+  const clip = host.querySelector('.clip')!;
+  act(() => {
+    input.focus();
+    input.value = '0.625';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(request).not.toHaveBeenCalled();
+  const first = suspend();
+  const second = suspend();
+  act(() => {
+    const event = { bubbles: true, pointerId: 1, isPrimary: true, cancelable: true };
+    clip.dispatchEvent(new PointerEvent('pointerdown', { ...event, clientX: 100 }));
+    document.dispatchEvent(new PointerEvent('pointermove', { ...event, clientX: 150 }));
+    document.dispatchEvent(new PointerEvent('pointerup', { ...event, clientX: 160 }));
+  });
+  expect(write(0).project.clips[0]).toMatchObject({ gain: 0.625, start: 0 });
+  await act(async () => first(saved(0, 2)));
+  expect(write(1).project.clips[0]).toMatchObject({ gain: 0.625, start: 0.6 });
+  await act(async () => second(saved(1, 3)));
+  expect(host.textContent).toContain('Synced to server');
 });

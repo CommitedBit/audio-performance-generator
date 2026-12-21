@@ -509,6 +509,15 @@ describe('Timeline gestures', () => {
     expect(storedClip()).toMatchObject({ start: 3, offset: 1, duration: 3 });
   });
 
+  it('does not round a fractional trim into a new edit on return to the original edge', async () => {
+    const original = clip({ start: 0, offset: 0.1, duration: 0.2, sourceDuration: 0.3 });
+    withClips(original);
+    const { host } = await renderTimeline();
+    dragBy(host.querySelector('.right-handle')!, -10);
+    pointer('pointerup', 500);
+    expect(storedClip()).toBe(original);
+  });
+
   // The handles could only ever shrink a clip: a trim could not be undone.
   it('a right trim extends back out as far as the source goes', async () => {
     withClips(clip({ start: 0, offset: 0, duration: 2, sourceDuration: 5 }));

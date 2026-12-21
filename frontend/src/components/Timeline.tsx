@@ -58,11 +58,7 @@ export default function Timeline() {
   const project = useProjectStore(s => s.project);
   const rawClips = useProjectStore(s => s.project.clips);
   const clips = useMemo(() => orderedClips(rawClips), [rawClips]);
-  const update = useProjectStore(s => s.updateClip);
-  function updateClip(id: string, patch: Partial<Clip>) {
-    // An old pointer-up can arrive after opening a story with the same clip IDs.
-    if (!readOnly && useProjectStore.getState().project === project) update(id, patch);
-  }
+  const updateClip = useProjectStore(s => s.updateClip);
   const playing = useProjectStore(s => s.playing);
   const setPlaying = useProjectStore(s => s.setPlaying);
   const [error, setError] = useState<string | null>(null);
@@ -96,10 +92,19 @@ export default function Timeline() {
     });
   };
 
-  const beginEdit = (e: React.PointerEvent<HTMLDivElement>, clip: Clip, side?: TrimSide) => {
+  const beginEdit = (e: React.PointerEvent<HTMLDivElement>, target: Clip, side?: TrimSide) => {
     e.stopPropagation();
     if (activeEdit.current || e.button !== 0 || !e.isPrimary) return;
     e.preventDefault();
+    const before = useProjectStore.getState();
+    if (before.project !== project || readOnly) return;
+    // preventDefault also suppresses blur. Finish a typed setting now so
+    // the drag starts from its updated clip and cannot erase that change.
+    const input = document.activeElement;
+    if (input instanceof HTMLInputElement && input.closest('.clip-settings')) input.blur();
+    const { project: editing, server } = useProjectStore.getState();
+    const clip = editing.clips.find(c => c.id === target.id);
+    if (!clip || server !== before.server) return;
     const { pointerId, clientX } = e;
     const controller = new window.AbortController();
     activeEdit.current = controller;
@@ -124,8 +129,10 @@ export default function Timeline() {
     const finish = (ev: PointerEvent) => {
       if (ev.pointerId !== pointerId) return;
       cancel();
-      // A new version of this clip may have arrived during the drag.
-      if (ev.type === 'pointerup' && moved && useProjectStore.getState().project.clips.includes(clip)) {
+      // A fresh open can reuse clip IDs. Even a zero-distance trim can
+      // introduce a rounding difference when subtracting the offset.
+      if (ev.type === 'pointerup' && moved && ev.clientX !== clientX &&
+          useProjectStore.getState().project === editing) {
         updateClip(clip.id, patchAt(ev.clientX));
       }
     };

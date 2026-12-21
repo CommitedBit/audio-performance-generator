@@ -43,6 +43,10 @@ function invalid(): never {
   throw new Error('The server returned an incomplete project. Refresh Projects and try again.');
 }
 
+function changed(): never {
+  throw new Error('This project changed. Refresh Projects before trying again.');
+}
+
 async function request(
   path: Parameters<typeof accountRequest>[0], method: 'GET' | 'POST' | 'PUT',
   signal: AbortSignal, body?: unknown, ifMatch?: string,
@@ -52,10 +56,9 @@ async function request(
   signal.throwIfAborted();
   const response = await accountRequest(path, method, body ? JSON.stringify(body) : undefined,
     signal, actor.id, { ifMatch }).catch(() => { throw new Error('Could not reach Projects. Try again.'); });
-  if (response.status === 409 || response.status === 412) {
-    throw new Error('This project changed. Refresh Projects before trying again.');
-  }
+  if (response.status === 409 || response.status === 412) changed();
   if (response.status === 401 || response.status === 403) throw new Error('Check your access to this project.');
+  if (!response.ok && method === 'PUT') throw new Error('Save unconfirmed. Use Retry save to check the server and try again.');
   if (!response.ok) throw new Error('Could not complete this request. Refresh Projects and try again.');
   const data: unknown = await response.json().catch(invalid);
   // Reading a streamed response may finish after sign-out or navigation.
@@ -103,22 +106,22 @@ export async function verifiedDownloads(accountId: string) {
 function version(response: Response) {
   const role = response.headers.get('X-Story-Role');
   const etag = response.headers.get('ETag');
-  const match = etag && /^"(\d+)-[a-f0-9]{64}"$/.exec(etag);
-  if (!match || !Number.isSafeInteger(Number(match[1])) ||
+  const match = etag && /^"(0|[1-9]\d*)-[a-f0-9]{64}"$/.exec(etag);
+  if (response.status !== 200 || !match || !Number.isSafeInteger(Number(match[1])) ||
     (role !== 'owner' && role !== 'editor' && role !== 'viewer')) invalid();
   return { role, etag, revision: Number(match[1]) } as const;
 }
 
 function timeline(data: unknown, expected: string): Timeline {
-  if (!record(data) || data.schemaVersion !== 1 || !record(data.project)) invalid();
+  if (!record(data) || Object.keys(data).length !== 2 || data.schemaVersion !== 1 || !record(data.project)) invalid();
   const p = data.project;
-  if (p.id !== expected || !title(p.name) || !Array.isArray(p.tracks) || !p.tracks.length ||
+  if (Object.keys(p).length !== 4 || p.id !== expected || !title(p.name) || !Array.isArray(p.tracks) || !p.tracks.length ||
     !Array.isArray(p.clips)) invalid();
   const tracks = new Set<string>();
   const clips = new Set<string>();
   const lengths = new Map<string, number>();
   const checkedTracks: Track[] = p.tracks.map((track: unknown) => {
-    if (!record(track) || !id(track.id) || tracks.has(track.id) || !title(track.name) ||
+    if (!record(track) || Object.keys(track).length !== 3 || !id(track.id) || tracks.has(track.id) || !title(track.name) ||
       (track.type !== 'sfx' && track.type !== 'voice' && track.type !== 'music')) invalid();
     tracks.add(track.id);
     return { id: track.id, name: track.name, type: track.type };
@@ -152,31 +155,53 @@ export function hasLocalEdits() {
 
 export async function openProject(item: LibraryProject, signal: AbortSignal): Promise<boolean> {
   if (!id(item.id) || item.role === 'listener') throw new Error('Timeline access is required.');
-  if (hasLocalEdits() && !window.confirm('Discard unsaved timeline changes and open this project?')) return false;
   const previous = store.getState();
+  if (previous.saving && previous.server?.id === item.id) {
+    throw new Error('Wait for the save to finish before reopening this project.');
+  }
+  const warning = previous.saving
+    ? 'The current save may still finish. Discard other unsaved changes and open this project?'
+    : 'Discard unsaved timeline changes and open this project?';
+  if ((previous.saving || hasLocalEdits()) && !window.confirm(warning)) return false;
   const { data, response, actor, scope } = await request(`projects/${item.id}`, 'GET', signal);
   const project = timeline(data, item.id);
   const server = { accountId: actor.id, id: item.id, clean: project, ...version(response) };
   scope.throwIfAborted();
   signal.throwIfAborted();
-  if (store.getState().project !== previous.project || store.getState().server !== previous.server) return false;
+  // A confirmed switch can outlast the outgoing save. A new local edit or
+  // another open still supersedes this request, even for the same story ID.
+  const current = store.getState();
+  if (current.project !== previous.project || (current.saving && current.server?.id === item.id)) return false;
+  if (current.server !== previous.server && (!current.server || !previous.server ||
+    item.id === previous.server.id || current.server.id !== previous.server.id ||
+    current.server.accountId !== previous.server.accountId || current.server.role !== previous.server.role ||
+    current.server.revision <= previous.server.revision)) return false;
   pausePlayback();
   store.setState({ project, server, playing: false, selectedClipId: undefined });
   return true;
 }
 
 export async function renameProject(item: LibraryProject, name: string, signal: AbortSignal) {
-  if (!id(item.id) || item.role !== 'owner' || !title(name)) throw new Error('An Owner and title are required.');
-  const opened = store.getState().server;
+  if (!id(item.id) || item.role !== 'owner' || !title(name) || item.revision === null) {
+    throw new Error('An Owner and title are required.');
+  }
+  const { server: opened, saving, saveError } = store.getState();
+  if (opened?.id === item.id) {
+    if (saving) throw new Error('Wait for the save to finish before renaming this project.');
+    // A refreshed library might already show a save whose reply was lost.
+    // Renaming it now would remove the exact snapshot Retry needs to verify.
+    if (saveError) throw new Error('Retry the unsaved changes before renaming this project.');
+  }
   // A title-only story stays at revision zero even as its track names change.
   // Only carry the resulting ETag into a tab whose old tag the server checked.
   const before = opened?.accountId === account().id && opened.id === item.id &&
     opened.revision === item.revision && opened.clean.name === item.title ? opened : undefined;
   const { data, response, scope, actor } = await request(`projects/${item.id}/title`, 'POST', signal,
     { title: name.trim(), previousTitle: item.title, revision: String(item.revision) }, before?.etag);
-  if (!row(data) || data.id !== item.id || data.role !== 'owner') invalid();
+  if (!row(data) || data.id !== item.id || data.role !== 'owner' || data.title !== name.trim()) invalid();
   const next = version(response);
-  if (next.role !== 'owner' || next.revision !== data.revision) invalid();
+  const revision = item.revision && item.title !== data.title ? item.revision + 1 : item.revision;
+  if (next.role !== 'owner' || next.revision !== data.revision || next.revision !== revision) invalid();
   scope.throwIfAborted();
   signal.throwIfAborted();
   const { project, server } = store.getState();
@@ -198,22 +223,43 @@ function documentFor(project: Timeline) {
   return { schemaVersion: 1, project: { id: project.id, name: project.name, tracks, clips } };
 }
 
-export async function saveProject(signal: AbortSignal) {
+type Retry = { sent: Timeline; onSubmit?: (sent: Timeline) => void };
+
+export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<void> {
   const { project, server } = store.getState();
-  if (!server || server.accountId !== account().id || server.role === 'viewer' || project.id !== server.id) {
+  if (!server || server.accountId !== account().id || server.role === 'viewer' || project.id !== server.id ||
+    (retry && retry.sent.id !== server.id)) {
     throw new Error('You need editing access to save.');
   }
+  const scope = accountSignal();
+  function active() {
+    scope.throwIfAborted();
+    signal.throwIfAborted();
+    return store.getState().server === server;
+  }
+  const path = `projects/${server.id}` as const;
+  if (retry) {
+    // A lost reply may hide a successful write. Only an explicit retry
+    // checks for that snapshot, never a newer edit that happens to be local.
+    const { data, response } = await request(path, 'GET', signal);
+    if (!active()) return;
+    const remote = version(response);
+    if (remote.role !== server.role) changed();
+    const body = JSON.stringify(documentFor(timeline(data, server.id)));
+    if (remote.revision === server.revision + 1 && body === JSON.stringify(documentFor(retry.sent))) {
+      store.setState({ server: { ...server, ...remote, clean: retry.sent } });
+      return;
+    }
+    if (remote.etag !== server.etag || body !== JSON.stringify(documentFor(server.clean))) changed();
+    retry.onSubmit?.(project);
+    if (!active()) return;
+  }
   const sent = documentFor(project);
-  const { response, scope, data } = await request(`projects/${server.id}`, 'PUT', signal,
-    sent, server.etag);
+  const { response, data } = await request(path, 'PUT', signal, sent, server.etag);
   const next = version(response);
   if (JSON.stringify(documentFor(timeline(data, project.id))) !== JSON.stringify(sent)) invalid();
-  if (next.role === 'viewer' || next.revision !== server.revision + 1) invalid();
-  scope.throwIfAborted();
-  signal.throwIfAborted();
-  if (store.getState().server === server) {
-    store.setState({ server: { ...server, ...next, clean: project } });
-  }
+  if (next.role !== server.role || next.revision !== server.revision + 1) invalid();
+  if (active()) store.setState({ server: { ...server, ...next, clean: project } });
 }
 
 export async function projectAudio(projectId: string, audioId: string, signal?: AbortSignal) {

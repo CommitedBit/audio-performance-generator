@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { BrowserRouter, NavLink, Route, Routes, useLocation } from 'react-router-dom';
 import { currentSession } from './api/accounts';
+import { startAutosave } from './api/autosave';
 import { hasLocalEdits, verifiedDownloads } from './api/library';
 import ProjectsPage from './pages/ProjectsPage';
 import AccountPage from './pages/AccountPage';
@@ -9,6 +10,7 @@ import InvitationsPage from './pages/InvitationsPage';
 import SettingsPage from './pages/SettingsPage';
 
 export default function App() {
+  useEffect(startAutosave, []);
   useEffect(() => {
     function warn(event: BeforeUnloadEvent) {
       if (typeof currentSession === 'object' && hasLocalEdits()) event.preventDefault();
