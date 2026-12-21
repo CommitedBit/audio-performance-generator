@@ -24,8 +24,9 @@
 .projects form label { display: grid; flex: 1 1 16rem; min-width: 0; }
 .projects input, .projects select { min-width: 0; width: 100%; }
 .projects-library { padding: 0; }
+.projects-info { margin: 14px 20px 0; }
 
-.projects [role='tablist'] { display: flex; border-bottom: 1px solid var(--border); padding-inline: 8px; }
+.projects [role='tablist'] { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-inline: 8px; }
 .projects [role='tab'] {
   padding: 13px 16px;
   border: 0;

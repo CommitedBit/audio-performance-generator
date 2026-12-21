@@ -143,7 +143,7 @@ async function save(value: Package, token: string, signal: AbortSignal) {
 }
 
 function eligible(item: LibraryProject) {
-  return /^[A-Za-z0-9_-]{1,64}$/.test(item.id) &&
+  return item.state !== 'trash' && /^[A-Za-z0-9_-]{1,64}$/.test(item.id) &&
     (item.role === 'owner' || (item.role === 'editor' && item.canDownload === true));
 }
 

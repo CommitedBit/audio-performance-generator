@@ -7,7 +7,7 @@ import secrets
 import sqlite3
 import time
 
-from . import records, sessions
+from . import records, roles, sessions
 
 TTL_SECONDS = 7 * 24 * 60 * 60
 _DENIED = "invitation unavailable"
@@ -23,10 +23,9 @@ def _authorize(
     if project_id is None:
         if not issuer["admin"]:
             raise PermissionError(_DENIED)
-    elif not db.execute(
-        "SELECT 1 FROM projects WHERE id = ? AND owner_id = ?", (project_id, issuer_id)
-    ).fetchone():
-        raise PermissionError(_DENIED)
+    else:
+        # A pending invitation cannot add a member while sharing is suspended.
+        roles.require(db, issuer_id, project_id, "manageMembers")
 
     target = db.execute(
         "SELECT a.id, a.kind FROM accounts a JOIN credentials c ON a.id = c.account_id WHERE c.login = ?",

@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners can archive a project while sharing continues, move it to
+  recoverable Trash to suspend access, and restore it to Owned. Trash
+  keeps recordings, named versions, private drafts and approved playback.
+  Voice sample owners can still withdraw their consent during suspension.
 - Owners can restore a past performance as a new online edit. The
   intervening work stays in history. Existing permissions, private
   drafts and the approved Listener mix stay unchanged.

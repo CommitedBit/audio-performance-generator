@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
 from pathlib import Path
 from time import monotonic, time
@@ -17,6 +18,7 @@ from . import (
     downloads,
     drafts,
     invitations,
+    lifecycle,
     media_access,
     mix_api,
     permission_api,
@@ -54,30 +56,46 @@ def handles(path: str) -> bool:
     return any(route.path_regex.fullmatch(path) for route in router.routes)
 
 
-_VISIBLE = (
-    "SELECT p.id, p.title, CASE WHEN p.owner_id = :actor THEN 'owner' ELSE m.role END AS role "
-    "FROM projects p LEFT JOIN memberships m ON m.project_id = p.id AND m.account_id = :actor "
-    "WHERE p.owner_id = :actor OR m.account_id IS NOT NULL"
-)
+def _visible(db: sqlite3.Connection) -> str:
+    # An older installation has no lifecycle rows. A downgraded installation
+    # can still have a parked table and must enforce its suspensions.
+    states = lifecycle.table(db) or "(SELECT NULL AS project_id, NULL AS state, NULL AS version WHERE 0)"
+    return (
+        "SELECT p.id, p.title, CASE WHEN p.owner_id = :actor THEN 'owner' ELSE m.role END AS role, "
+        "l.state, l.version AS stateVersion "
+        "FROM projects p LEFT JOIN memberships m ON m.project_id = p.id AND m.account_id = :actor "
+        f"LEFT JOIN {states} l ON l.project_id = p.id "
+        "WHERE (p.owner_id = :actor OR m.account_id IS NOT NULL) "
+        "AND (l.state IS NULL OR l.state IN ('active', 'archived') "
+        "OR (:recovery AND l.state = 'trash' AND p.owner_id = :actor))"
+    )
 
 
 def _projects(db: sqlite3.Connection, actor: str) -> list[dict]:
-    rows = db.execute(_VISIBLE + " ORDER BY p.title COLLATE NOCASE, p.id", {"actor": actor})
+    rows = db.execute(
+        f"SELECT id, title, role FROM ({_visible(db)}) ORDER BY title COLLATE NOCASE, id",
+        {"actor": actor, "recovery": False},
+    )
     return [dict(row) for row in rows]
 
 
 def _library(db: sqlite3.Connection, actor: str, project: str | None = None) -> list[dict]:
     # Sort on the projected value. A hidden edit must not reorder a Listener's stories.
     rows = db.execute(
-        f"WITH visible AS ({_VISIBLE}) "
-        "SELECT p.id, p.title, p.role, CASE WHEN p.role != 'listener' THEN a.updated_at END AS updatedAt, "
+        f"WITH visible AS ({_visible(db)}) "
+        "SELECT p.id, p.title, p.role, p.state, p.stateVersion, "
+        "CASE WHEN p.role != 'listener' THEN a.updated_at END AS updatedAt, "
         "CASE WHEN p.role != 'listener' THEN COALESCE(d.revision, 0) END AS revision "
         "FROM visible p LEFT JOIN project_activity a ON a.project_id = p.id "
         "LEFT JOIN story_documents d ON d.project_id = p.id "
         "WHERE :project IS NULL OR p.id = :project ORDER BY updatedAt DESC, p.title COLLATE NOCASE, p.id",
-        {"actor": actor, "project": project},
+        {"actor": actor, "project": project, "recovery": True},
     )
     projects = [dict(row) for row in rows]
+    for item in projects:
+        # An untouched project has the original wire format and version zero.
+        if item["stateVersion"] is None:
+            del item["state"], item["stateVersion"]
     # Show only live grants from this project's current owner. Guest
     # Editors can receive offline access but never permission to copy.
     if any(p["role"] == "editor" for p in projects):
@@ -133,6 +151,18 @@ def _command(
         if not identity or ((expected or route in (_PLACE, _EDITS, _ACTIVITY)) and expected != [identity["id"]]):
             return error(401, "Sign in required")
         actor = identity["id"]
+        if route == "lifecycle":
+            if not expected:
+                return error(401, "Sign in required")
+            if fields.keys() != {"action", "stateVersion"} or not re.fullmatch(
+                r"0|[1-9][0-9]{0,15}", fields["stateVersion"],
+            ):
+                raise ValueError("Invalid project change")
+            state, number = lifecycle.change(db, actor, project_id, fields["action"], int(fields["stateVersion"]))
+            return JSONResponse(
+                {"id": project_id, "state": state, "stateVersion": number},
+                headers={**NO_STORE, "X-Story-Lifecycle": "1"},
+            )
         if route == _ACTIVITY:
             if version < 16:
                 raise catalog.CatalogError("Activity unavailable")
@@ -161,6 +191,8 @@ def _command(
                 # A cached list or a later local reinspection must never
                 # move an Editor's deadline. Date this grant snapshot here.
                 headers = dict(NO_STORE)
+                if lifecycle.table(db):
+                    headers["X-Story-Lifecycle"] = "1" if version >= 19 else "0"
                 if version >= 12 and expected == [actor]:
                     headers["X-Story-Account"] = actor
                     headers["X-Story-Checked-At"] = str(int(time() * 1000))
@@ -505,6 +537,15 @@ async def project_document(request: Request, project_id: str) -> Response:
     return await _serve(request, _STORY, project_id)
 
 
+@router.post(_STORY + "/lifecycle")
+async def change_lifecycle(request: Request, project_id: str) -> Response:
+    if request.headers.getlist("x-story-project") != [project_id]:
+        return error(403, "Action unavailable")
+    if request.scope["query_string"] or "range" in request.headers:
+        return error(400, "Invalid request")
+    return await _serve(request, "lifecycle", project_id)
+
+
 @router.post(_STORY + "/copy")
 @router.post(_STORY + "/title")
 @router.get(_STORY + "/permissions")
@@ -569,6 +610,8 @@ async def _serve(request: Request, route: str, project_id: str | None, resource:
             # old role until then, and a failed write must leave visits alone.
             if route == "members" and fields and result.status_code == 200 and fields["role"] != fields["previousRole"]:
                 activity.forget(path, project_id, fields["accountId"])
+            if route == "lifecycle" and result.status_code == 200 and fields["action"] == "trash":
+                activity.forget(path, project_id, None)
             return result
 
         return await run_in_threadpool(dispatch)
@@ -576,7 +619,7 @@ async def _serve(request: Request, route: str, project_id: str | None, resource:
         return error(409, "Draft unavailable. Refresh before trying again.")
     except story_documents.StaleRevision:
         return error(412, "Project changed. Reopen before saving.")
-    except roles.ConflictError:
+    except (roles.ConflictError, lifecycle.Conflict):
         return error(409, "Project changed. Refresh before trying again.")
     except (PermissionError, sqlite3.IntegrityError):
         return error(403, "Action unavailable")

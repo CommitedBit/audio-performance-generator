@@ -118,7 +118,8 @@ def test_repeated_installers_serialize(tmp_path):
     path = tmp_path / "catalog.db"
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(catalog.migrate, [path] * 8))
-    assert inspect(path) == (18, TABLES | {
+    assert inspect(path) == (19, TABLES | {
+        "project_lifecycle",
         "version_names", "past_placements", "retired_versions",
         "mix_previews", "approved_mixes",
         "timeline_edits", "generation_interruptions",
@@ -132,7 +133,7 @@ def test_repeated_installers_serialize(tmp_path):
 
 def test_invalid_target_cannot_create_a_catalog(tmp_path):
     path = tmp_path / "catalog.db"
-    for target in (19, -1, True, 1.0):
+    for target in (20, -1, True, 1.0):
         with pytest.raises(ValueError):
             catalog.migrate(path, target=target)
     assert not path.exists()
@@ -230,6 +231,7 @@ def test_edit_receipts_survive_parking_and_outlive_membership_and_history(tmp_pa
 @pytest.mark.parametrize("target, tables", [
     (17, ("mix_previews", "approved_mixes")),
     (18, ("version_names", "past_placements", "retired_versions")),
+    (19, ("project_lifecycle",)),
 ])
 def test_failed_upgrade_leaves_the_previous_catalog_intact(tmp_path, monkeypatch, target, tables):
     path = tmp_path / "catalog.db"
@@ -240,12 +242,12 @@ def test_failed_upgrade_leaves_the_previous_catalog_intact(tmp_path, monkeypatch
     def interrupt(*args, **kwargs):
         db = connect(*args, **kwargs)
 
-        def deny_second(action, name, *unused):
-            if action == sqlite3.SQLITE_CREATE_TABLE and name == tables[1]:
+        def deny_last(action, name, *unused):
+            if action == sqlite3.SQLITE_CREATE_TABLE and name == tables[-1]:
                 return sqlite3.SQLITE_DENY
             return sqlite3.SQLITE_OK
 
-        db.set_authorizer(deny_second)
+        db.set_authorizer(deny_last)
         return db
 
     with monkeypatch.context() as patch:
@@ -260,8 +262,8 @@ def test_failed_upgrade_leaves_the_previous_catalog_intact(tmp_path, monkeypatch
 def test_covering_expiry_index_upgrades_existing_history_and_parks(tmp_path):
     path = tmp_path / "catalog.db"
     catalog.migrate(path, 17)
-    for target in (18, 17, 0, 18):
+    for target in (18, 19, 17, 0, 19):
         catalog.migrate(path, target)
         with closing(sqlite3.connect(path)) as db:
             columns = [row[2] for row in db.execute("PRAGMA index_info(story_expiry)")]
-            assert columns == (["project_id", "superseded_at", "revision"] if target == 18 else [])
+            assert columns == (["project_id", "superseded_at", "revision"] if target >= 18 else [])

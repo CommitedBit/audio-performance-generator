@@ -37,12 +37,12 @@ _lock = Lock()
 _visits: dict[tuple[Path, str, bytes, str], _Visit] = {}
 
 
-def forget(path: Path, project: str, account: str) -> None:
+def forget(path: Path, project: str, account: str | None) -> None:
     # A demotion and immediate re-promotion can occur between two heartbeats.
     path = path.resolve()
     with _lock:
         for (location, story, _, _), visit in _visits.items():
-            if (location, story, visit.actor) == (path, project, account):
+            if (location, story) == (path, project) and (account is None or visit.actor == account):
                 visit.hide()
 
 

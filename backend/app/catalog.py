@@ -218,9 +218,16 @@ _VERSIONS = {
     "past_placements": """media_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}media"(id) ON DELETE CASCADE,
         first_revision INTEGER NOT NULL CHECK (typeof(first_revision) = 'integer' AND first_revision > 0)""",
 }
+# An active row after restore is intentional. Never reuse an old version
+# when a project returns to the active list.
+_LIFECYCLE = {
+    "project_lifecycle": """project_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}projects"(id) ON DELETE CASCADE,
+        state TEXT NOT NULL CHECK (state IN ('active', 'archived', 'trash')),
+        version INTEGER NOT NULL CHECK (typeof(version) = 'integer' AND version BETWEEN 1 AND 9007199254740991)""",
+}
 _GROUPS = (
     _TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY, _ACTIVITY, _RECORDINGS,
-    _DRAFTS, _GENERATION, _PLACEMENTS, _INTERRUPTIONS, _TIMELINE_EDITS, _MIXES, _VERSIONS,
+    _DRAFTS, _GENERATION, _PLACEMENTS, _INTERRUPTIONS, _TIMELINE_EDITS, _MIXES, _VERSIONS, _LIFECYCLE,
 )
 
 

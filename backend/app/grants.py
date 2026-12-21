@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import sqlite3
 
-from . import records, roles
+from . import lifecycle, records, roles
 
 _PROJECT = ("approveMix", "offline", "copy")
 _DENIED = "permission unavailable"
@@ -37,6 +37,17 @@ def change(
     _check_permission(permission, voice_id)
     if type(enabled) is not bool:
         raise ValueError("enabled must be a boolean")
+    if permission == "voice" and not enabled and lifecycle.state(db, project_id)[0] == "trash":
+        # The sample owner keeps the right to withdraw consent while the
+        # Editor is suspended. Restoring a project must not renew it.
+        removed = db.execute(
+            "DELETE FROM voice_grants WHERE project_id=? AND account_id=? AND voice_id=? AND grantor_id=? "
+            "AND EXISTS (SELECT 1 FROM media WHERE id=? AND kind='voice' AND owner_id=?)",
+            (project_id, account_id, voice_id, actor_id, voice_id, actor_id),
+        )
+        if not removed.rowcount:
+            raise PermissionError(_DENIED)
+        return
     if roles.require(db, account_id, project_id, "editTimeline") != "editor":
         raise PermissionError(_DENIED)
 

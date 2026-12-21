@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import sqlite3
 
+from . import lifecycle
 from .records import valid_project_id
 
 _ACTIONS = {
@@ -37,7 +38,7 @@ def require(db: sqlite3.Connection, actor_id: str, project_id: str, action: str)
         "WHERE p.id = ?",
         (actor_id, actor_id, project_id),
     ).fetchone()
-    if row is None or action not in actions(row[0]):
+    if row is None or action not in actions(row[0]) or lifecycle.state(db, project_id)[0] == "trash":
         raise PermissionError(_DENIED)
     return row[0]
 
