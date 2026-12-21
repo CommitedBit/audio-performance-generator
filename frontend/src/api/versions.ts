@@ -1,5 +1,5 @@
 import { accountRequest, currentSession } from './accounts';
-import { parseVersion } from './library';
+import { parseVersion, timeline, version } from './library';
 import { checkedWave, privateResponse, type MixScope } from './mixes';
 
 export type SavedVersion = {
@@ -15,7 +15,7 @@ export function validName(value: string) {
 }
 
 async function request(
-  { id, accountId, signal }: MixScope, suffix: string, item?: SavedVersion, name?: string,
+  { id, accountId, signal }: MixScope, suffix: string, item?: SavedVersion, name?: string, live?: string,
 ) {
   signal.throwIfAborted();
   if (typeof currentSession !== 'object' || currentSession.id !== accountId || !/^[\w-]{1,64}$/.test(id)) {
@@ -23,7 +23,8 @@ async function request(
   }
   const body = name === undefined ? undefined : JSON.stringify({ name, previousName: item?.name ?? '' });
   const response = await accountRequest(`projects/${id}/versions${suffix}`,
-    item ? 'POST' : 'GET', body, signal, accountId, { projectId: id, ifMatch: item?.version });
+    item ? 'POST' : 'GET', body, signal, accountId, { projectId: id, ifMatch: live ?? item?.version,
+      restoreVersion: live ? item?.version : undefined });
   signal.throwIfAborted();
   if (response.status === 401 || response.status === 403) throw new HistoryError('access');
   if ([404, 409, 412].includes(response.status)) throw new HistoryError('changed');
@@ -66,4 +67,25 @@ export async function playVersion(scope: MixScope, item: SavedVersion) {
     throw new HistoryError('unavailable');
   }
   return checkedWave(response, scope.signal, hash);
+}
+
+// The receipt must advance the live cursor exactly once with the bytes
+// selected in history. A different current document is never a receipt.
+export async function restoreVersion(scope: MixScope, item: SavedVersion, live: string) {
+  const revision = parseVersion(live).revision + 1;
+  if (item.revision >= revision - 1 || item.supersededAt === null) throw new HistoryError('changed');
+  const response = await request(scope, '/' + item.revision + '/restore', item, undefined, live);
+  const next = version(response);
+  const digest = item.version.slice(item.version.indexOf('-') + 1, -1);
+  if (next.role !== 'owner' || next.etag !== '"' + revision + '-' + digest + '"' ||
+    response.headers.get('X-Story-Version') !== item.version || response.headers.get('X-Story-Live') !== '1' ||
+    response.headers.get('Content-Type')?.split(';')[0] !== 'application/json') throw new HistoryError('unavailable');
+  const bytes = await response.arrayBuffer();
+  scope.signal.throwIfAborted();
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  scope.signal.throwIfAborted();
+  if (Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('') !== digest) {
+    throw new HistoryError('unavailable');
+  }
+  return { ...next, clean: timeline(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)), scope.id) };
 }

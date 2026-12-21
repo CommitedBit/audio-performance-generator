@@ -5,7 +5,7 @@ import sqlite3
 import time
 import unicodedata
 
-from . import catalog, story_audio, story_documents, story_format
+from . import catalog, roles, story_audio, story_documents, story_format
 
 _RETENTION = 30 * 86400
 _PAGE = 20
@@ -15,11 +15,13 @@ def now() -> int:
     return int(time.time())
 
 
-def _check_head(db: sqlite3.Connection, project: str) -> None:
+def _check_head(db: sqlite3.Connection, project: str) -> int | None:
     head = db.execute("SELECT revision FROM story_documents WHERE project_id=?", (project,)).fetchone()
     if not head:
         story_documents._saved(db, project)
-        return
+        return None
+    if type(head[0]) is not int or not 0 < head[0] < 2**53:
+        raise catalog.CatalogError("Invalid current revision")
     for table in ("story_versions", "retired_versions"):
         if db.execute(f"SELECT 1 FROM {table} WHERE project_id=? AND revision>=? LIMIT 1",
                       (project, head[0])).fetchone():
@@ -29,6 +31,7 @@ def _check_head(db: sqlite3.Connection, project: str) -> None:
         "WHERE n.project_id=? AND n.revision!=? AND v.revision IS NULL LIMIT 1", (project, head[0]),
     ).fetchone():
         raise catalog.CatalogError("Missing named version")
+    return head[0]
 
 
 def prune(db: sqlite3.Connection, project: str, timestamp: int) -> None:
@@ -144,7 +147,13 @@ def snapshot(
 ) -> tuple[dict, str, dict[str, story_audio.Attachment]]:
     """Capture the pins, not the bytes. Rendering verifies the files outside the transaction."""
     _check_head(db, project)
-    document, entry = _entry(db, project, revision, now())
+    return _snapshot_at(db, project, revision, now())
+
+
+def _snapshot_at(
+    db: sqlite3.Connection, project: str, revision: int, timestamp: int,
+) -> tuple[dict, str, dict[str, story_audio.Attachment]]:
+    document, entry = _entry(db, project, revision, timestamp)
     clips = document["project"]["clips"]
     if entry["supersededAt"] is None:
         saved = story_documents._saved(db, project)
@@ -163,3 +172,34 @@ def snapshot(
     sources = {source: story_audio.Attachment(source, durations[source], (suffix, digest) if suffix else None)
                for _, source, suffix, digest in rows}
     return document, entry["version"], sources
+
+
+def restore(
+    db: sqlite3.Connection, actor: str, project: str, revision: int, selected: str, expected: str,
+    sources: dict[str, story_audio.Attachment],
+) -> tuple[bytes, str]:
+    """Recheck the selection and previously verified pins under the caller's writer lock."""
+    roles.require(db, actor, project, "manageMembers")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 18:
+        raise catalog.CatalogError("Upgrade version storage first")
+    # Use one deadline for selection and pruning, even at the 30-day boundary.
+    timestamp = now()
+    current = _check_head(db, project)
+    if current is None:
+        raise LookupError
+    document, tag, pins = _snapshot_at(db, project, revision, timestamp)
+    if selected != tag or sources != pins:
+        raise story_documents.StaleRevision
+    if any(item.pin is None for item in pins.values()):
+        raise catalog.CatalogError("Missing historical recording hash")
+    if current >= 2**53 - 1:
+        raise catalog.CatalogError("Invalid next revision")
+    if revision >= current or expected != _snapshot_at(db, project, current, timestamp)[1]:
+        raise story_documents.StaleRevision
+
+    # The project can recover a previously placed take even if its author
+    # has since left. A normal PUT must never gain that authority.
+    media = {row[0] for row in db.execute(
+        "SELECT media_id FROM version_audio WHERE project_id=? AND revision=?", (project, revision),
+    )}
+    return story_documents._replace(db, document, current, media, changed=True, timestamp=timestamp)

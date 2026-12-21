@@ -43,6 +43,10 @@ _EDITS = _STORY + "/edits"
 _ACTIVITY = _STORY + "/activity"
 LIVE_WAIT = 8.0
 LIVE_INTERVAL = 0.3
+_LIVE_HEADERS = {
+    "X-Story-Live": "1", "X-Story-Activity": "1", "X-Story-Merge": "1",
+    "X-Story-Append": "1", "X-Story-Watch": "1",
+}
 
 
 def handles(path: str) -> bool:
@@ -214,11 +218,7 @@ def _command(
             elif fields is None:
                 raw, tag = story_documents.open_story(db, actor, project_id)
                 if version >= 16:
-                    headers["X-Story-Live"] = "1"
-                    headers["X-Story-Activity"] = "1"
-                    headers["X-Story-Merge"] = "1"
-                    headers["X-Story-Append"] = "1"
-                    headers["X-Story-Watch"] = "1"
+                    headers.update(_LIVE_HEADERS)
             else:
                 if project_id is not None and not match:
                     return error(428, "Open the project before saving.")
@@ -318,6 +318,18 @@ async def read_version(request: Request, project_id: str) -> Response:
         if chunk:
             return error(400, "Expected empty body")
     return await run_in_threadpool(version_api.history, request, project_id, request.path_params.get("revision"))
+
+
+@router.post(_STORY + "/versions/{revision}/restore")
+async def restore_version(request: Request, project_id: str, revision: str) -> Response:
+    async for chunk in request.stream():
+        if chunk:
+            return error(400, "Expected empty body")
+    result = await run_in_threadpool(version_api.restore, request, project_id, revision)
+    if result.status_code == 200:
+        result.headers.update(_LIVE_HEADERS)
+        result.headers["X-Story-Edits"] = "1"
+    return result
 
 
 @router.post(_STORY + "/versions/{revision}/name")

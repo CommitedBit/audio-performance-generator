@@ -215,6 +215,11 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   recreate work or present an old take as unpublished. The Owner can
   hear a retained render. Check scope, retention and recording pins
   again after rendering. Never mint an approval handle for history.
+- Restore as a fresh Owner edit. Verify the selected recordings outside
+  the writer lock, then check scope, both tags, expiry and pins inside
+  the transaction. Take links only from that retained version. Its
+  contributor may have left the project. Keep normal save permissions
+  intact. Never rewind the revision counter or move the approved mix.
 - For a historical edit base, verify the saved bytes and reconstruct
   every intervening receipt before applying a compatible change to
   the current document. Comparing only endpoints misses a competing

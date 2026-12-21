@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners can restore a past performance as a new online edit. The
+  intervening work stays in history. Existing permissions, private
+  drafts and the approved Listener mix stay unchanged.
 - Owners can name and play saved versions in the online editor. Automatic
   versions expire 30 days after replacement. Named performances remain
   available until the Owner removes their names. Expiry keeps recordings

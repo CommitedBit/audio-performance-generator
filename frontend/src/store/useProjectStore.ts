@@ -25,7 +25,8 @@ export type PositionChoice = {
 
 export function timelineLocked(server: ProjectState['server']) {
   const phase = server?.placement?.phase;
-  return server?.role === 'viewer' || !!server?.liveStopped || phase === 'pending' || phase === 'retry' ||
+  return server?.role === 'viewer' || !!server?.liveStopped || !!server?.restoring ||
+    phase === 'pending' || phase === 'retry' ||
     phase === 'changed' || phase === 'denied' || !!server?.position;
 }
 
@@ -45,6 +46,7 @@ export interface ProjectState {
     mergeEdits?: boolean;
     appendTakes?: boolean;
     liveVisit?: symbol;
+    restoring?: symbol;
     watchRole?: boolean;
     activity?: boolean;
     liveStopped?: 'denied' | 'diverged';

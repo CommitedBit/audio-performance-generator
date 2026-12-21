@@ -26,7 +26,7 @@ export async function accountRequest(
   path: 'session' | 'projects' | 'voice-permissions' | ProjectPath | 'invitations' | 'invitations/accept' | LibraryPath,
   method: Method | 'PUT', body?: string, signal?: AbortSignal, accountId?: string,
   options?: { ifMatch?: string; projectId?: string; requestId?: string; since?: string; editBase?: string;
-    recoverEdit?: boolean; watchRole?: string; downloadTag?: string;
+    recoverEdit?: boolean; restoreVersion?: string; watchRole?: string; downloadTag?: string;
     mix?: { preview: string; sha256: string } },
 ) {
   // A complete recording can be hundreds of MB. Keep interactive requests
@@ -40,6 +40,7 @@ export async function accountRequest(
   // Reject a mutation if another tab has switched the session cookie.
   if (accountId) headers.set('X-Story-Account', accountId);
   if (options?.ifMatch) headers.set('If-Match', options.ifMatch);
+  if (options?.restoreVersion) headers.set('X-Story-Version', options.restoreVersion);
   if (options?.mix) {
     headers.set('X-Story-Mix-Preview', options.mix.preview);
     headers.set('X-Story-Mix-SHA256', options.mix.sha256);
