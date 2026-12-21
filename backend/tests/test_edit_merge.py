@@ -95,7 +95,7 @@ def test_opt_in_is_exact_and_legacy_stays_strict(studio):
 @pytest.mark.parametrize("other", [
     gesture("move", 0.25, 18), gesture("trimStart", 0.125, 0.25), gesture("trimEnd", 0.875, 0.7), gesture(),
 ])
-def test_same_operation_or_left_edge_never_rebases(studio, other):
+def test_inventing_a_new_before_cannot_bypass_a_conflict(studio, other):
     s = studio
     tag = s.create()["If-Match"]
     saved = send(s, tag, other, "owner")
@@ -103,8 +103,6 @@ def test_same_operation_or_left_edge_never_rebases(studio, other):
     # Supplying today's value as "before" cannot erase a same-field race.
     edit = gesture(other["kind"], saved.json()["project"]["clips"][0][fields[other["kind"]]], 0.3)
     send(s, tag, edit, status=412)
-    coupled = gesture("trimStart", 0.125, 0.25) if other["kind"] != "trimStart" else gesture()
-    send(s, tag, coupled, status=412)
     assert s.send("owner").content == saved.content
 
 

@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Editors can trim opposite ends of a line together when both cuts fit.
+  If the handles cross, two cuts disagree on the same edge, or a move
+  overlaps a left trim, compare both timings before choosing one.
 - When two Editors move one clip to different positions, the Editor
   whose move arrives second can keep the saved start or use their own.
   The choice preserves independent changes such as a gain adjustment.

@@ -257,8 +257,8 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     receipt survives restart and contains no clip label or audio.
     Opt-in edits use the last confirmed tag and may cross verified,
     compatible receipts. Changes on separate clips can combine. On one
-    clip, different fields can combine except when either action trims
-    the left edge. Keep strict If-Match for older editors. A queued
+    clip, gain and fades can cross timing changes. A move can cross
+    an end trim. Keep strict If-Match for older editors. A queued
     gesture can predate its author's prior acknowledgement. The account
     check does not distinguish devices. Retain the original request for
     retries. A receipt behind the latest snapshot still needs review.
@@ -270,7 +270,14 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     and private drafts stay separate. The editor rechecks the version on
     either choice. Only choosing the local start adds a move. Verify both
     choices, a third move and a lost reply. The comparison lives in the
-    current tab. Coupled trims and offline resumption remain open.
+    current tab. Offline resumption remains open.
+  - Opposing trims combine when the source interval still fits. Check
+    the left offset, timeline start and duration together in both orders.
+    Crossing handles, two cuts on one edge and a move against a left trim
+    show a choice. Keeping the saved timing adds no revision. Using the
+    other timing commits the whole cut once. Old gateways can open the
+    saved project but cannot interpret the new timing receipt. Finish
+    pending decisions before downgrading and reopen at the current tag.
   - The queue lives in memory. Project requests and completed takes survive
     in catalog 13 and later. Catalog 15 marks unfinished work as interrupted
     on model-service restart when the original worker no longer holds its

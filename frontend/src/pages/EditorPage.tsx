@@ -27,6 +27,12 @@ export default function EditorPage() {
   );
 }
 
+// Hide floating point noise without making two distinct cuts look identical.
+function seconds(value: number, other: number) {
+  const short = Number(value.toFixed(6));
+  return (value !== other && short === Number(other.toFixed(6)) ? value : short) + ' s';
+}
+
 function StoryEditor() {
   const reconnecting = useLiveProject();
   const project = useProjectStore(s => s.project);
@@ -39,7 +45,7 @@ function StoryEditor() {
   const choice = server.position;
   const sync = phase === 'pending' ? 'Adding to timeline…' : phase === 'retry' ? 'Placement unconfirmed' :
     phase === 'changed' || phase === 'denied' ? 'Reopen project' :
-    choice ? (choice.checking ? 'Checking saved position…' : 'Choose a clip position') :
+    choice ? (choice.checking ? 'Checking saved clip…' : choice.timing ? 'Choose clip timing' : 'Choose a clip position') :
     saving ? 'Saving…' : dirty ? 'Unsaved edits' : 'Synced to server';
   const role = { owner: 'Owner', editor: 'Editor', viewer: 'Viewer' }[server.role];
 
@@ -72,7 +78,32 @@ function StoryEditor() {
         <button disabled={saving} onClick={close}>Close project</button>
       </div>
       {failure && <p className="error" role="alert">{failure.message}</p>}
-      {choice && (
+      {choice?.timing ? (
+        <div className="panel position-choice" role="group" aria-label="Choose clip timing">
+          <div className="spacer">
+            <strong>{choice.label}</strong>
+            <div className="muted">These edits overlap. Choose which timing everyone will hear.</div>
+          </div>
+          {(['saved', 'mine'] as const).map(side => {
+            const cut = choice[side];
+            const other = side === 'saved' ? choice.mine : choice.saved;
+            return (
+              <div className="timing-option" key={side}>
+                <strong>{side === 'saved' ? 'Saved timing' : 'Your timing'}</strong>
+                <dl>
+                  <dt>Start</dt><dd>{seconds(cut.start, other.start)}</dd>
+                  <dt>Source offset</dt><dd>{seconds(cut.offset, other.offset)}</dd>
+                  <dt>Duration</dt><dd>{seconds(cut.duration, other.duration)}</dd>
+                </dl>
+                <button disabled={choice.checking} onClick={() => void choosePosition(choice, side)}>
+                  {side === 'saved' ? 'Keep saved' : 'Use mine'}
+                </button>
+              </div>
+            );
+          })}
+          {choice.error && <div className="error" role="alert">{choice.error}</div>}
+        </div>
+      ) : choice && (
         <div className="panel position-choice" role="group" aria-label="Choose a clip position">
           <div className="spacer">
             <strong>{choice.label}</strong>

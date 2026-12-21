@@ -1,18 +1,30 @@
 """Validate one timeline gesture and apply only its intended change."""
 from __future__ import annotations
 
+import math
 import re
 
 from . import records, story_format
 
 _FIELDS = {"editId", "projectId", "clipId", "baseRevision", "kind", "before", "after"}
 _UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
-_KINDS = ("move", "trimStart", "trimEnd", "gain", "fadeIn", "fadeOut")
+TIMING = ("move", "trimStart", "trimEnd", "timing")
+_KINDS = (*TIMING, "gain", "fadeIn", "fadeOut")
+_PLACEMENT = ("start", "offset", "duration")
 
 
 def _require(ok: bool) -> None:
     if not ok:
         raise ValueError("invalid timeline edit")
+
+
+def _number(value: object) -> float:
+    _require(type(value) in (int, float) and value >= 0 and math.isfinite(value))
+    return float(value) if value else 0.0
+
+
+def placement(clip: dict) -> dict[str, float]:
+    return {field: _number(clip[field]) for field in _PLACEMENT}
 
 
 def decode(raw: bytes, project_id: str) -> dict:
@@ -34,9 +46,14 @@ def validate(edit: dict, project_id: str) -> dict:
     # before comparing, so distinct integer tokens cannot disguise a no-op.
     for key in ("before", "after"):
         value = edit[key]
-        _require(type(value) in (int, float) and value >= 0)
-        _require(edit["kind"] != "trimEnd" or value > 0)
-        edit[key] = float(value) if value else 0.0
+        if edit["kind"] == "timing":
+            _require(type(value) is dict and value.keys() == set(_PLACEMENT))
+            point = placement(value)
+            _require(point["duration"] > 0 and math.isfinite(max(point["start"], point["offset"]) + point["duration"]))
+            edit[key] = point
+        else:
+            edit[key] = _number(value)
+            _require(edit["kind"] != "trimEnd" or edit[key] > 0)
     _require(edit["before"] != edit["after"])
     return edit
 
@@ -44,12 +61,22 @@ def validate(edit: dict, project_id: str) -> dict:
 def apply(clip: dict, edit: dict) -> bool:
     """Return False if the gesture no longer starts at the recorded value."""
     kind = edit["kind"]
-    field = {"move": "start", "trimStart": "offset", "trimEnd": "duration"}.get(kind, kind)
-    if float(clip[field]) != edit["before"]:
-        return False
     after = edit["after"]
     duration = float(clip["duration"])
     minimum = min(0.1, duration)
+    if kind == "timing":
+        if placement(clip) != edit["before"]:
+            return False
+        # Stale comparisons are never saved, so check source bounds here
+        # as well, with the story format's tolerance at the right edge.
+        source = float(clip["sourceDuration"])
+        _require(after["duration"] >= minimum and after["offset"] < source)
+        _require(after["offset"] + after["duration"] - source <= 1e-9)
+        clip.update(after)
+        return True
+    field = {"move": "start", "trimStart": "offset", "trimEnd": "duration"}.get(kind, kind)
+    if float(clip[field]) != edit["before"]:
+        return False
     if kind == "trimStart":
         # The offset is the single source of truth for a left handle.
         # Reconstruct both coupled values from it, including at the floor.
@@ -68,7 +95,10 @@ def apply(clip: dict, edit: dict) -> bool:
 
 
 def independent(left: dict, right: dict) -> bool:
-    """A left trim couples start, offset and duration. Keep it out of same-clip merges."""
+    """The level and fades do not change the placement of either handle."""
     if left["clipId"] != right["clipId"]:
         return True
-    return left["kind"] != right["kind"] and "trimStart" not in (left["kind"], right["kind"])
+    a, b = left["kind"], right["kind"]
+    if a not in TIMING or b not in TIMING:
+        return a != b
+    return {a, b} == {"move", "trimEnd"}

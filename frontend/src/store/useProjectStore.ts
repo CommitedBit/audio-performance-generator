@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { newId } from '../lib/id';
 import type { Take } from '../api/privateTakes';
 import type { Project, Clip, TrackType } from '../types/timeline';
-import { applyEdit, describeEdits, type TimelineEdit } from './timelineEdits';
+import { applyEdit, describeEdits, type ClipTiming, type TimelineEdit } from './timelineEdits';
 
 /** What a new clip knows of where its audio came from. */
 export type ClipSource = Pick<Clip, 'audioId' | 'label'>;
@@ -15,14 +15,13 @@ export type Placement = {
 export type PositionChoice = {
   clipId: string;
   label: string;
-  saved: number;
-  mine: number;
   snapshot: Project;
   etag: string;
   revision: number;
   checking?: boolean;
   error?: string;
-};
+} & ({ timing?: false; saved: number; mine: number } |
+     { timing: true; saved: ClipTiming; mine: ClipTiming });
 
 export function timelineLocked(server: ProjectState['server']) {
   const phase = server?.placement?.phase;

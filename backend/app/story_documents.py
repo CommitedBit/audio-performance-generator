@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import time
+from contextlib import closing
 from uuid import uuid4
 
 from . import catalog, grants, records, roles, story_audio, story_format, takes, timeline_edits
@@ -17,8 +18,12 @@ class StaleRevision(Exception):
     """Another writer has already committed a different revision."""
 
 
-class MoveConflict(StaleRevision):
-    """A verified move race. The caller may show the current position without committing."""
+class TimingConflict(StaleRevision):
+    """A verified comparison, without committing the disputed edit."""
+
+    def __init__(self, kind: str):
+        super().__init__()
+        self.kind = kind
 
 
 def _legacy_tracks(db: sqlite3.Connection, project: str) -> list[dict]:
@@ -314,10 +319,32 @@ def _intent(edit: dict) -> bytes:
     return json.dumps(edit, sort_keys=True, separators=(",", ":")).encode()
 
 
-def _apply(document: dict, edit: dict) -> None:
+def _clip(document: dict, edit: dict) -> dict:
     clip = next((c for c in document["project"]["clips"] if c["id"] == edit["clipId"]), None)
-    if clip is None or not timeline_edits.apply(clip, edit):
+    if clip is None:
         raise StaleRevision
+    return clip
+
+
+def _apply(document: dict, edit: dict) -> None:
+    if not timeline_edits.apply(_clip(document, edit), edit):
+        raise StaleRevision
+
+
+def _history_floor(db: sqlite3.Connection, project: str, base: int, revision: int) -> int:
+    # A timing receipt may itself have crossed earlier work. Walk back
+    # once to include all of those dependencies in the forward replay.
+    with closing(db.execute(
+        "SELECT revision, parent_etag, intent FROM timeline_edits "
+        "WHERE project_id=? AND revision<=? ORDER BY revision DESC", (project, revision),
+    )) as rows:
+        for row in rows:
+            if row["revision"] <= base:
+                break
+            origin = _revision(row["parent_etag"])
+            if origin < base and timeline_edits.decode(row["intent"], project)["kind"] == "timing":
+                base = origin
+    return base
 
 
 def _check_merge(
@@ -327,14 +354,20 @@ def _check_merge(
     # only the endpoints would permit an old move to overwrite competing work.
     base, submitted = edit["baseRevision"], _revision(parent)
     acknowledged = base == submitted
-    competing_start = None
+    original = None
+    disputed = False
+    changes = []
+    last_timing = {}
+    try:
+        previous = _history_floor(db, project, base, revision)
+    except ValueError as exc:
+        raise StaleRevision from exc
     rows = db.execute(
         "SELECT e.actor_id, e.edit_id, e.intent, e.parent_etag, e.revision, v.body "
         "FROM timeline_edits e JOIN story_versions v ON v.project_id=e.project_id AND v.revision=e.revision-1 "
         "WHERE e.project_id=? AND e.revision>? AND e.revision<=? ORDER BY e.revision",
-        (project, base, revision),
+        (project, previous, revision),
     )
-    previous = base
     expected = None
     try:
         for row in rows:
@@ -345,8 +378,16 @@ def _check_merge(
                 expected = story_format.encode(history)
             if row["body"] != expected:
                 raise StaleRevision
-            if previous == submitted and _etag(expected, previous) != parent:
-                raise StaleRevision
+            if previous == submitted:
+                if _etag(expected, previous) != parent:
+                    raise StaleRevision
+                # Check the submitted gesture on the exact clip it began
+                # with. Comparing only the newest offset can disguise a cut.
+                if edit["kind"] in timeline_edits.TIMING:
+                    clip = _clip(history, edit)
+                    original = timeline_edits.placement(clip)
+                    if not timeline_edits.apply(clip.copy(), edit):
+                        raise StaleRevision
 
             prior = timeline_edits.decode(row["intent"], project)
             if prior["editId"] != row["edit_id"] or _intent(prior) != row["intent"]:
@@ -356,6 +397,12 @@ def _check_merge(
             origin = _revision(row["parent_etag"])
             if not 1 <= prior["baseRevision"] <= origin <= previous:
                 raise StaleRevision
+            if prior["kind"] == "timing" and (
+                prior["baseRevision"] != origin or last_timing.get(prior["clipId"], 0) > origin
+            ):
+                raise StaleRevision
+            if prior["kind"] in timeline_edits.TIMING:
+                last_timing[prior["clipId"]] = row["revision"]
             source = expected
             if origin < previous:
                 older = db.execute("SELECT body FROM story_versions WHERE project_id=? AND revision=?",
@@ -368,16 +415,15 @@ def _check_merge(
 
             # Only our own confirmed prefix can contain ordered, dependent
             # gestures. Every concurrent edit must commute, even on our account.
-            if row["revision"] <= submitted and row["actor_id"] == actor:
-                acknowledged = True
-            elif not timeline_edits.independent(edit, prior):
-                if row["revision"] <= submitted or edit["kind"] != "move" or prior["kind"] != "move":
+            if row["revision"] > base:
+                if row["revision"] <= submitted and row["actor_id"] == actor:
+                    acknowledged = True
+                elif original is not None and prior["clipId"] == edit["clipId"] and prior["kind"] in timeline_edits.TIMING:
+                    changes.append(prior["kind"])
+                    if not timeline_edits.independent(edit, prior):
+                        disputed = True
+                elif not timeline_edits.independent(edit, prior):
                     raise StaleRevision
-                # The first competing move starts at the submitted position.
-                # An earlier same-clip left trim would already have failed.
-                if competing_start is None and prior["before"] != edit["before"]:
-                    raise StaleRevision
-                competing_start = prior["after"]
             _apply(history, prior)
             expected = story_format.encode(history)
             previous += 1
@@ -389,12 +435,19 @@ def _check_merge(
         rows.close()
     if previous != revision or expected != current or not acknowledged:
         raise StaleRevision
-    # Only a complete replay can justify showing a choice. A move back to
-    # the original position still needs review even though it looks unchanged.
-    if competing_start is not None:
-        if competing_start == edit["before"]:
+    if disputed:
+        latest = timeline_edits.placement(_clip(history, edit))
+        if latest == original:
             raise StaleRevision
-        raise MoveConflict
+        if edit["kind"] == "move" and set(changes) <= {"move", "trimEnd"}:
+            if latest["start"] == original["start"]:
+                raise StaleRevision
+            raise TimingConflict("move")
+        # Only a single opposite handle leaves two independently known
+        # source edges. The client must still check that they don't cross.
+        if len(changes) == 1 and {edit["kind"], changes[0]} == {"trimStart", "trimEnd"}:
+            raise TimingConflict("edges")
+        raise TimingConflict("timing")
 
 
 def commit_edit(
@@ -406,6 +459,8 @@ def commit_edit(
     if len(match) != 1:
         raise StaleRevision
     submitted = _revision(match[0])
+    if edit["kind"] == "timing" and (not merge or edit["baseRevision"] != submitted):
+        raise StaleRevision
     key = (project, actor, edit["editId"])
     intent = _intent(edit)
     receipt = db.execute(
