@@ -18,17 +18,20 @@ const host = document.createElement('div');
 let root: ReturnType<typeof createRoot>;
 const request = vi.fn<typeof fetch>();
 const discover = vi.fn(() => Promise.resolve(Response.json({ providers: [], defaults: {} })));
+const takes = vi.fn(() => Promise.resolve(Response.json({ takes: [], next: null })));
 beforeEach(async () => {
   window.history.replaceState(null, '', '/');
   store.setState(store.getInitialState(), true);
   document.body.appendChild(host);
   root = createRoot(host);
-  // Draft and model reads must not consume a response reserved for the
+  // Draft, take and model reads must not consume a response reserved for the
   // next timeline save. All mutations still go through the shared spy.
   request.mockReset().mockResolvedValueOnce(Response.json(actor));
   discover.mockClear();
+  takes.mockClear();
   vi.stubGlobal('fetch', (path: string, options?: RequestInit) => {
     if (path === '/api/v1/models' && (options?.method ?? 'GET') === 'GET') return discover();
+    if (path === '/api/v1/projects/river/takes' && options?.method === 'GET') return takes();
     if (path.startsWith('/api/v1/projects/river/drafts/') && options?.method === 'GET') {
       return Promise.resolve(Response.json({ drafts: [] }));
     }
@@ -81,6 +84,8 @@ it('places Projects in the account navigation and leaves Viewer playback read-on
   expect(host.querySelector('textarea, .left-handle, .right-handle, [aria-label="Clip settings"]')).toBeNull();
   expect(host.textContent).toMatch(/Viewer/);
   expect(discover).not.toHaveBeenCalled();
+  expect(takes).not.toHaveBeenCalled();
+  expect(host.querySelector('[aria-label="Private takes"]')).toBeNull();
   expect(button('Generate private take')).toBeUndefined();
   expect(host.textContent).not.toContain('Save changes');
   expect(host.querySelector('.clip')?.textContent).toBe('Wave');
@@ -124,6 +129,8 @@ it('warns on close and leaving the page for a private change alone', async () =>
   select('owner');
   await act(async () => root.render(<App />));
   expect(discover).toHaveBeenCalledOnce();
+  expect(takes).toHaveBeenCalledOnce();
+  expect(host.querySelector('[aria-label="Private takes"]')).toBeTruthy();
   expect(button('Generate private take').disabled).toBe(true);
   const input = host.querySelector('textarea');
   expect(input).not.toBeNull();

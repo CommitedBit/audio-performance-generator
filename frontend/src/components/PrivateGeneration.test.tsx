@@ -46,6 +46,7 @@ beforeEach(async () => {
   cancel.mockReset();
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     if (url.endsWith('/session')) return Response.json(account);
+    if (url.endsWith('/takes')) return Response.json({ takes: [], next: null });
     if (url.endsWith('/models')) {
       const audio = { id: 'local', name: 'Studio', capability: 'voice', available: true, remote: false,
         voices: [{ id: 'standard', name: 'Alto', cloned: false }, { id: 'copy', name: 'Clone', cloned: true }],
@@ -115,6 +116,7 @@ it('keeps following running work and preserves newer text without adding a clip'
   });
   await act(async () => resolve(done));
   expect(host.textContent).toContain('Private take ready.');
+  expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/takes'))).toHaveLength(2);
   expect(field.value).toBe('New draft');
   expect(button(generate)?.disabled).toBe(true);
   expect(projects.getState().project.clips).toEqual([]);

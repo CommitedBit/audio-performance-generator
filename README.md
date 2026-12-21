@@ -802,9 +802,8 @@ uses local models only. Project generation requires catalog 13.
 
 Keep writing, change draft types or leave the editor. Once accepted, the
 take continues privately in the original project. Completion leaves the
-timeline and newer text alone. The editor can show the current result
-while you stay here. Returning to completed takes and placing a clip are
-still pending. To inspect earlier jobs, use the scoped API below.
+timeline and newer text alone. To inspect earlier jobs, use the scoped
+API below.
 
 Choose **Cancel generation** to stop a queued take. The editor sends one
 cancellation and checks the job if the server says it is too late. A
@@ -815,6 +814,32 @@ take. Each new press of Generate starts a separate request.
 This editor update needs no new migration. Reverting the frontend restores
 the previous navigation behavior, which may cancel personal work on exit.
 The catalog retains accepted project requests.
+
+#### Listening to private takes
+
+Sign in with the same account on either device and reopen the original
+story. **Private takes** shows your completed recordings, newest first.
+You must still be an Owner or Editor. Each recording shows its type,
+duration and completion time. Use **Refresh takes** for work that finished
+on another device, or **Older takes** and **Newer takes** to change pages.
+
+Choose **Preview** to pause the timeline and listen. **Stop preview**,
+starting the timeline, switching stories or hiding the tab ends playback.
+Each play needs a new online permission check. A take that finishes while
+you listen appears after you stop. Preview leaves your draft and timeline
+alone. Adding the take to the timeline is still pending.
+
+The gateway accepts `GET /v1/projects/{id}/takes` with the session cookie,
+`X-Story-Account` and `X-Story-Project`. It returns up to 20 entries in
+`takes` with `audioId`, `kind`, `duration` in seconds and `finishedAt` in
+Unix seconds. Pass a non-null `next` as `?before=` for the next page.
+Recordings referenced by a current timeline or saved revision are excluded.
+Use the same credentials and headers for `GET /v1/projects/{id}/takes/{audioId}`.
+The browser checks the complete response against the SHA-256 digest in
+its ETag before decoding. Until a recording has a stored fingerprint,
+this check cannot detect an earlier substitution of the same format and
+duration. Returning both components to the preceding version removes the
+preview controls and endpoints. Catalog 13 and saved audio stay intact.
 
 #### Draft API
 

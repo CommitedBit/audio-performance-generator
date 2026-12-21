@@ -242,8 +242,10 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     restart in catalog version 13. Interrupted work still needs recovery.
     Personal and service-key jobs lose their history on restart.
   - A saved story can now generate a private take. Leaving ends observation.
-    Explicit cancellation can stop queued work. Returning to earlier takes
-    across devices and adding one to the timeline still need editor controls.
+    Explicit cancellation can stop queued work. The requester can reopen
+    the original project on another device and preview completed takes
+    while they retain editing rights. Placement still needs an explicit
+    action that checks permission and handles retries exactly once.
   - No retention or cleanup for generated audio.
   - No Python lockfile. It should cover the base and dev dependencies only:
     the model extras' pins conflict, and a plain `uv lock` would try to

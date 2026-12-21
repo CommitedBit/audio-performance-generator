@@ -9,6 +9,7 @@ import secrets
 import sqlite3
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -129,7 +130,9 @@ class _Recording(FileResponse):
             await super().__call__(scope, receive, private_send)
 
 
-def _verified_audio(attachment: story_audio.Attachment) -> Response:
+def _verified_audio(
+    attachment: story_audio.Attachment, *, recheck: Callable[[str], Response | None] | None = None,
+) -> Response:
     # FileResponse reopens its path. Serve ranges from the verified bytes even
     # if the source changes after inspection. Keep the owner-only copy private
     # until delivery finishes or the client disconnects.
@@ -144,11 +147,15 @@ def _verified_audio(attachment: story_audio.Attachment) -> Response:
         except ValueError:
             return error(422, "recording damaged")
         snapshot.flush()
+        mime = "audio/wav" if suffix == ".wav" else "audio/mpeg"
+        if recheck is not None:
+            denied = recheck(mime)
+            if denied is not None:
+                return denied
         headers = {"ETag": f'"{digest}"'}
         if attachment.pin:
             headers["X-Story-Audio-SHA256"] = digest
-        response = _Recording(snapshot.name, media_type="audio/wav" if suffix == ".wav" else "audio/mpeg",
-                              headers=headers)
+        response = _Recording(snapshot.name, media_type=mime, headers=headers)
         response.cleanup = cleanup.pop_all()
         return response
 
