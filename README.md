@@ -452,7 +452,10 @@ with TemporaryDirectory() as folder:
 Use a dedicated database on local storage. Keep writer transactions short.
 The schema and its version change together. Version two adds credentials
 and sessions. Version three adds invitations and project memberships.
-Version four adds shared track names. Downgrading to three parks those
+Version four adds shared track names. Version five adds individual Editor
+permissions. **Downgrading below five revokes all individual grants.**
+Earlier versions cannot keep grants synchronized with role changes.
+Reissue grants explicitly after upgrading again. Downgrading to three parks those
 names and disables project detail and role changes.
 Downgrading to two cancels outstanding invitations and parks memberships.
 Downgrading to one also revokes sessions and parks credentials.
@@ -500,7 +503,7 @@ limiter or password recovery flow.
 
 ### Invitations and private project records
 
-For an existing v2 or v3 test catalog, first stop the gateway and keep a private
+For an existing v2, v3 or v4 test catalog, first stop the gateway and keep a private
 copy of the database. From `backend/` with the same `STORY_CATALOG` set,
 upgrade using the current migration code. Fresh administrator setup already
 installs the current schema.
@@ -577,6 +580,50 @@ track name or role. If that value has changed, the server returns 409 and
 the panel refreshes without replaying the write. A removed member loses
 online access on the next request. An already visible page can still show
 what it previously received.
+
+### Individual Editor permissions
+
+In **Server → Account → Invitations**, select a project and open **Project
+permissions**. The Owner controls three permissions separately for each
+Editor on that project. Each starts off for a new Editor.
+
+| Permission | Who can receive it | What it covers |
+| --- | --- | --- |
+| Mix approval | Any Editor | Approve or withdraw the Listener mix |
+| Offline access | Any Editor | Download the project for offline editing |
+| Independent copy | An Editor with a full account | Make a private, independent copy |
+
+Editors can refresh this panel to see their current permissions. The Owner
+has those three permissions on their own story. None gives permission to
+use another person's cloned voice.
+
+For a registered voice sample, the sample owner controls permission for
+each Editor and story. The sample owner can be outside the project.
+
+1. The Editor copies the **Editor reference** from that project's permissions
+   and shares it privately with the sample owner. It identifies the story and
+   account. It does not sign anyone in or provide access by itself.
+2. The sample owner signs in, opens **Voice permissions** on the Invitations
+   page and enters the reference for the chosen sample. Verify the reference
+   with the Editor before granting access. This view shows sample labels and
+   references without disclosing story titles or membership lists.
+3. The Editor refreshes project permissions to see the approved voice ID.
+   The sample owner can revoke that specific approval without disturbing
+   other voices, stories or permissions.
+
+The project Owner can use their own samples. Editors require a grant even
+for a sample they own. A demotion or removal ends every individual grant
+received on that story. Rejoining or returning to Editor starts with none.
+
+These controls record permissions in the catalog. They do not yet operate
+the mix, download, copy or voice-generation workflows. Legacy model and
+recording routes still use the service key. Existing samples require separate
+registration before they appear here.
+
+The gateway serves `GET` and `POST` at `/v1/projects/{project_id}/permissions`
+and `/v1/voice-permissions`. Each write sets one permission explicitly.
+Only the sample owner sees the original voice label. The Editor receives
+catalog IDs without the sample files or storage names.
 
 ## Status
 

@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Project Owners can grant each Editor mix approval, offline access and,
+  for full accounts, independent copying. Sample owners can approve a
+  cloned voice for one Editor and story. Each permission can be revoked
+  separately. Removing or demoting an Editor ends all grants on that story.
 - Project Owners can change roles and remove members. Owners and Editors
   can rename shared tracks, Viewers can read them and Listeners only see
   the approved mix status. Removing access also cancels older invitations

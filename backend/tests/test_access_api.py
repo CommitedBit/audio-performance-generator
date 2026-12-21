@@ -160,7 +160,7 @@ def test_track_names_survive_upgrade_and_parking(tmp_path):
     catalog.migrate(path, target=3)
     with catalog.connect(path) as db:
         story = records.create_project(db, records.create_account(db, "Test"), "Draft")
-    catalog.migrate(path)
+    catalog.migrate(path, target=4)
     with catalog.connect(path) as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 4
         db.execute("INSERT INTO track_names VALUES (?, 'track-voice', 'Dialogue')", (story,))

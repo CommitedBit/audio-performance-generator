@@ -184,3 +184,8 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .project-access form { gap: 8px; margin: 12px 0; }
 .project-access dd { margin: 0; }
 .project-access dt { color: var(--muted); font-size: 14px; }
+
+.permissions { padding: 12px; border: 1px solid var(--border); border-radius: 6px; margin-top: 8px; }
+.permissions button { max-width: 100%; overflow-wrap: anywhere; }
+.permissions form { margin-bottom: 10px; }
+.permissions label { grid-template-columns: minmax(0, 1fr); }

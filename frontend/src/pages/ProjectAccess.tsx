@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { accountRequest, type Project } from '../api/accounts';
+import Permissions from './Permissions';
 
 const trackLabels = { voice: 'Voice', sfx: 'SFX', music: 'Music' };
 type Track = { id: string; type: keyof typeof trackLabels; name: string };
@@ -16,6 +17,7 @@ type Props = {
 };
 
 export default function ProjectAccess({ id, label, accountId, onUpdate, onDenied }: Props) {
+  const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [details, setDetails] = useState<Details>();
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
@@ -65,6 +67,7 @@ export default function ProjectAccess({ id, label, accountId, onUpdate, onDenied
   function update(change?: Change) {
     if (busy || !controller.current || document.hidden) return;
     // Discard old fields before reading a potentially less privileged view.
+    setPermissionsOpen(false);
     setDetails(undefined);
     setNotice('');
     setError('');
@@ -82,6 +85,16 @@ export default function ProjectAccess({ id, label, accountId, onUpdate, onDenied
       {error && <p role="alert" className="error">{error}</p>}
       <p role="status">{busy ? 'Checking access…' : notice}</p>
       {details?.actions.includes('listen') && details.mix === null && <p>No approved mix yet.</p>}
+      {(details?.role === 'owner' || details?.role === 'editor') && (
+        <>
+          <button type="button" aria-expanded={permissionsOpen} onClick={() => setPermissionsOpen(!permissionsOpen)}>
+            Project permissions
+          </button>
+          {permissionsOpen && (
+            <Permissions accountId={accountId} project={{ id, role: details.role }} onDenied={onDenied} />
+          )}
+        </>
+      )}
       {canRead && (
         <>
           <h3>Track names</h3>

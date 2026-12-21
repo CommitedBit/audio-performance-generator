@@ -2,13 +2,13 @@ export type Session = 'disabled' | 'signed out' | {
   id: string; name: string; kind: 'full' | 'guest'; admin: boolean;
 };
 export type Project = { id: string; title: string; role: 'owner' | 'editor' | 'viewer' | 'listener' };
-type ProjectPath = `projects/${string}/${'access' | 'tracks' | 'members'}`;
+type ProjectPath = `projects/${string}/${'access' | 'tracks' | 'members' | 'permissions'}`;
 type Method = 'GET' | 'POST' | 'DELETE';
 
 export class InvalidLogin extends Error {}
 
 export function accountRequest(
-  path: 'session' | 'projects' | ProjectPath | 'invitations' | 'invitations/accept',
+  path: 'session' | 'projects' | 'voice-permissions' | ProjectPath | 'invitations' | 'invitations/accept',
   method: Method, body?: string, signal?: AbortSignal, accountId?: string,
 ) {
   // The editor client can target another host and attaches the shared key.
