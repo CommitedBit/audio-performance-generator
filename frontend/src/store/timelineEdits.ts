@@ -50,3 +50,29 @@ export function describeEdits(projectId: string, baseRevision: number, clip: Cli
   record('fadeOut', clip.fadeOut ?? 0, next.fadeOut ?? 0);
   return edits;
 }
+
+/** Only copy fields that can commute with every pending local gesture.
+ * The caller compares this projection against the full server document.
+ * A left handle changes start, offset and duration together. */
+export function compatibleChanges(expected: Clip[], received: Clip[], pending: readonly TimelineEdit[]): Clip[] {
+  const local = new Map<string, Set<Kind>>();
+  for (const { clipId, kind } of pending) {
+    const kinds = local.get(clipId) ?? new Set<Kind>();
+    kinds.add(kind);
+    local.set(clipId, kinds);
+  }
+  return expected.map((clip, i) => {
+    const remote = received[i];
+    const kinds = local.get(clip.id);
+    if (!remote || kinds?.has('trimStart')) return clip;
+    return {
+      ...clip,
+      start: kinds?.has('move') ? clip.start : remote.start,
+      duration: kinds?.has('trimEnd') ? clip.duration : remote.duration,
+      offset: kinds ? clip.offset : remote.offset,
+      gain: kinds?.has('gain') ? clip.gain : remote.gain,
+      fadeIn: kinds?.has('fadeIn') ? clip.fadeIn : remote.fadeIn,
+      fadeOut: kinds?.has('fadeOut') ? clip.fadeOut : remote.fadeOut,
+    };
+  });
+}

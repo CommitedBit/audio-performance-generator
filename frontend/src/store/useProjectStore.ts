@@ -31,6 +31,7 @@ export interface ProjectState {
     etag: string;
     clean: Project;
     editReceipts?: boolean;
+    mergeEdits?: boolean;
     liveVisit?: symbol;
     activity?: boolean;
     liveStopped?: 'denied' | 'diverged';

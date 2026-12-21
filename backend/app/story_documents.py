@@ -297,16 +297,100 @@ def place_take(
     return result
 
 
+def _revision(tag: str) -> int:
+    if not isinstance(tag, str):
+        raise StaleRevision
+    match = re.fullmatch(r'"(0|[1-9][0-9]{0,15})-[0-9a-f]{64}"', tag)
+    if not match:
+        raise StaleRevision
+    return int(match[1])
+
+
+def _intent(edit: dict) -> bytes:
+    return json.dumps(edit, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _apply(document: dict, edit: dict) -> None:
+    clip = next((c for c in document["project"]["clips"] if c["id"] == edit["clipId"]), None)
+    if clip is None or not timeline_edits.apply(clip, edit):
+        raise StaleRevision
+
+
+def _check_merge(
+    db: sqlite3.Connection, actor: str, project: str, edit: dict, parent: str, current: bytes, revision: int,
+) -> None:
+    # Inspect every step, including changes that were later undone. Comparing
+    # only the endpoints would permit an old move to overwrite competing work.
+    base, submitted = edit["baseRevision"], _revision(parent)
+    acknowledged = base == submitted
+    rows = db.execute(
+        "SELECT e.actor_id, e.edit_id, e.intent, e.parent_etag, e.revision, v.body "
+        "FROM timeline_edits e JOIN story_versions v ON v.project_id=e.project_id AND v.revision=e.revision-1 "
+        "WHERE e.project_id=? AND e.revision>? AND e.revision<=? ORDER BY e.revision",
+        (project, base, revision),
+    )
+    previous = base
+    expected = None
+    try:
+        for row in rows:
+            if row["revision"] != previous + 1:
+                raise StaleRevision
+            if expected is None:
+                history = story_format.decode(row["body"])
+                expected = story_format.encode(history)
+            if row["body"] != expected:
+                raise StaleRevision
+            if previous == submitted and _etag(expected, previous) != parent:
+                raise StaleRevision
+
+            prior = timeline_edits.decode(row["intent"], project)
+            if prior["editId"] != row["edit_id"] or _intent(prior) != row["intent"]:
+                raise StaleRevision
+            # A previously merged edit keeps its original submitted tag,
+            # which can point further back than the immediately preceding body.
+            origin = _revision(row["parent_etag"])
+            if not 1 <= prior["baseRevision"] <= origin <= previous:
+                raise StaleRevision
+            source = expected
+            if origin < previous:
+                older = db.execute("SELECT body FROM story_versions WHERE project_id=? AND revision=?",
+                                   (project, origin)).fetchone()
+                if older is None:
+                    raise StaleRevision
+                source = older[0]
+            if _etag(source, origin) != row["parent_etag"]:
+                raise StaleRevision
+
+            # Only our own confirmed prefix can contain ordered, dependent
+            # gestures. Every concurrent edit must commute, even on our account.
+            if row["revision"] <= submitted and row["actor_id"] == actor:
+                acknowledged = True
+            elif not timeline_edits.independent(edit, prior):
+                raise StaleRevision
+            _apply(history, prior)
+            expected = story_format.encode(history)
+            previous += 1
+    except ValueError as exc:
+        raise StaleRevision from exc
+    finally:
+        # An early conflict can leave unread rows holding a SQLite lock
+        # until a retained exception traceback is collected.
+        rows.close()
+    if previous != revision or expected != current or not acknowledged:
+        raise StaleRevision
+
+
 def commit_edit(
-    db: sqlite3.Connection, actor: str, project: str, fields: dict, match: list[str],
+    db: sqlite3.Connection, actor: str, project: str, fields: dict, match: list[str], *, merge: bool = False,
 ) -> tuple[bytes, str, int]:
     """The gateway holds the catalog writer from session check through receipt."""
     roles.require(db, actor, project, "editTimeline")
     edit = timeline_edits.validate(fields, project)
-    if len(match) != 1 or not re.fullmatch(r'"(?:0|[1-9][0-9]*)-[0-9a-f]{64}"', match[0]):
+    if len(match) != 1:
         raise StaleRevision
+    submitted = _revision(match[0])
     key = (project, actor, edit["editId"])
-    intent = json.dumps(edit, sort_keys=True, separators=(",", ":")).encode()
+    intent = _intent(edit)
     receipt = db.execute(
         "SELECT intent, parent_etag, revision FROM timeline_edits WHERE project_id=? AND actor_id=? AND edit_id=?",
         key,
@@ -322,19 +406,21 @@ def commit_edit(
         return *_snapshot(document, revision), receipt["revision"]
 
     base = edit["baseRevision"]
-    if not 1 <= base <= revision < 2**53 - 1 or match != [_snapshot(document, revision)[1]]:
+    current, current_tag = _snapshot(document, revision)
+    if not 1 <= base <= submitted <= revision < 2**53 - 1:
         raise StaleRevision
-    # A gesture may have begun before this editor's preceding saves were
-    # acknowledged. Never cross another writer or an untracked revision.
-    if base < revision and db.execute(
-        "SELECT COUNT(*) FROM timeline_edits WHERE project_id=? AND actor_id=? AND revision>? AND revision<=?",
-        (project, actor, base, revision),
-    ).fetchone()[0] != revision - base:
+    if (not merge or submitted == revision) and match[0] != current_tag:
         raise StaleRevision
-    clip = next((c for c in document["project"]["clips"] if c["id"] == edit["clipId"]), None)
-    if clip is None or not timeline_edits.apply(clip, edit):
-        raise StaleRevision
-    raw, tag = save(db, actor, document, project, match[0], from_editor=True)
+    if base < revision:
+        if merge:
+            _check_merge(db, actor, project, edit, match[0], current, revision)
+        elif db.execute(
+            "SELECT COUNT(*) FROM timeline_edits WHERE project_id=? AND actor_id=? AND revision>? AND revision<=?",
+            (project, actor, base, revision),
+        ).fetchone()[0] != revision - base:
+            raise StaleRevision
+    _apply(document, edit)
+    raw, tag = save(db, actor, document, project, current_tag, from_editor=True)
     db.execute(
         "INSERT INTO timeline_edits (project_id, actor_id, edit_id, intent, parent_etag, revision) "
         "VALUES (?,?,?,?,?,?)", (*key, intent, match[0], revision + 1),

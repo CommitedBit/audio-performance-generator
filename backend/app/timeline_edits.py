@@ -65,3 +65,10 @@ def apply(clip: dict, edit: dict) -> bool:
         _require(minimum <= after <= max(minimum, remaining))
     clip[field] = after
     return True
+
+
+def independent(left: dict, right: dict) -> bool:
+    """A left trim couples start, offset and duration. Keep it out of same-clip merges."""
+    if left["clipId"] != right["clipId"]:
+        return True
+    return left["kind"] != right["kind"] and "trimStart" not in (left["kind"], right["kind"])

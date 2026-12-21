@@ -4,7 +4,7 @@ import { accountSignal, pausePlayback } from './accountScope';
 import { newId } from '../lib/id';
 import { RecordingError } from '../engine/ClipAudioError';
 import store, { timelineLocked, type Placement, type ProjectState } from '../store/useProjectStore';
-import { applyEdit } from '../store/timelineEdits';
+import { applyEdit, compatibleChanges, type TimelineEdit } from '../store/timelineEdits';
 import type { Take } from './privateTakes';
 import { draftEditNumber, hasPendingDrafts } from '../store/useDrafts';
 import type { Project as Timeline, Track, Clip } from '../types/timeline';
@@ -54,13 +54,13 @@ function changed(): never {
 
 async function request(
   path: Parameters<typeof accountRequest>[0], method: 'GET' | 'POST' | 'PUT',
-  signal: AbortSignal, body?: unknown, ifMatch?: string, projectId?: string,
+  signal: AbortSignal, body?: unknown, ifMatch?: string, projectId?: string, editBase?: string,
 ) {
   const actor = account();
   const scope = accountSignal();
   signal.throwIfAborted();
   const response = await accountRequest(path, method, body ? JSON.stringify(body) : undefined,
-    signal, actor.id, { ifMatch, projectId }).catch(() => { throw new Error('Could not reach Projects. Try again.'); });
+    signal, actor.id, { ifMatch, projectId, editBase }).catch(() => { throw new Error('Could not reach Projects. Try again.'); });
   if (response.status === 409 || response.status === 412) changed();
   if (response.status === 401 || response.status === 403) throw new Error('Check your access to this project.');
   if (!response.ok && method === 'PUT') throw new Error('Save unconfirmed. Use Retry save to check the server and try again.');
@@ -176,6 +176,7 @@ export async function openProject(item: LibraryProject, signal: AbortSignal): Pr
   const server = { accountId: actor.id, id: item.id, clean: project, ...version(response),
     liveVisit: response.headers.get('X-Story-Live') === '1' ? Symbol() : undefined,
     activity: response.headers.get('X-Story-Activity') === '1',
+    mergeEdits: response.headers.get('X-Story-Merge') === '1',
     editReceipts: response.headers.get('X-Story-Edits') === '1' };
   scope.throwIfAborted();
   signal.throwIfAborted();
@@ -209,6 +210,7 @@ export async function waitForProject(server: NonNullable<ProjectState['server']>
     (server.revision !== 0 || next.etag === server.etag))) invalid();
   const project = timeline(await response.json(), server.id);
   return { project, server: { ...server, ...next, clean: project,
+    mergeEdits: response.headers.get('X-Story-Merge') === '1',
     activity: response.headers.get('X-Story-Activity') === '1' } };
 }
 
@@ -319,6 +321,38 @@ type Retry = { sent: Timeline; onSubmit?: (sent: Timeline) => void };
 // projects alive or change the saved document format to track the boundary.
 const submittedThrough = new WeakMap<Timeline, string>();
 
+function sameTimeline(a: Timeline, b: Timeline) {
+  return JSON.stringify(documentFor(a)) === JSON.stringify(documentFor(b));
+}
+
+// A merged receipt replaces the project object, unlike a normal save.
+// Wait for the active drag or number input to commit or cancel first.
+function finishGesture(signal: AbortSignal) {
+  const { server } = store.getState();
+  return new Promise<void>(resolve => {
+    function done() {
+      unsubscribe();
+      signal.removeEventListener('abort', done);
+      resolve();
+    }
+    const unsubscribe = store.subscribe(state => {
+      if (!state.gesture || state.server !== server) done();
+    });
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+function replay(project: Timeline, edits: readonly TimelineEdit[]): Timeline {
+  if (!edits.length) return project;
+  const clips = new Map(project.clips.map(clip => [clip.id, clip]));
+  for (const edit of edits) {
+    const clip = clips.get(edit.clipId);
+    if (!clip || edit.projectId !== project.id) changed();
+    clips.set(clip.id, applyEdit(clip, edit));
+  }
+  return { ...project, clips: [...clips.values()] };
+}
+
 export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<void> {
   const { project, server, pendingEdits } = store.getState();
   if (!server || server.accountId !== account().id || server.role === 'viewer' || project.id !== server.id ||
@@ -350,20 +384,45 @@ export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<v
     if (!clip || edit.projectId !== server.id) changed();
     const clips = server.clean.clips.map(c => c === clip ? applyEdit(c, edit) : c);
     const expected = { ...server.clean, clips };
-    const { data, response } = await request(`${path}/edits`, 'POST', signal, edit, server.etag, server.id);
+    // If-Match remains strict. Only a gateway advertising merge support
+    // can accept a historical edit base instead of a current precondition.
+    const merge = server.mergeEdits;
+    const { data, response } = await request(`${path}/edits`, 'POST', signal, edit,
+      merge ? undefined : server.etag, server.id, merge ? server.etag : undefined);
     if (!active()) return;
     const next = version(response);
-    if (next.role !== server.role || next.revision !== server.revision + 1) changed();
+    if (next.role !== server.role || next.revision <= server.revision) changed();
     if (response.headers.get('X-Story-Edit-Id') !== edit.editId ||
       response.headers.get('X-Story-Edit-Revision') !== String(next.revision) ||
-      JSON.stringify(documentFor(timeline(data, project.id))) !== JSON.stringify(documentFor(expected))) invalid();
+      (merge && response.headers.get('X-Story-Base') !== server.etag)) invalid();
+    const received = timeline(data, project.id);
+    const advanced = next.revision > server.revision + 1;
+    if (advanced) {
+      if (!merge) changed();
+      const lifetime = AbortSignal.any([signal, scope]);
+      while (active() && store.getState().gesture) await finishGesture(lifetime);
+      if (!active()) return;
+    } else if (!sameTimeline(received, expected)) invalid();
     // Even a move away and back has two distinct receipts. Equality with
     // the final snapshot alone cannot retire a later, unsent gesture.
     const state = store.getState();
     if (state.pendingEdits[0] !== edit) changed();
     const rest = state.pendingEdits.slice(1);
-    const clean = !rest.length && JSON.stringify(documentFor(state.project)) === JSON.stringify(documentFor(expected))
-      ? state.project : expected;
+    if (advanced) {
+      // Check the whole response, including media and immutable metadata.
+      // A queued change may have become incompatible during this request.
+      const allowed = compatibleChanges(expected.clips, received.clips, state.pendingEdits);
+      if (!sameTimeline(received, { ...expected, clips: allowed }) ||
+          !sameTimeline(replay(expected, rest), state.project)) changed();
+      const working = replay(received, rest);
+      pausePlayback();
+      if (!active()) return;
+      if (store.getState().project !== state.project) changed();
+      store.setState({ server: { ...server, ...next, clean: received },
+        project: working, pendingEdits: rest, playing: false });
+      return;
+    }
+    const clean = !rest.length && sameTimeline(state.project, expected) ? state.project : expected;
     store.setState({ server: { ...server, ...next, clean }, pendingEdits: rest });
     return;
   }

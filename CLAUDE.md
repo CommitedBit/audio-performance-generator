@@ -74,14 +74,24 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   keep the end handle's upper bound at least the minimum on both sides.
   Otherwise, 1 minus 0.9 can generate an unsavable edit below 0.1.
 - On `X-Story-Edits: 1` at open, POST the oldest pending change to
-  `/v1/projects/{id}/edits` with the current ETag in `If-Match` and
-  account and project guards. Retry the identical request. The writer
+  `/v1/projects/{id}/edits` with account and project guards. For
+  `X-Story-Merge: 1`, send the confirmed ETag in `X-Story-Base` and
+  verify its echo. Otherwise use strict `If-Match`. Never send both.
+  Retry the identical request. The writer
   transaction verifies access even on replay. It binds account, project
   and ID to the normalized intent, parent ETag and committed revision.
   Check `X-Story-Edit-Id`, `X-Story-Edit-Revision`, role, ETag revision
   and the complete returned timeline before retiring one change. A replay
   can return a newer current timeline with an older receipt. Stop on
   divergence. Never retry a failed edit as a whole-document PUT.
+- For a historical edit base, verify the saved bytes and reconstruct
+  every intervening receipt before applying a compatible change to
+  the current document. Comparing only endpoints misses a competing
+  move that returned to its origin. Close the history cursor on early
+  exits so a retained exception cannot block the next catalog writer.
+  A merged reply replaces the clean baseline and replays later local
+  edits together. Wait for a held gesture and preserve the entire queue
+  on an incompatible reply.
 - On `X-Story-Live: 1`, the open editor follows `/v1/projects/{id}/live`
   through the same proxy. The cursor is the last confirmed story ETag.
   The gateway checks current access and reads in one read-only snapshot
