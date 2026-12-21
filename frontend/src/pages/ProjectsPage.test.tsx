@@ -647,6 +647,56 @@ it('returns a guest to Shared for repair if the stored replacement fails its fin
   expect(host.textContent).not.toContain('Download verified');
 });
 
+it('shows the confirmed offline date, pauses at the deadline and renews on refresh', async () => {
+  const week = 7 * 86400000;
+  const checkedAt = 1797710400000;
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(checkedAt + week - 1);
+    auth.session = { ...account, kind: 'guest' };
+    vi.mocked(inspectDownloads).mockResolvedValue(new Map([[editor.id, { checkedAt }]]));
+    await mount([{ ...editor, canDownload: true }]);
+    const deadline = () => host.querySelector<HTMLTimeElement>('.offline-deadline time')?.dateTime;
+    expect(deadline()).toBe(new Date(checkedAt + week).toISOString());
+    expect(host.textContent).toContain('Download verified');
+    await click('Downloaded');
+    expect(titles()).toEqual(['Noon']);
+    await act(async () => { vi.advanceTimersByTime(1); });
+    expect(titles()).toEqual([]);
+    expect(host.textContent).toContain('Offline access paused');
+    expect(host.textContent).not.toContain('Download verified');
+    await click('Shared');
+    expect(button('Retry download Noon')).toBeUndefined();
+    vi.mocked(inspectDownloads).mockResolvedValue(new Map([[editor.id, { checkedAt: Date.now() }]]));
+    await click('Refresh projects');
+    expect(deadline()).toBe(new Date(checkedAt + 2 * week).toISOString());
+    expect(host.textContent).not.toContain('Offline access paused');
+    expect(downloadProject).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('refreshes a suspended Editor deadline on focus without changing Owner access', async () => {
+  const checkedAt = Date.now();
+  const time = vi.spyOn(Date, 'now').mockReturnValue(checkedAt);
+  try {
+    vi.mocked(inspectDownloads).mockResolvedValue(new Map<string, 'verified' | { checkedAt: number }>([
+      [harbor.id, 'verified'], [editor.id, { checkedAt }],
+    ]));
+    await mount([harbor, { ...editor, canDownload: true }]);
+    await click('Downloaded');
+    expect(titles()).toContain('Noon');
+    expect(host.querySelectorAll('.offline-deadline')).toHaveLength(1);
+    time.mockReturnValue(checkedAt - 1);
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(titles()).toEqual(['Harbor']);
+    expect(host.textContent).toContain('Offline access paused');
+  } finally {
+    time.mockRestore();
+  }
+});
+
 it('rechecks a renamed project before showing verification for its new revision', async () => {
   vi.mocked(inspectDownloads).mockResolvedValueOnce(verified(harbor.id));
   await mount([harbor]);

@@ -8,7 +8,8 @@ import { accountRequest, currentSession } from './accounts';
 import { validVariants, type DraftKind, type Variant } from './drafts';
 import { prepareEditor } from './editorShell';
 import { editorWindow, rememberDownloads, type Entry } from './offlineLibrary';
-import { documentFor, timeline, version, type LibraryProject } from './library';
+import { documentFor, offlineCheck, timeline, version, type LibraryProject } from './library';
+import { permissionTime } from './offlineRenewal';
 
 type Recording = { audioId: string; bytes: number; duration: number; sha256: string };
 type Manifest = {
@@ -138,7 +139,8 @@ function eligible(item: LibraryProject) {
     (item.role === 'owner' || (item.role === 'editor' && item.canDownload === true));
 }
 
-type Status = 'verified' | 'incomplete' | 'unavailable';
+// Verified Editor downloads also carry their next permission deadline.
+type Status = 'verified' | 'incomplete' | 'unavailable' | 'paused' | { checkedAt: number };
 
 export async function inspectDownloads(items: LibraryProject[], cancel: AbortSignal) {
   const results = new Map<string, Status>();
@@ -167,26 +169,32 @@ export async function inspectDownloads(items: LibraryProject[], cancel: AbortSig
     const saved = await verifyPackage(state.current, accountId, item.id, signal).catch(() => null);
     if (!saved || saved.role !== item.role || saved.revision !== item.revision ||
         saved.document.project.name !== item.title) continue;
-    if (saved.role === 'editor' && (saved.checkedAt > Date.now() || Date.now() >= saved.checkedAt + editorWindow)) continue;
     editor ??= await prepareEditor();
     if (editor !== 'ready') {
       results.set(item.id, 'unavailable');
       continue;
     }
-    // Another tab may have started a replacement while we hashed the files.
+    const checkedAt = saved.role === 'editor'
+      ? await permissionTime(saved, offlineCheck(item, accountId), signal) : saved.checkedAt;
+    signal.throwIfAborted();
+    // Another tab may have started a replacement during hashing or renewal.
     const latest = await packageState(accountId, item.id, signal).catch(() => null);
     if (!latest) {
       unavailable = true;
       results.set(item.id, 'unavailable');
     } else if (!latest.attempt && latest.current?.integrity === saved.integrity) {
+      if (saved.role === 'editor' && (checkedAt > Date.now() || Date.now() >= checkedAt + editorWindow)) {
+        results.set(item.id, 'paused');
+        continue;
+      }
       const sources = new Map<string, string>();
       for (const clip of saved.document.project.clips) {
         if (clip.audioId && !sources.has(clip.audioId)) sources.set(clip.audioId, clip.label ?? '');
       }
       projects.push({ id: item.id, title: item.title, role: saved.role, revision: saved.revision,
-        integrity: saved.integrity, checkedAt: saved.checkedAt,
+        integrity: saved.integrity, checkedAt,
         sources: Array.from(sources, ([audioId, label]) => ({ audioId, label })) });
-      results.set(item.id, 'verified');
+      results.set(item.id, saved.role === 'editor' ? { checkedAt } : 'verified');
     }
   }
   signal.throwIfAborted();

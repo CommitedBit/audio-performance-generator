@@ -907,6 +907,23 @@ replacement keeps the previous files but hides that story from
 allow browser storage, check the offline editor and choose **Refresh**.
 If the browser removed all the files, choose **Download** again.
 
+**Renew offline access.** Editors, including guests, can work offline
+for seven days after the last successful permission check. The local date
+and time appear beside the download and in the offline editor. A warning
+appears in the final 24 hours. Owners have no seven-day deadline.
+
+Reconnect, open **Projects** and wait for **Download verified**. If
+Projects is already open, choose **Refresh**. A successful check renews
+an eligible Editor's verified download automatically. Check the new date.
+The original files, edits and private drafts stay in place. A failed
+check or selecting **Downloaded** alone cannot extend access.
+
+At the deadline playback stops and the private editor closes. The
+browser keeps saved changes. To resume, reconnect and open Projects with
+the same account. If permission has ended, contact the Owner. Keep your
+device clock accurate. The server supplies the check time and the browser
+uses the device clock while offline.
+
 **Reopen the editor without a connection.** Use the packaged app on a
 server with accounts. Open **Projects** online in a browser that allows
 service workers and storage. Use trusted HTTPS or a loopback address on
@@ -930,20 +947,20 @@ Wait for **Saved on this device** before closing. This confirms the
 browser finished saving. **Waiting to sync with server** means that
 other devices still see the server version. This build has no upload
 step for offline changes yet. Reopen offline in the same browser to
-resume. **Retry** checks the session only.
+resume. **Retry** checks the session and returns to Projects when available.
 
 If a save fails, keep the window open, check browser storage and choose
 **Retry save**. Locking after a failed save asks before dropping unsaved
 work. A fresh download cannot replace one with local changes. Keep the
 original browser data even if access expires, the server revision changes
-or a recording needs repair. Those events can hide the download until
-renewal, reconciliation or repair is available.
+or a recording needs repair. A changed or damaged project with pending
+work can remain hidden until reconciliation or repair is available.
 
 If a recording is missing or damaged, the editor identifies the affected
 recording when possible and avoids playing a partial mix. Reconnect and
 choose **Retry** to check your session. In **Owned** or **Shared**, choose
 **Retry download** for the story. Wait for **Download verified** before
-disconnecting again. Editors need a fresh download after seven days.
+disconnecting again. Keep the original files if you have pending changes.
 
 This browser remembers the last verified library. Anyone using that
 unlocked profile while offline can see private drafts and edit downloads. Use

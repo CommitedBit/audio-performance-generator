@@ -276,8 +276,7 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     Reopen as Viewer to play the shared story, then downgrade to Listener
     and remove access. Check full and range reads, including role changes
     during verification. The library now filters verified files by
-    role and current offline permission. Automatic renewal, offline
-    editing and Listener mixes remain pending.
+    role and current offline permission. Listener mixes remain pending.
   - Download a saved story in Projects as Owner and as individually
     granted full and guest Editors. Check the manifest at
     `GET /v1/projects/{project_id}/download` with both account and
@@ -304,8 +303,15 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     compare playback, edit IDs, drafts and preferences. Check another
     account on the same device and switch back. Exercise a full store,
     retry and a competing window. Pending work prevents replacement.
-    Upload, expired access renewal and repairing a changed download
-    with pending local edits remain open.
+    Upload and repairing a changed download with pending edits remain open.
+  - For full and guest Editors, check the displayed deadline, warning
+    in the last 24 hours and access one millisecond before seven days.
+    Require silence and a hidden timeline and drafts at expiry, including
+    after a restart. A failed library check must leave the old time
+    unchanged. With the grant still active, reopen Projects online,
+    verify the new deadline and resume offline with the same pending
+    edits and private drafts. Also check removal of the grant while
+    other recordings await inspection. Owners have no expiry.
   - In a persistent browser profile on a dedicated secure origin, load
     the production build with accounts. Wait for **Editor available
     offline** in Projects. Close all windows and stop the test server.

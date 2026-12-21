@@ -57,7 +57,8 @@ export async function accountRequest(
   if (path !== 'session') {
     scope.throwIfAborted();
     if (response.status === 401) expireAccount();
-    if (response.status === 403 && method === 'GET' && (options?.projectId || path.startsWith('projects/'))) {
+    if (response.status === 403 && method === 'GET' &&
+        (options?.projectId || path.startsWith('projects/') || path === 'projects?view=library')) {
       lockDownloads();
     }
   }

@@ -4,6 +4,7 @@ import type { Clip, Project } from '../types/timeline';
 import { timeline } from './library';
 import { RecordingIntegrityError, sealPackage, verifyPackage } from './packageIntegrity';
 import { packageState } from './packageStore';
+import { permissionTime } from './offlineRenewal';
 
 type Source = { audioId: string; label: string };
 export type OfflineRef = {
@@ -36,10 +37,15 @@ async function stored(account: string, ref: OfflineRef, signal: AbortSignal) {
   signal.throwIfAborted();
   if (attempt !== undefined || !current || current.accountId !== account || current.projectId !== ref.id ||
       current.role !== ref.role || current.revision !== ref.revision || current.document?.project?.name !== ref.title ||
-      (ref.checkedAt !== undefined && current.checkedAt !== ref.checkedAt) || current.integrity !== ref.integrity) {
+      current.integrity !== ref.integrity) {
     throw new OfflineFileError('Download missing or changed. ' + repair);
   }
-  checkTime(ref.role, current.checkedAt);
+  const checkedAt = ref.checkedAt ?? current.checkedAt;
+  if (checkedAt !== current.checkedAt && (ref.role !== 'editor' || checkedAt < current.checkedAt ||
+      await permissionTime(current, undefined, signal) !== checkedAt)) {
+    throw new OfflineFileError('Offline access needs a new permission check. Reconnect to continue.');
+  }
+  checkTime(ref.role, checkedAt);
   return current;
 }
 
@@ -108,8 +114,9 @@ export async function openOffline(accountId: string, ref: OfflineRef, signal: Ab
   const expected = { ...ref, sources: ref.sources?.map(s => ({ ...s })) };
   const saved = await read(accountId, expected, signal);
   signal.throwIfAborted();
-  checkTime(saved.role, saved.checkedAt);
+  const checkedAt = expected.checkedAt ?? saved.checkedAt;
+  checkTime(saved.role, checkedAt);
   const project = timeline(saved.document, expected.id);
-  const load = loader(accountId, expected, signal, project, saved.checkedAt) satisfies LoadAudio;
-  return { project, load, checkedAt: saved.checkedAt, etag: saved.etag, drafts: saved.drafts };
+  const load = loader(accountId, expected, signal, project, checkedAt) satisfies LoadAudio;
+  return { project, load, checkedAt, etag: saved.etag, drafts: saved.drafts };
 }

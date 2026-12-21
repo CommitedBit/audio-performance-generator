@@ -32,6 +32,23 @@ beforeEach(async () => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+it.each(['partial', 'range', 'different-account'])('never applies a %s library confirmation', async issue => {
+  const headers = new Headers({ 'Cache-Control': 'no-store', 'X-Story-Account': actor.id,
+    'X-Story-Checked-At': String(Date.now()) });
+  if (issue === 'range') headers.set('Content-Range', 'bytes 0-1/2');
+  if (issue === 'different-account') headers.set('X-Story-Account', 'other');
+  send.mockResolvedValueOnce(Response.json({ projects: [row] }, { status: issue === 'partial' ? 206 : 200, headers }));
+  await expect(listProjects(signal())).rejects.toThrow();
+});
+
+it('retires the offline directory on an explicit library denial', async () => {
+  const removeItem = vi.fn();
+  vi.stubGlobal('localStorage', { removeItem });
+  send.mockResolvedValueOnce(new Response(null, { status: 403 }));
+  await expect(listProjects(signal())).rejects.toThrow();
+  expect(removeItem).toHaveBeenCalledWith('story.offline.library');
+});
+
 it('lists, creates and opens using only the active account on this origin', async () => {
   send.mockResolvedValueOnce(Response.json({ projects: [row] }))
     .mockResolvedValueOnce(Response.json({ title: row.title, id: row.id, role: row.role }, { status: 201 }))

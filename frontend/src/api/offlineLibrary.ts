@@ -5,6 +5,7 @@ import {
 } from './accountScope';
 import { currentSession } from './accounts';
 import type { OfflineRef } from './offlineFiles';
+import type { LibraryProject } from './library';
 
 export { lockDownloads };
 export type Entry = Required<OfflineRef>;
@@ -63,6 +64,26 @@ export async function offlineLibrary(signal: AbortSignal): Promise<OfflineLibrar
       !Array.isArray(saved.projects) || !saved.projects.length || !Array.from(saved.projects).every(valid) ||
       new Set(saved.projects.map(p => p.id)).size !== saved.projects.length) return;
   return { ...saved, current };
+}
+
+// Apply a withdrawal before verifying any recordings. Navigation can
+// cancel that longer inspection. Only a fresh inspection may republish.
+export async function retireWithdrawn(accountId: string, rows: LibraryProject[], signal: AbortSignal) {
+  let key: string | null = null;
+  try {
+    key = marker();
+    if (!key) return;
+    const previous = await offlineLibrary(signal);
+    if (!previous?.current()) return;
+    const byId = new Map(rows.map(row => [row.id, row]));
+    if (previous.accountId === accountId && previous.projects.every(entry => {
+      const row = byId.get(entry.id);
+      return row?.role === entry.role && (row.role === 'owner' || row.canDownload === true);
+    })) return;
+  } catch { /* A failed directory read cannot confirm continuing access. */ }
+  try {
+    if (!signal.aborted && key && marker() === key) localStorage.removeItem(offlineMarker);
+  } catch { /* Storage denied. */ }
 }
 
 export function watchOfflineAccess() {

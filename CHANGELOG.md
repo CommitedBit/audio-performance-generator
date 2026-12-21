@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Editors, including guests, see the end of their seven days of offline
+  access and a warning in the final 24 hours. Projects renews permission
+  for verified downloads without replacing saved edits or private drafts.
 - Offline projects remember moves, trims, gain, fades and private draft
   text in this browser after a restart. Wait for **Saved on this device**
   before closing. These edits still need server sync.
