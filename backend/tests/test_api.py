@@ -1,9 +1,12 @@
 """The model service's HTTP surface (app.main), end to end through the job queue."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
+import threading
 import wave
+from concurrent.futures import ThreadPoolExecutor
 
 from helpers import FakeProvider, make_wav, wait_for_job
 
@@ -131,6 +134,62 @@ def test_speech_without_wait_returns_a_job(api):
     r = api.post("/v1/audio/speech?wait=false", json={"input": "later"})
     assert r.status_code in (200, 202)
     assert wait_for_job(api, r.json()["id"])["status"] == "done"
+
+
+def test_cancel_queued_inline_speech_returns_terminal_job(api, use_providers, monkeypatch):
+    from app import main
+
+    started, waiting = threading.Event(), threading.Event()
+    voice = FakeProvider("voice")
+    voice.release_load.clear()
+    use_providers(voice)
+    load, wait_for, cancel = voice._load, main.queue.wait_for, main.queue.cancel
+
+    def blocked_load():
+        started.set()
+        return load()
+
+    async def inline_wait(job, timeout):
+        waiting.set()
+        return await wait_for(job, timeout=timeout)
+
+    def observe_cancel(job_id):
+        # A synchronous FastAPI endpoint runs on a worker with no event loop.
+        # Cancelling a Task there can appear to work when asyncio debug is off.
+        assert asyncio.get_running_loop() is main.queue.get(job_id)._future.get_loop()
+        return cancel(job_id)
+
+    monkeypatch.setattr(voice, "_load", blocked_load)
+    monkeypatch.setattr(main.queue, "wait_for", inline_wait)
+    monkeypatch.setattr(main.queue, "cancel", observe_cancel)
+    monkeypatch.setattr(main, "SPEECH_INLINE_WAIT", 5)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = api.post("/v1/audio/speech?wait=false", json={"input": "running"}).json()
+        try:
+            assert started.wait(2)
+            refused = api.delete(f"/v1/jobs/{first['id']}")
+            assert refused.status_code == 409
+            assert "running" in refused.json()["detail"]
+
+            pending = pool.submit(api.post, "/v1/audio/speech", json={"input": "queued"})
+            assert waiting.wait(2)
+            queued = api.get("/v1/jobs").json()["jobs"][0]
+            assert queued["status"] == "queued"
+            path = f"/v1/jobs/{queued['id']}"
+            deleted = api.delete(path)
+            assert deleted.status_code == 200
+            response = pending.result(timeout=2)
+            assert response.status_code == 202
+            job = response.json()
+            assert job == deleted.json() == api.get(path).json()
+            assert job["status"] == "cancelled"
+            assert job["started_at"] is None and job["finished_at"] is not None
+            assert job["audio_id"] is job["audio_url"] is job["error"] is None
+            assert api.delete(path).status_code == 409
+        finally:
+            voice.release_load.set()
+            assert wait_for_job(api, first["id"])["status"] == "done"
+    assert [req.prompt for req in voice.generate_calls] == ["running"]
 
 
 # -- music / sfx ----------------------------------------------------------------
