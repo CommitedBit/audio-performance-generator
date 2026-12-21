@@ -372,10 +372,11 @@ export async function waitForJob(
   return current;
 }
 
-async function getAudio(path: string): Promise<Blob> {
+async function getAudio(path: string, signal?: AbortSignal): Promise<Blob> {
   const scope = accountSignal();
   if (currentSession === 'signed out') throw authError();
-  const res = await fetch(`${API_BASE}${path}`, withAuth());
+  const res = await fetch(`${API_BASE}${path}`, withAuth({ signal }));
+  signal?.throwIfAborted();
   scope.throwIfAborted();
   if (res.status === 401) throw authError();
   if (!res.ok) throw new ApiError(res.status, `could not fetch audio: ${res.statusText}`);
@@ -385,17 +386,17 @@ async function getAudio(path: string): Promise<Blob> {
 }
 
 /** Fetch the finished audio so it can be cached locally and decoded. */
-export async function fetchAudio(job: JobInfo): Promise<Blob> {
+export async function fetchAudio(job: JobInfo, signal?: AbortSignal): Promise<Blob> {
   if (!job.audio_url) throw new ApiError(500, 'job finished without producing audio');
-  return getAudio(job.audio_url);
+  return getAudio(job.audio_url, signal);
 }
 
 /**
  * A clip's audio by the server's id for it. The browser's IndexedDB copy is
  * only a cache, and this is where the audio comes back from once it is gone.
  */
-export function fetchAudioById(audioId: string): Promise<Blob> {
-  return getAudio(`/v1/audio/${audioId}`);
+export function fetchAudioById(audioId: string, signal?: AbortSignal): Promise<Blob> {
+  return getAudio(`/v1/audio/${audioId}`, signal);
 }
 
 /**
@@ -422,7 +423,9 @@ export async function generateAudio(
     job = await waitForJob(job, onUpdate, signal, { cancelOnAbort: true });
   }
   scope.throwIfAborted();
-  const blob = await fetchAudio(job);
+  signal?.throwIfAborted();
+  const blob = await fetchAudio(job, signal);
+  signal?.throwIfAborted();
   scope.throwIfAborted();
   return { job, blob };
 }
