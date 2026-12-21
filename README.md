@@ -74,15 +74,19 @@ request goes through `docker compose exec`. The steps:
    - **first:** downloads the weights, so allow up to an hour on a fresh volume
    - **warm:** the models are already loaded
    - **cold:** after restarting the model services, the weights load from disk
-4. **Check every clip.** Each must come from the right model, be the right
-   length, and not be silent. The script also records each model's time and
-   peak VRAM.
+4. **Check every clip.** The script checks the model, duration and complete
+   16-bit PCM WAV frames. It measures RMS across all samples and requires
+   variation in at least one channel. A failed check keeps the downloaded
+   clip for inspection. The script also records each model's time and peak VRAM.
 
 Everything lands in `smoke-results/<timestamp>/` (or the new directory
 `--out DIR` names): the clips, `report.txt`, and
 `results.json`, which holds the timings and VRAM peaks used for model sizing.
-On failure the compose logs are saved there too. Listen to the clips:
-automated checks can tell sound from silence, but not good from bad.
+The script updates `results.json` after each completed case, so an interrupted
+run can leave partial results. Check the exit status and `report.txt` before
+using them. An unavailable final model inventory fails the run. After a
+failure on a started stack, the script also tries to save the compose logs.
+Listen to the clips to judge their quality.
 
 `--quick` skips the restart round. `--dev` runs the same flow against the local
 placeholder stack, to test the script itself.
@@ -273,9 +277,10 @@ read or upload voice-clone reference samples.
 
 Several failure modes here produce a clean exit code and unusable audio: an
 amplitude-collapsed decode, a deprecated TensorRT engine, a model on the wrong
-device. Every generated clip is checked for an RMS floor and for being a
-constant signal, and the job **fails** rather than storing silence and
-reporting success.
+device. The service checks each generated WAV for a minimum overall RMS
+level and variation over time in at least one channel. If both stereo
+channels are stuck at different constant levels, the job **fails** before
+the service stores the clip.
 
 The same rule applies to the stack as a whole:
 
@@ -353,8 +358,12 @@ with no server-side state and survives a gateway restart. Audio needs no
 routing — every service shares one data volume and the gateway reads it
 directly.
 
-A queued job can be cancelled. Once work is inside torch it cannot stop,
-so `DELETE` returns `409`. Navigating away stops polling without sending
+`DELETE` returns the cancelled job with `200` while it is still queued. If a
+speech request is waiting for that job, it receives `202` with the same
+terminal `cancelled` status, a finish time and no audio. Stop polling there.
+Running or finished jobs return `409` on cancellation.
+
+Navigating away stops polling without sending
 `DELETE`. The personal editor offers **Cancel** after a job ID arrives.
 This also stops automatic placement, even if generation is already running.
 
