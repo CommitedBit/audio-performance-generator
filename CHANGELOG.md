@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- When two Editors move one clip to different positions, the Editor
+  whose move arrives second can keep the saved start or use their own.
+  The choice preserves independent changes such as a gain adjustment.
 - Two Editors can move a clip and shorten its end at the same time.
   Both changes survive in either order. Independent edits on separate
   clips can also save together, including clips on the same track.

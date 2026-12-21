@@ -19,7 +19,7 @@ export function startAutosave() {
 
   async function drain(retry?: Project) {
     const { server, project, saveError } = store.getState();
-    if (active || scope.aborted || !server || server.role === 'viewer' ||
+    if (active || scope.aborted || !server || server.position || server.role === 'viewer' ||
       typeof currentSession !== 'object' || currentSession.id !== server.accountId ||
       project === server.clean || (saveError && !retry)) return;
     const controller = active = new AbortController();
@@ -46,7 +46,7 @@ export function startAutosave() {
     if (controller.signal.aborted) return;
     active = undefined;
     const latest = store.getState();
-    if (latest.server && latest.server.clean !== latest.project) void drain();
+    if (latest.server && !latest.server.position && latest.server.clean !== latest.project) void drain();
     else store.setState({ saving: false });
   }
 

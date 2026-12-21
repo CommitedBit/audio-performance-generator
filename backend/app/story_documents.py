@@ -17,6 +17,10 @@ class StaleRevision(Exception):
     """Another writer has already committed a different revision."""
 
 
+class MoveConflict(StaleRevision):
+    """A verified move race. The caller may show the current position without committing."""
+
+
 def _legacy_tracks(db: sqlite3.Connection, project: str) -> list[dict]:
     names = dict(db.execute("SELECT track_id, name FROM track_names WHERE project_id = ?", (project,)))
     return [
@@ -323,6 +327,7 @@ def _check_merge(
     # only the endpoints would permit an old move to overwrite competing work.
     base, submitted = edit["baseRevision"], _revision(parent)
     acknowledged = base == submitted
+    competing_start = None
     rows = db.execute(
         "SELECT e.actor_id, e.edit_id, e.intent, e.parent_etag, e.revision, v.body "
         "FROM timeline_edits e JOIN story_versions v ON v.project_id=e.project_id AND v.revision=e.revision-1 "
@@ -366,7 +371,13 @@ def _check_merge(
             if row["revision"] <= submitted and row["actor_id"] == actor:
                 acknowledged = True
             elif not timeline_edits.independent(edit, prior):
-                raise StaleRevision
+                if row["revision"] <= submitted or edit["kind"] != "move" or prior["kind"] != "move":
+                    raise StaleRevision
+                # The first competing move starts at the submitted position.
+                # An earlier same-clip left trim would already have failed.
+                if competing_start is None and prior["before"] != edit["before"]:
+                    raise StaleRevision
+                competing_start = prior["after"]
             _apply(history, prior)
             expected = story_format.encode(history)
             previous += 1
@@ -378,6 +389,12 @@ def _check_merge(
         rows.close()
     if previous != revision or expected != current or not acknowledged:
         raise StaleRevision
+    # Only a complete replay can justify showing a choice. A move back to
+    # the original position still needs review even though it looks unchanged.
+    if competing_start is not None:
+        if competing_start == edit["before"]:
+            raise StaleRevision
+        raise MoveConflict
 
 
 def commit_edit(

@@ -12,10 +12,22 @@ export type Placement = {
   phase: 'pending' | 'retry' | 'done' | 'changed' | 'denied' | 'failed';
 };
 
+export type PositionChoice = {
+  clipId: string;
+  label: string;
+  saved: number;
+  mine: number;
+  snapshot: Project;
+  etag: string;
+  revision: number;
+  checking?: boolean;
+  error?: string;
+};
+
 export function timelineLocked(server: ProjectState['server']) {
   const phase = server?.placement?.phase;
   return server?.role === 'viewer' || !!server?.liveStopped || phase === 'pending' || phase === 'retry' ||
-    phase === 'changed' || phase === 'denied';
+    phase === 'changed' || phase === 'denied' || !!server?.position;
 }
 
 export interface ProjectState {
@@ -36,6 +48,7 @@ export interface ProjectState {
     activity?: boolean;
     liveStopped?: 'denied' | 'diverged';
     placement?: Placement;
+    position?: PositionChoice;
   };
   saving?: boolean;
   saveError?: { message: string; retry: () => void };

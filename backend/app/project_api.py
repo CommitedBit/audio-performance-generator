@@ -165,9 +165,19 @@ def _command(
                     return error(428, "Open the project before editing.")
                 if match and bases:
                     raise story_documents.StaleRevision
-                raw, tag, committed = story_documents.commit_edit(
-                    db, actor, project_id, fields, bases or match, merge=bool(bases),
-                )
+                try:
+                    raw, tag, committed = story_documents.commit_edit(
+                        db, actor, project_id, fields, bases or match, merge=bool(bases),
+                    )
+                except story_documents.MoveConflict:
+                    # Read the exact snapshot we just verified, before releasing
+                    # the transaction. This is a choice, never an edit receipt.
+                    raw, tag = story_documents.open_story(db, actor, project_id)
+                    role = roles.require(db, actor, project_id, "editTimeline")
+                    return Response(raw, status_code=412, media_type="application/json", headers={
+                        **headers, "ETag": tag, "X-Story-Role": role, "X-Story-Conflict": "move",
+                        "X-Story-Base": bases[0], "X-Story-Edit-Id": fields["editId"],
+                    })
                 if bases:
                     headers["X-Story-Base"] = bases[0]
                 headers.update({"X-Story-Edit-Id": fields["editId"], "X-Story-Edit-Revision": str(committed)})
