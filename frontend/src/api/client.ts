@@ -357,25 +357,26 @@ export async function waitForJob(
   return current;
 }
 
-async function getAudio(path: string): Promise<Blob> {
-  const res = await fetch(`${API_BASE}${path}`, withAuth());
+async function getAudio(path: string, signal?: AbortSignal): Promise<Blob> {
+  const res = await fetch(`${API_BASE}${path}`, withAuth({ signal }));
+  signal?.throwIfAborted();
   if (res.status === 401) throw authError();
   if (!res.ok) throw new ApiError(res.status, `could not fetch audio: ${res.statusText}`);
   return await res.blob();
 }
 
 /** Fetch the finished audio so it can be cached locally and decoded. */
-export async function fetchAudio(job: JobInfo): Promise<Blob> {
+export async function fetchAudio(job: JobInfo, signal?: AbortSignal): Promise<Blob> {
   if (!job.audio_url) throw new ApiError(500, 'job finished without producing audio');
-  return getAudio(job.audio_url);
+  return getAudio(job.audio_url, signal);
 }
 
 /**
  * A clip's audio by the server's id for it. The browser's IndexedDB copy is
  * only a cache, and this is where the audio comes back from once it is gone.
  */
-export function fetchAudioById(audioId: string): Promise<Blob> {
-  return getAudio(`/v1/audio/${audioId}`);
+export function fetchAudioById(audioId: string, signal?: AbortSignal): Promise<Blob> {
+  return getAudio(`/v1/audio/${audioId}`, signal);
 }
 
 /**
@@ -384,8 +385,7 @@ export function fetchAudioById(audioId: string): Promise<Blob> {
  * Aborting `signal` means the caller no longer wants the result (the panel
  * unmounted), so a job still waiting on the server is cancelled rather than
  * left to take its turn on the GPU. The sequence lives here, not in the
- * component, so its abort and cancel cases are tested without a DOM; the
- * panel's own test only checks that unmounting gets here.
+ * component, so its abort and cancel cases are tested without a DOM.
  */
 export async function generateAudio(
   capability: Capability,
@@ -399,7 +399,12 @@ export async function generateAudio(
   if (job.status !== 'done') {
     job = await waitForJob(job, onUpdate, signal, { cancelOnAbort: true });
   }
-  return { job, blob: await fetchAudio(job) };
+  // A finished job has nothing left to cancel on the server. Its download
+  // can still be in flight when the caller abandons the result.
+  signal?.throwIfAborted();
+  const blob = await fetchAudio(job, signal);
+  signal?.throwIfAborted();
+  return { job, blob };
 }
 
 // -- voice clone references ---------------------------------------------------

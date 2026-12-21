@@ -42,15 +42,24 @@ export async function getBlob(id: string): Promise<Blob | undefined> {
  * although the server still had it. A cache that cannot be opened at all
  * (older Firefox private windows) counts as an empty one.
  */
-export async function loadClipAudio(clip: Pick<Clip, 'blobId' | 'audioId'>): Promise<Blob> {
+export async function loadClipAudio(
+  clip: Pick<Clip, 'blobId' | 'audioId'>,
+  signal?: AbortSignal
+): Promise<Blob> {
   const cached = await getBlob(clip.blobId).catch(() => undefined);
+  // IndexedDB cannot cancel a lookup. A late miss must not start a fetch.
+  signal?.throwIfAborted();
   if (cached) return cached;
   if (!clip.audioId) {
     throw new Error('audio missing: not cached in this browser, and the clip has no server copy');
   }
-  const blob = await fetchAudioById(clip.audioId);
-  // Cached again under the same key, so the next Play stays local. Best
-  // effort: the audio is in hand either way.
-  await set(clip.blobId, blob).catch(() => {});
+  const blob = await fetchAudioById(clip.audioId, signal);
+  signal?.throwIfAborted();
+  try {
+    await set(clip.blobId, blob);
+  } catch {
+    // IndexedDB can throw before set returns a promise. The server audio
+    // is already in hand even if the next Play has to fetch it again.
+  }
   return blob;
 }
