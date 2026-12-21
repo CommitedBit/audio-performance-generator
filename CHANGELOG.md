@@ -225,6 +225,8 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 - A trimmed clip could start with one sample at full volume, even when
   muted. Playback now starts at the clip's intended level, including
   silence at the start of a fade-in.
+- Generation rejects nonfinite numbers and invalid provider controls with HTTP
+  422 before queueing work, including out-of-range and fractional step counts.
 
 ## [0.3.2] - 2026-11-07
 

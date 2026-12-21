@@ -355,3 +355,31 @@ def test_dev_stack_end_to_end(stack):
     assert job["id"].startswith("stub:") and job["status"] == "done"
     assert stack.get(job["audio_url"]).content[:4] == b"RIFF"
     assert stack.get(f"/v1/jobs/{job['id']}").json()["audio_id"] == job["audio_id"]
+
+
+@pytest.mark.parametrize("field", [
+    '"seconds":-1e999',
+    '"seconds":"Infinity"',
+    '"params":{"guidance_scale":1e999}',
+    '"params":{"metadata":[NaN]}',
+])
+def test_nonfinite_generation_numbers_do_not_reach_upstream(gw, ups, field):
+    raw = '{"prompt":"test",' + field + '}'
+    result = gw.post("/v1/audio/music", content=raw, headers={"Content-Type": "application/json"})
+    assert result.status_code == 422
+    assert not ups.posts
+
+
+def test_gateway_rejects_boolean_duration_before_conversion(gw, ups):
+    result = gw.post("/v1/audio/sfx", json={"prompt": "test", "seconds": True})
+    assert result.status_code == 422
+    assert not ups.posts
+
+
+def test_deep_nonfinite_metadata_rejected_before_forwarding(gw, ups):
+    # Valid JSON nesting can exceed the recursion budget for a recursive
+    # walk with generator expressions even though the JSON reader succeeds.
+    raw = '{"prompt":"test","params":{"scene":' + "[" * 550 + "1e999" + "]" * 550 + "}}"
+    result = gw.post("/v1/audio/music", content=raw, headers={"Content-Type": "application/json"})
+    assert result.status_code == 422
+    assert not ups.posts

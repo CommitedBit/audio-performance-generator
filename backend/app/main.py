@@ -34,7 +34,7 @@ from . import health as health_status
 from .config import get_settings
 from .gpu_lock import gpu_slot
 from .jobs import Job, JobQueue, JobStatus
-from .providers.base import Capability, GenerateRequest
+from .providers.base import Capability, GenerateRequest, ParamSpec
 from .registry import get_registry
 from .rng import rng_scope
 from .schemas import GenerateBody, HealthResponse, SpeechBody
@@ -283,8 +283,22 @@ def _resolve(capability: Capability, provider_id: str | None):
         raise HTTPException(503, str(exc)) from exc
 
 
-def _validated_seconds(provider, seconds: float | None, params: dict) -> float | None:
-    """Check a requested duration against the resolved provider's own bounds.
+def _validate_control(provider_id: str, spec: ParamSpec, value: object) -> None:
+    # int() truncates fractional steps and bool is a subclass of int. Reject
+    # both mistakes before spending a queue slot or loading a model.
+    if spec.type in ("int", "float"):
+        if type(value) in (int, float) and (spec.type != "int" or type(value) is int or value.is_integer()):
+            if ((spec.minimum is not None and value < spec.minimum)
+                    or (spec.maximum is not None and value > spec.maximum)):
+                raise HTTPException(422, f"{spec.name} outside the supported range for {provider_id}")
+            return
+    elif (spec.type == "str" and isinstance(value, str)) or (spec.type == "bool" and isinstance(value, bool)):
+        return
+    raise HTTPException(422, f"{spec.name} must be {spec.type} for {provider_id}")
+
+
+def _validate_params(provider, seconds: float | None, params: dict) -> float | None:
+    """Check declared controls and return the resolved duration.
 
     Providers advertise a `seconds` param with a range. When one does, the
     request must fall inside it -- a clearer failure than a job that dies later
@@ -295,16 +309,25 @@ def _validated_seconds(provider, seconds: float | None, params: dict) -> float |
     providers read either.
     """
     raw = seconds if seconds is not None else params.get("seconds")
-    spec = next((p for p in provider.params() if p.name == "seconds"), None)
+    # Clients can include opaque metadata in params. Only the provider's
+    # declared controls have a type and range to enforce.
+    spec = None
+    for control in provider.params():
+        if control.name == "seconds":
+            spec = control
+        elif control.name in params:
+            _validate_control(provider.id, control, params[control.name])
     if spec is None:
         params.pop("seconds", None)
         return None
     if raw is None:
         return None
+    if isinstance(raw, bool):
+        raise HTTPException(422, f"seconds must be a number for {provider.id}")
     try:
         value = float(raw)
-    except (TypeError, ValueError):
-        raise HTTPException(422, f"seconds must be a number, got {raw!r}") from None
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(422, f"seconds must be a number for {provider.id}") from None
     lo, hi = spec.minimum, spec.maximum
     if not math.isfinite(value) or (lo is not None and value < lo) or (hi is not None and value > hi):
         span = f"{lo:g}-{hi:g}" if lo is not None and hi is not None else (
@@ -401,7 +424,7 @@ async def generate_speech(body: SpeechBody, wait: bool = Query(True)):
 
     provider = _resolve(Capability.VOICE, body.provider)
     params = dict(body.params)
-    seconds = _validated_seconds(provider, body.seconds, params)
+    seconds = _validate_params(provider, body.seconds, params)
     req = GenerateRequest(
         prompt=prompt,
         capability=Capability.VOICE,
@@ -427,7 +450,7 @@ async def _enqueue(capability: Capability, body: GenerateBody, kind: str):
         raise HTTPException(403, "Access denied")
     provider = _resolve(capability, body.provider)
     params = dict(body.params)
-    seconds = _validated_seconds(provider, body.seconds, params)
+    seconds = _validate_params(provider, body.seconds, params)
     req = GenerateRequest(
         prompt=body.prompt,
         capability=capability,

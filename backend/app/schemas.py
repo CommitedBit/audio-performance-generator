@@ -1,9 +1,25 @@
 """Request/response models for the HTTP API."""
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
+from fastapi import HTTPException
 from pydantic import BaseModel, Field, model_validator
+
+
+def _nonfinite(value: Any) -> bool:
+    # Walk nested params without adding Python stack frames per container.
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, float) and not math.isfinite(item):
+            return True
+    return False
 
 
 class GenerateBody(BaseModel):
@@ -18,11 +34,22 @@ class GenerateBody(BaseModel):
     # here was wrong both ways -- it rejected lengths providers support and
     # accepted lengths they do not.
     seconds: float | None = Field(
-        None, gt=0,
+        None, gt=0, allow_inf_nan=False,
         description="Clip length; must fit the provider's advertised range. Ignored by providers that take no duration.",
     )
     seed: int | None = None
     params: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _finite_numbers(cls, data: Any) -> Any:
+        # JSON exponents like 1e999 can decode to infinity. Neither forwarding
+        # the body nor serializing a validation error containing it is safe.
+        if _nonfinite(data):
+            raise HTTPException(422, "Generation numbers must be finite")
+        if isinstance(data, dict) and isinstance(data.get("seconds"), bool):
+            raise HTTPException(422, "seconds must be a number")
+        return data
 
 
 class SpeechBody(GenerateBody):
