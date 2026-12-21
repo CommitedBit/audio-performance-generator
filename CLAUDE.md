@@ -55,6 +55,12 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   history in one transaction. A retry must never recreate a removed clip.
   Preserve the tracks array in the client on acknowledgment because
   replacing it would retire any private draft being typed.
+- Catalog 16 advertises `X-Story-Append`. Only the explicit placement
+  route can advance a stale `X-Story-Base` over verified take additions.
+  Keep `If-Match` exact for new writes. Reconstruct the base and check
+  every saved prefix and placement receipt before appending under the
+  writer lock. Track order and the greatest clip end determine placement.
+  Sorting or shifting earlier clips would break intentional overlaps.
 - Project speech accepts `clone:<catalog ID>` only on local Chatterbox.
   Preserve the original token for job retries. Bind the requester, story,
   media ID, owner, source and audio digest at admission. Recheck authority

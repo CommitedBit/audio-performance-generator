@@ -9,6 +9,8 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- When Editors add takes together, both appear in commit order at the
+  end of each track. Existing overlaps stay where the Editors put them.
 - Editors can trim opposite ends of a line together when both cuts fit.
   If the handles cross, two cuts disagree on the same edge, or a move
   overlaps a left trim, compare both timings before choosing one.

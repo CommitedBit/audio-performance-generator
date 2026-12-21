@@ -1477,3 +1477,139 @@ it('keeps a gain changed while the combined timing was being submitted', async (
   expect(store.getState().project.clips[0]).toMatchObject(joint);
   expect(store.getState().project).toBe(store.getState().server?.clean);
 });
+
+function appendStory() {
+  return { schemaVersion: 1, project: { ...doc.project,
+    tracks: [...doc.project.tracks, { id: 'u', name: 'Surf', type: 'sfx' }, { id: 'v', name: 'Wind', type: 'music' }],
+    clips: [
+      { ...takeClip, id: 'wave', audioId: 'w', start: 9 },
+      { ...takeClip, id: 'bell', audioId: 'b', start: 8 },
+      { ...takeClip, id: 'other', audioId: 'o', start: 18, trackId: 'v' },
+    ],
+  } };
+}
+
+async function openAppend(revision = 1) {
+  const doc = appendStory();
+  if (!revision) doc.project.clips = [];
+  const opened = response(doc, 'editor', revision);
+  opened.headers.set('X-Story-Append', '1');
+  send.mockResolvedValueOnce(opened);
+  await openProject({ ...row, role: 'editor', revision }, signal());
+  send.mockClear();
+  return store.getState().project;
+}
+
+function appended(mineFirst = false) {
+  const body = appendStory();
+  const peer = { ...takeClip, audioId: 'peer', id: 'peer', start: mineFirst ? 15 : 12 };
+  const mine = { ...takeClip, start: mineFirst ? 12 : 15 };
+  body.project.clips.push(...(mineFirst ? [mine, peer] : [peer, mine]));
+  return body;
+}
+
+function appendReply(body = appended(), revision = 3, role = 'editor', base = 1) {
+  const reply = response(body, role, revision);
+  reply.headers.set('X-Story-Base', tag(base));
+  reply.headers.set('X-Story-Clip-Id', takeClip.id);
+  return reply;
+}
+
+it.each([true, false])('installs both appends in commit order with the earlier overlap intact, retry %s', async retry => {
+  const original = await openAppend();
+  if (retry) {
+    send.mockRejectedValueOnce(new Error('lost'));
+    await place();
+  }
+  send.mockResolvedValueOnce(appendReply(appended(retry)));
+  await place(signal(), retry);
+  expect(send).toHaveBeenCalledTimes(retry ? 2 : 1);
+  for (const [, options] of send.mock.calls) {
+    const headers = new Headers(options?.headers);
+    expect(headers.get('X-Story-Base')).toBe(tag(1));
+    expect(headers.has('If-Match')).toBe(false);
+  }
+  const { project, server } = store.getState();
+  expect(server).toMatchObject({ revision: 3, etag: tag(3), placement: { phase: 'done' } });
+  expect(server?.clean).toBe(project);
+  expect(project.tracks).toBe(original.tracks);
+  expect(project.clips[0]).toBe(original.clips[0]);
+  expect(project.clips.map(c => c.start)).toEqual([9, 8, 18, 12, 15]);
+  expect(project.clips.slice(3).map(c => c.audioId)).toEqual(retry ? [take.audioId, 'peer'] : ['peer', take.audioId]);
+});
+
+it('checks append tails separately for each track from a title-only story', async () => {
+  await openAppend(0);
+  const body = appendStory();
+  body.project.clips = [{ ...takeClip, id: 'wind', audioId: 'wind', trackId: 'v', start: 0 }, { ...takeClip, start: 0 }];
+  send.mockResolvedValueOnce(appendReply(body, 2, 'editor', 0));
+  await place();
+  expect(store.getState().server?.placement?.phase).toBe('done');
+  expect(store.getState().project.clips.map(c => c.trackId)).toEqual(['v', 't']);
+});
+
+it.each(['base', 'missing base', 'clip', 'missing clip', 'revision', 'access', 'title', 'prefix', 'peer overlap',
+  'gap', 'wrong track', 'second track', 'duplicate', 'old audio', 'offset', 'length', 'gain', 'fade in', 'fade out',
+  'wrong take', 'wrong length', 'out of order'] as const)('rejects an inconsistent append receipt for %s', async issue => {
+  const original = await openAppend();
+  const body = appended(issue === 'out of order');
+  const [old, , , peer, mine] = body.project.clips;
+  if (issue === 'title') Object.assign(body.project, { name: 'Elsewhere' });
+  if (issue === 'prefix') old.gain = .5;
+  if (issue === 'peer overlap') peer.start = 11;
+  if (issue === 'gap') mine.start = 16;
+  if (issue === 'wrong track') Object.assign(mine, { trackId: 'v', start: 21 });
+  if (issue === 'second track') { Object.assign(peer, { trackId: 'u', start: 0 }); mine.start = 12; }
+  if (issue === 'duplicate') peer.audioId = take.audioId;
+  if (issue === 'old audio') peer.audioId = old.audioId;
+  if (issue === 'offset') peer.offset = 1e-10;
+  if (issue === 'length') peer.sourceDuration = 4;
+  if (issue === 'gain') peer.gain = .9;
+  if (issue === 'fade in') peer.fadeIn = .1;
+  if (issue === 'fade out') peer.fadeOut = .1;
+  if (issue === 'wrong take') mine.audioId = 'other';
+  if (issue === 'wrong length') Object.assign(mine, { duration: 2, sourceDuration: 2 });
+  const reply = appendReply(body, issue === 'revision' ? 4 : 3, issue === 'access' ? 'owner' : 'editor');
+  if (issue === 'base') reply.headers.set('X-Story-Base', tag(2));
+  if (issue === 'missing base') reply.headers.delete('X-Story-Base');
+  if (issue === 'clip') reply.headers.set('X-Story-Clip-Id', peer.id);
+  if (issue === 'missing clip') reply.headers.delete('X-Story-Clip-Id');
+  send.mockResolvedValueOnce(reply);
+  await place();
+  expect(store.getState().project).toBe(original);
+  expect(store.getState().server).toMatchObject({ revision: 1, placement: { phase: 'changed' } });
+});
+
+it('keeps single placement strict until the server advertises concurrent appends', async () => {
+  send.mockResolvedValueOnce(response(appendStory(), 'editor'));
+  await openProject({ ...row, role: 'editor' }, signal());
+  send.mockResolvedValueOnce(appendReply());
+  await place();
+  const headers = new Headers(send.mock.calls[1][1]?.headers);
+  expect(headers.get('If-Match')).toBe(tag(1));
+  expect(headers.has('X-Story-Base')).toBe(false);
+  expect(store.getState().server?.placement?.phase).toBe('changed');
+});
+
+it('refuses a placement whose end rounds back to its start', async () => {
+  const body = appendStory();
+  body.project.clips[0].start = 1e20;
+  const opened = response(body, 'editor');
+  opened.headers.set('X-Story-Append', '1');
+  send.mockResolvedValueOnce(opened);
+  await openProject({ ...row, role: 'editor' }, signal());
+  body.project.clips.push({ ...takeClip, start: 1e20 });
+  send.mockResolvedValueOnce(appendReply(body, 2));
+  await place();
+  expect(store.getState().server?.placement?.phase).toBe('changed');
+});
+
+it('rejects the same peer take twice in an otherwise consistent append chain', async () => {
+  await openAppend();
+  const body = appended();
+  body.project.clips[4].start = 18;
+  body.project.clips.splice(4, 0, { ...body.project.clips[3], id: 'again', start: 15 });
+  send.mockResolvedValueOnce(appendReply(body, 4));
+  await place();
+  expect(store.getState().server?.placement?.phase).toBe('changed');
+});

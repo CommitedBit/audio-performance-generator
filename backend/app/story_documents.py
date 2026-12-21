@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import time
@@ -258,11 +259,93 @@ def copy_project(
     return raw, tag
 
 
+def _take_end(start: float, duration: float) -> float:
+    # Use playback precision. At very large positions a positive duration
+    # can round away, making consecutive takes occupy the same instant.
+    end = float(start) + float(duration)
+    if not math.isfinite(end) or end <= float(start):
+        raise ValueError("Invalid recording end")
+    return end
+
+
+def _take_clip(data: dict, take: sqlite3.Row, source: str, clip_id: str) -> dict:
+    clips = data["clips"]
+    kind = take["kind"]
+    track_type = "voice" if kind == "speech" else kind
+    track = next((t["id"] for t in data["tracks"] if t["type"] == track_type), None)
+    if track is None:
+        raise ValueError("No matching track")
+    start = max((_take_end(c["start"], c["duration"]) for c in clips if c["trackId"] == track), default=0)
+    _take_end(start, take["duration"])
+    label = take["prompt"]
+    if label is None:
+        label = {"speech": "Dialogue", "music": "Music", "sfx": "Sound effects"}[kind]
+    return {
+        "id": clip_id, "trackId": track, "audioId": source, "label": label, "start": start, "offset": 0,
+        "duration": take["duration"], "sourceDuration": take["duration"], "gain": 1, "fadeIn": 0, "fadeOut": 0,
+    }
+
+
+def _check_appends(
+    db: sqlite3.Connection, data: dict, revision: int, parent: str, receipt: str | None,
+) -> None:
+    # Undo one recorded append at a time in memory. Every intermediate
+    # document must be exactly the previous snapshot, including clip order,
+    # intentional overlaps and all labels. Never rebase over a move or a PUT.
+    project = data["id"]
+    base = _revision(parent)
+    clips = data["clips"].copy()
+    prior = {**data, "clips": clips}
+    if not 0 <= revision - base <= len(clips):
+        raise StaleRevision
+    if db.execute(
+        "SELECT 1 FROM timeline_edits WHERE project_id=? AND revision>? AND revision<=? LIMIT 1",
+        (project, base, revision),
+    ).fetchone():
+        raise StaleRevision
+
+    # Any successful placement has already pinned every recording. A missing
+    # pin, even for a pre-existing clip, must never be replaced on rebase.
+    if base < revision and db.execute(
+        "SELECT 1 FROM project_audio a LEFT JOIN recording_hashes h ON h.media_id=a.media_id "
+        "WHERE a.project_id=? AND h.media_id IS NULL LIMIT 1", (project,),
+    ).fetchone():
+        raise StaleRevision
+
+    for previous in range(revision - 1, base - 1, -1):
+        clip = clips.pop()
+        source = clip["audioId"]
+        take = takes.placed(db, project, clip, base)
+        if take is None or any(c["audioId"] == source for c in clips):
+            raise StaleRevision
+        if _take_clip(prior, take, source, clip["id"]) != clip:
+            raise StaleRevision
+        if previous:
+            row = db.execute(
+                "SELECT body FROM story_versions WHERE project_id=? AND revision=?", (project, previous),
+            ).fetchone()
+            if not row or row[0] != story_format.encode({"schemaVersion": 1, "project": prior}):
+                raise StaleRevision
+            links = db.execute(
+                "SELECT m.kind, m.source_id FROM version_audio v LEFT JOIN media m ON m.id=v.media_id "
+                "WHERE v.project_id=? AND v.revision=?", (project, previous),
+            )
+            if {tuple(row) for row in links} != {("audio", c["audioId"]) for c in clips}:
+                raise StaleRevision
+        elif clips or prior["tracks"] != _legacy_tracks(db, project):
+            # Revision zero is title-only and has no retained body.
+            raise StaleRevision
+    if receipt and any(c["id"] == receipt for c in clips):
+        raise StaleRevision
+    if _snapshot({"schemaVersion": 1, "project": prior}, base)[1] != parent:
+        raise StaleRevision
+
+
 def place_take(
-    db: sqlite3.Connection, actor: str, project: str, source: str, match: list[str],
-) -> tuple[bytes, str]:
+    db: sqlite3.Connection, actor: str, project: str, source: str, match: list[str], *, append: bool = False,
+) -> tuple[bytes, str, str]:
     """Commit the shared clip, recording pin and one-use receipt in the same transaction."""
-    if db.execute("PRAGMA user_version").fetchone()[0] < 14:
+    if db.execute("PRAGMA user_version").fetchone()[0] < (16 if append else 14):
         raise catalog.CatalogError("Upgrade placement storage first")
     take = takes.placement(db, actor, project, source)
     if len(match) != 1 or not re.fullmatch(r'"(?:0|[1-9][0-9]*)-[0-9a-f]{64}"', match[0]):
@@ -270,30 +353,26 @@ def place_take(
     document, revision = _current(db, project)
     data = document["project"]
     clips = data["clips"]
-    if take["clip_id"] is not None:
-        # The first reply may have been lost. Return the actual current edit,
-        # including later trims, but never recreate a clip someone removed.
-        if any(c["id"] == take["clip_id"] and c["audioId"] == source for c in clips):
-            return _snapshot(document, revision)
+    receipt = take["clip_id"]
+    if receipt is not None and not any(c["id"] == receipt and c["audioId"] == source for c in clips):
         raise roles.ConflictError("Placed clip removed")
-    if match != [_snapshot(document, revision)[1]]:
+    if append:
+        try:
+            _check_appends(db, data, revision, match[0], receipt)
+        except ValueError as exc:
+            raise StaleRevision from exc
+    raw, current_tag = _snapshot(document, revision)
+    if receipt is not None:
+        # The first reply may have been lost. Return the latest document
+        # without duplicating the take or reviving a deleted clip.
+        if append:
+            story_audio.resolve(db, actor, project, clips)
+        return raw, current_tag, receipt
+    if not append and match[0] != current_tag:
         raise StaleRevision
-
-    kind = take["kind"]
-    track_type = "voice" if kind == "speech" else kind
-    track = next((t["id"] for t in data["tracks"] if t["type"] == track_type), None)
-    if track is None:
-        raise ValueError("No matching track")
-    start = max((c["start"] + c["duration"] for c in clips if c["trackId"] == track), default=0)
-    label = take["prompt"]
-    if label is None:
-        label = {"speech": "Dialogue", "music": "Music", "sfx": "Sound effects"}[kind]
     clip_id = uuid4().hex
-    clips.append({
-        "id": clip_id, "trackId": track, "audioId": source, "label": label, "start": start, "offset": 0,
-        "duration": take["duration"], "sourceDuration": take["duration"], "gain": 1, "fadeIn": 0, "fadeOut": 0,
-    })
-    result = save(db, actor, document, project, match[0])
+    clips.append(_take_clip(data, take, source, clip_id))
+    result = save(db, actor, document, project, current_tag)
     # The save verified the actual bytes. Use its pin to check the job's
     # declared type without reading the entire file a second time.
     pin = db.execute("SELECT suffix FROM recording_hashes WHERE media_id=?", (take["id"],)).fetchone()
@@ -303,7 +382,7 @@ def place_take(
         "INSERT INTO take_placements (media_id, clip_id) VALUES (?, ?) "
         "ON CONFLICT(media_id) DO UPDATE SET clip_id=excluded.clip_id", (take["id"], clip_id),
     )
-    return result
+    return *result, clip_id
 
 
 def _revision(tag: str) -> int:

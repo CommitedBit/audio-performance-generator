@@ -182,6 +182,7 @@ export async function openProject(item: LibraryProject, signal: AbortSignal): Pr
     liveVisit: response.headers.get('X-Story-Live') === '1' ? Symbol() : undefined,
     activity: response.headers.get('X-Story-Activity') === '1',
     mergeEdits: response.headers.get('X-Story-Merge') === '1',
+    appendTakes: response.headers.get('X-Story-Append') === '1',
     editReceipts: response.headers.get('X-Story-Edits') === '1' };
   scope.throwIfAborted();
   signal.throwIfAborted();
@@ -216,6 +217,7 @@ export async function waitForProject(server: NonNullable<ProjectState['server']>
   const project = timeline(await response.json(), server.id);
   return { project, server: { ...server, ...next, clean: project,
     mergeEdits: response.headers.get('X-Story-Merge') === '1',
+    appendTakes: response.headers.get('X-Story-Append') === '1',
     activity: response.headers.get('X-Story-Activity') === '1' } };
 }
 
@@ -561,6 +563,26 @@ export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<v
   if (active()) acknowledge(project, next);
 }
 
+// Appends use the first track of their kind and the furthest audible end.
+// Sorting the timeline or pushing existing clips apart would destroy mixes.
+function validAppends(project: Timeline, added: Clip[]) {
+  const first = new Map<Track['type'], string>();
+  for (const track of project.tracks) if (!first.has(track.type)) first.set(track.type, track.id);
+  const ends = new Map<string, number>(Array.from(first.values(), id => [id, 0] as const));
+  const sources = new Set(project.clips.map(c => c.audioId));
+  for (const c of project.clips) {
+    const end = ends.get(c.trackId);
+    if (end !== undefined) ends.set(c.trackId, Math.max(end, c.start + c.duration));
+  }
+  for (const c of added) {
+    if (sources.has(c.audioId) || c.start !== ends.get(c.trackId) || c.start + c.duration <= c.start ||
+      c.offset !== 0 || c.duration !== c.sourceDuration || c.gain !== 1 || c.fadeIn !== 0 || c.fadeOut !== 0) return false;
+    sources.add(c.audioId);
+    ends.set(c.trackId, c.start + c.duration);
+  }
+  return true;
+}
+
 export async function placeTake(
   projectId: string, author: string, take: Take, visit: AbortSignal, retry = false,
 ) {
@@ -585,8 +607,9 @@ export async function placeTake(
     if (store.getState().server === pending) store.setState({ server: { ...pending, placement: { take, phase } } });
   }
   try {
+    const condition = server.appendTakes ? { editBase: server.etag } : { ifMatch: server.etag };
     const response = await accountRequest(`projects/${projectId}/takes/${take.audioId}/place`, 'POST', '{}',
-      signal, author, { projectId, ifMatch: server.etag });
+      signal, author, { projectId, ...condition });
     if (response.status === 401 || response.status === 403) return report('denied');
     if (response.status === 409 || response.status === 412) return report('changed');
     if (response.status === 400 || response.status === 404) return report('failed');
@@ -596,20 +619,22 @@ export async function placeTake(
     const saved = timeline(await response.json(), projectId);
     const current = store.getState();
     if (signal.aborted || current.server !== pending || current.project !== project ||
-      next.role !== server.role || next.revision !== server.revision + 1) return report('changed');
-    const clip = saved.clips.at(-1);
-    const start = project.clips.reduce((end, c) =>
-      c.trackId === track.id ? Math.max(end, c.start + c.duration) : end, 0);
-    // A replay returns the latest story. Don't apply a different revision
-    // as if this single append were the only change.
-    if (!clip || clip.audioId !== take.audioId || clip.trackId !== track.id || clip.start !== start ||
-      clip.offset !== 0 || clip.duration !== take.duration || clip.sourceDuration !== take.duration ||
-      clip.gain !== 1 || clip.fadeIn !== 0 || clip.fadeOut !== 0 ||
-      JSON.stringify(documentFor({ ...saved, clips: saved.clips.slice(0, -1) })) !==
-        JSON.stringify(documentFor(project))) return report('changed');
+      next.role !== server.role) return report('changed');
+    const added = saved.clips.slice(project.clips.length);
+    const mine = added.find(c => c.audioId === take.audioId);
+    // Only a lost reply can have later placements after this one. A
+    // legacy gateway still has to return a single exact append.
+    if (!mine || mine.trackId !== track.id || mine.duration !== take.duration ||
+      (!retry && mine !== added.at(-1)) || added.length !== next.revision - server.revision ||
+      !sameTimeline(project, { ...saved, clips: saved.clips.slice(0, project.clips.length) }) ||
+      !validAppends(project, added)) return report('changed');
+    if (server.appendTakes) {
+      if (response.headers.get('X-Story-Base') !== server.etag ||
+        response.headers.get('X-Story-Clip-Id') !== mine.id) return report('changed');
+    } else if (added.length !== 1) return report('changed');
     // Track identity scopes private drafts. Replacing the whole timeline
     // would discard words typed while the placement was in flight.
-    const clean = { ...project, clips: [...project.clips, clip] };
+    const clean = { ...project, clips: [...project.clips, ...added] };
     store.setState({ project: clean, server: { ...server, ...next, clean, placement: { take, phase: 'done' } } });
   } catch {
     report(signal.aborted ? 'changed' : 'retry');
