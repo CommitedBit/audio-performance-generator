@@ -103,6 +103,7 @@ def check_audio_sane(data: bytes, *, rms_floor: float = 1e-4) -> None:
     import numpy as np
 
     with wave.open(io.BytesIO(data), "rb") as wf:
+        channels = wf.getnchannels()
         frames = wf.readframes(wf.getnframes())
     if not frames:
         raise SilentOutputError("model returned zero audio frames")
@@ -117,10 +118,11 @@ def check_audio_sane(data: bytes, *, rms_floor: float = 1e-4) -> None:
             f"output is effectively silent (rms={rms:.2e} < {rms_floor:.0e}); "
             "check the model loaded on the right device and produced real audio"
         )
-    # A constant signal has energy but no information -- catches DC offset and
-    # a stuck decoder, which an RMS check alone would pass.
-    if float(np.std(arr)) < rms_floor:
-        raise SilentOutputError(f"output is a constant signal (std={float(np.std(arr)):.2e})")
+    # Interleaved DC offsets can look like motion. Check variation over time
+    # in each channel, using float64 so long constant clips stay constant.
+    peak_std = max(float(np.std(ch, dtype=np.float64)) for ch in arr.reshape(-1, channels).T)
+    if peak_std < rms_floor:
+        raise SilentOutputError(f"output is a constant signal (std={peak_std:.2e})")
 
 
 def wav_duration(data: bytes) -> float:
@@ -138,7 +140,7 @@ _MP3_KBPS = {
 }
 
 
-def mp3_duration(data: bytes) -> float:
+def mp3_duration(data: bytes, *, strict: bool = False) -> float:
     """Length of an MP3 (MPEG Layer III) stream, by walking its frame headers.
 
     Stdlib only: the usual library for this (mutagen) is GPL. Skips an ID3v2
@@ -156,11 +158,16 @@ def mp3_duration(data: bytes) -> float:
     frames = 0
     end = len(data) - 4
     while pos <= end:
+        if strict and len(data) - pos == 128 and data[pos:pos + 3] == b"TAG":
+            pos += 128  # trailing ID3v1 tag
+            break
         b1, b2 = data[pos + 1], data[pos + 2]
         version, layer = (b1 >> 3) & 0x3, (b1 >> 1) & 0x3
         kbps_index, rate_index = b2 >> 4, (b2 >> 2) & 0x3
         if (data[pos] != 0xFF or (b1 & 0xE0) != 0xE0 or version == 1 or layer != 1
                 or kbps_index in (0, 15) or rate_index == 3):
+            if strict:
+                raise ValueError("invalid MPEG Layer III frame")
             pos += 1                                          # not a frame header: resync
             continue
         rate = _MP3_RATES[version][rate_index]
@@ -170,6 +177,10 @@ def mp3_duration(data: bytes) -> float:
         seconds += samples / rate
         frames += 1
         pos += length
+    # A stored story needs complete frames. The generation estimate has
+    # historically counted even a final frame cut short after its header.
+    if strict and pos != len(data):
+        raise ValueError("incomplete MPEG Layer III frame")
     if not frames:
         raise ValueError("no MPEG Layer III frames found")
     return seconds

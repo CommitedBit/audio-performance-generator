@@ -1,5 +1,7 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get, set } from 'idb-keyval';
+import { resetAccountScope } from '../api/accountScope';
+import * as client from '../api/client';
 import { loadClipAudio, saveBlob } from './useIndexedAudio';
 
 // No IndexedDB outside a browser; the key it is given is what matters here.
@@ -79,12 +81,52 @@ describe('loadClipAudio', () => {
     expect(set).toHaveBeenCalledWith('k1', blob);
   });
 
+  it('does not start a server fetch if Stop came during the cache lookup', async () => {
+    const asked = server();
+    const controller = new AbortController();
+    vi.mocked(get).mockResolvedValueOnce(undefined);
+    const loading = loadClipAudio({ blobId: 'k1', audioId: 'a1' }, controller.signal);
+    controller.abort();
+
+    await expect(loading).rejects.toMatchObject({ name: 'AbortError' });
+    expect(asked).toEqual([]);
+  });
+
+  it('ignores a response that arrives after Stop instead of caching it', async () => {
+    const controller = new AbortController();
+    vi.mocked(get).mockResolvedValueOnce(undefined);
+    vi.stubGlobal('fetch', async () => {
+      controller.abort();
+      return new Response(new Blob(['stale']));
+    });
+
+    await expect(loadClipAudio({ blobId: 'k1', audioId: 'a1' }, controller.signal))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(set).not.toHaveBeenCalled();
+  });
+
   it('treats a cache that cannot be opened as an empty one', async () => {
     server();
     vi.mocked(get).mockRejectedValueOnce(new DOMException('no IndexedDB here', 'InvalidStateError'));
 
     const blob = await loadClipAudio({ blobId: 'k1', audioId: 'a1' });
     expect(await blob.text()).toBe('from-server');
+  });
+
+  it('returns the server audio when opening IndexedDB throws synchronously on read and write', async () => {
+    const asked = server();
+    const deny = () => {
+      throw new DOMException('IndexedDB access denied', 'SecurityError');
+    };
+    vi.mocked(get).mockImplementationOnce(deny);
+    vi.mocked(set).mockImplementationOnce(deny);
+
+    const blob = await loadClipAudio({ blobId: 'k1', audioId: 'a1' });
+
+    expect(await blob.text()).toBe('from-server');
+    expect(asked).toEqual(['/api/v1/audio/a1']);
+    expect(get).toHaveBeenCalledWith('k1');
+    expect(set).toHaveBeenCalledWith('k1', blob);
   });
 
   it('still returns the audio when caching it again fails', async () => {
@@ -109,5 +151,40 @@ describe('loadClipAudio', () => {
       name: 'ApiError',
       status: 404,
     });
+  });
+});
+
+describe('private cache operations at an account change', () => {
+  beforeEach(async () => {
+    const accounts = await import('../api/accounts');
+    vi.spyOn(accounts, 'currentSession', 'get')
+      .mockReturnValue({ id: 'a', name: 'Ada', kind: 'full', admin: false });
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('never returns an old generation key to the next account', async () => {
+    const result = saveBlob(new Blob(['private']), 'audio');
+    resetAccountScope();
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  it('does not begin a fetch with a new cookie after checking the cache', async () => {
+    const request = vi.spyOn(client, 'fetchAudioById').mockResolvedValue(new Blob());
+    const result = loadClipAudio({ blobId: 'old', audioId: 'audio' });
+    resetAccountScope();
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('drops a private blob delivered just as the account changes', async () => {
+    vi.spyOn(client, 'fetchAudioById').mockImplementationOnce(async () => {
+      resetAccountScope();
+      return new Blob(['private']);
+    });
+    await expect(loadClipAudio({ blobId: 'old', audioId: 'audio' }))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(set).not.toHaveBeenCalled();
   });
 });

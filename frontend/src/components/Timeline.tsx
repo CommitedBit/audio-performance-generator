@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError } from '../api/client';
 import useProjectStore, { orderedClips } from '../store/useProjectStore';
 import type { Clip, TrackType } from '../types/timeline';
+import { accountSignal, onAccessPaused, onAccountChange } from '../api/accountScope';
+import { currentSession } from '../api/accounts';
 import { loadClipAudio } from '../hooks/useIndexedAudio';
 import { AudioEngine, runPlayback } from '../engine/AudioEngine';
 import { type TrimSide, trimClip } from '../lib/trim';
@@ -14,11 +16,45 @@ const colors: Record<TrackType, string> = {
   music: '#10b981', // emerald-500
 };
 
+function clipLocation(clip: Clip): string {
+  const track = useProjectStore.getState().project.tracks.find(t => t.id === clip.trackId);
+  const where = `${track?.name ?? clip.trackId} at ${Number(clip.start.toFixed(3))}s`;
+  // The label can be an entire speech. Leave room for the recovery steps.
+  const label = Array.from(clip.label?.trim() ?? '');
+  if (!label.length) return where;
+  const title = label.length > 60 ? label.slice(0, 60).join('') + '…' : label.join('');
+  return `${where} “${title}”`;
+}
+
 // One engine, and so one AudioContext, for the page. Made per Timeline mount,
 // each visit to the editor opened another context and none was ever closed.
-const engine = new AudioEngine(loadClipAudio);
+const engine = new AudioEngine(async (clip, ...options) => {
+  try {
+    return await loadClipAudio(clip, ...options);
+  } catch (err) {
+    // Once the parallel loads reject, the player no longer knows which clip failed.
+    if (!(err instanceof Error) || err.name === 'AbortError') throw err;
+    const where = clipLocation(clip);
+    if (err instanceof ApiError) {
+      const reason = err.status === 404
+        ? 'Audio missing on the server. Restore the audio file and press Play again.'
+        : err.message;
+      throw new ApiError(err.status, `${where} — ${reason}`);
+    }
+    throw new Error(`${where} — ${err.message}`, { cause: err });
+  }
+});
+
+// Decoded audio can remain in the page's engine even after leaving the editor.
+function stopPrivateAudio() {
+  engine.stop();
+  engine.clearDecodedAudio();
+}
+onAccountChange(stopPrivateAudio);
+onAccessPaused(stopPrivateAudio);
 
 export default function Timeline() {
+  const readOnly = useProjectStore(s => s.server?.role === 'viewer');
   const project = useProjectStore(s => s.project);
   const rawClips = useProjectStore(s => s.project.clips);
   const clips = useMemo(() => orderedClips(rawClips), [rawClips]);
@@ -27,85 +63,109 @@ export default function Timeline() {
   const setPlaying = useProjectStore(s => s.setPlaying);
   const [error, setError] = useState<string | null>(null);
 
+  const activeEdit = useRef<AbortController | null>(null);
+  const [preview, setPreview] = useState<{ clip: Clip; patch: Partial<Clip> } | null>(null);
+
+  // A release after navigating away must never commit the abandoned edit.
+  useLayoutEffect(() => () => activeEdit.current?.abort(), []);
+
   // The engine outlives this component; leaving the editor stops what it plays.
-  useEffect(() => () => engine.stop(), []);
+  // Bind to the mount so a late cleanup or completion cannot stop the next account.
+  const [scope] = useState(() => currentSession === 'disabled' ? undefined : accountSignal());
+  const stop = useCallback(() => {
+    if (!scope?.aborted) engine.stop();
+  }, [scope]);
+  useEffect(() => stop, [stop]);
 
   const play = () => {
-    if (playing) return;
+    if (playing || scope?.aborted) return;
     setError(null);
+    // A previous decode cannot authorize another play after server revocation.
+    if (scope) engine.clearDecodedAudio();
     // Nothing is awaited before engine.play, so it runs inside this click
     // and can resume the AudioContext.
-    runPlayback(() => engine.play(clips), setPlaying).catch((err: unknown) => {
+    runPlayback(() => engine.play(clips), value => {
+      if (!scope?.aborted) setPlaying(value);
+    }).catch((err: unknown) => {
+      if (scope?.aborted) return;
       setError(err instanceof ApiError ? `${err.message} (HTTP ${err.status})` : String(err));
     });
   };
 
-  const handleMove = (
-    e: React.PointerEvent<HTMLDivElement>,
-    clipId: string,
-    startPx: number
-  ) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const target = e.currentTarget as HTMLElement;
-    let newLeft = startPx;
-    let raf = 0 as number | null;
-    const move = (ev: PointerEvent) => {
-      const delta = ev.clientX - startX;
-      newLeft = Math.max(0, startPx + delta);
-      if (!raf)
-        raf = requestAnimationFrame(() => {
-          target.style.left = `${newLeft}px`;
-          raf = 0;
-        });
-    };
-    const up = () => {
-      document.removeEventListener('pointermove', move);
-      document.removeEventListener('pointerup', up);
-      updateClip(clipId, { start: newLeft / PIXELS_PER_SEC });
-    };
-    document.addEventListener('pointermove', move);
-    document.addEventListener('pointerup', up);
-  };
-
-  const handleTrim = (e: React.PointerEvent<HTMLDivElement>, clip: Clip, side: TrimSide) => {
+  const beginEdit = (e: React.PointerEvent<HTMLDivElement>, target: Clip, side?: TrimSide) => {
     e.stopPropagation();
+    if (activeEdit.current || e.button !== 0 || !e.isPrimary) return;
     e.preventDefault();
-    const startX = e.clientX;
-    const el = e.currentTarget.parentElement as HTMLElement;
-    let patch: ReturnType<typeof trimClip> | null = null;
+    const before = useProjectStore.getState();
+    if (before.project !== project || readOnly) return;
+    // preventDefault also suppresses blur. Finish a typed setting now so
+    // the drag starts from its updated clip and cannot erase that change.
+    const input = document.activeElement;
+    if (input instanceof HTMLInputElement && input.closest('.clip-settings')) input.blur();
+    const { project: editing, server } = useProjectStore.getState();
+    const clip = editing.clips.find(c => c.id === target.id);
+    if (!clip || server !== before.server) return;
+    const { pointerId, clientX } = e;
+    const controller = new window.AbortController();
+    activeEdit.current = controller;
+    const options = { signal: controller.signal };
+    let moved = false;
+    const patchAt = (x: number) => {
+      const delta = (x - clientX) / PIXELS_PER_SEC;
+      return side ? trimClip(clip, side, delta) : { start: Math.max(0, clip.start + delta) };
+    };
+
+    // Keep the preview out of the project until the initiating pointer releases.
     const move = (ev: PointerEvent) => {
-      patch = trimClip(clip, side, (ev.clientX - startX) / PIXELS_PER_SEC);
-      // A left trim moves the clip's left edge, not just its width.
-      el.style.left = `${patch.start * PIXELS_PER_SEC}px`;
-      el.style.width = `${patch.duration * PIXELS_PER_SEC}px`;
+      if (ev.pointerId !== pointerId) return;
+      moved = true;
+      setPreview({ clip, patch: patchAt(ev.clientX) });
     };
-    const up = () => {
-      document.removeEventListener('pointermove', move);
-      document.removeEventListener('pointerup', up);
-      if (patch) updateClip(clip.id, patch);
+    const cancel = () => {
+      controller.abort();
+      activeEdit.current = null;
+      setPreview(null);
     };
-    document.addEventListener('pointermove', move);
-    document.addEventListener('pointerup', up);
+    const finish = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      cancel();
+      // A fresh open can reuse clip IDs. Even a zero-distance trim can
+      // introduce a rounding difference when subtracting the offset.
+      if (ev.type === 'pointerup' && moved && ev.clientX !== clientX &&
+          useProjectStore.getState().project === editing) {
+        updateClip(clip.id, patchAt(ev.clientX));
+      }
+    };
+
+    // A mouse release outside the window may be missed. Retire that edit
+    // before a new press with the same pointer id reaches a clip.
+    document.addEventListener('pointerdown', finish, { ...options, capture: true });
+    document.addEventListener('pointermove', move, options);
+    document.addEventListener('pointerup', finish, options);
+    document.addEventListener('pointercancel', finish, options);
+    document.addEventListener('lostpointercapture', finish, options);
+    window.addEventListener('blur', cancel, options);
+    window.addEventListener('pagehide', cancel, options);
   };
 
   return (
     <div className="panel">
       <div className="row">
         <button onClick={play} disabled={playing || clips.length === 0}>Play</button>
-        <button onClick={() => engine.stop()} disabled={!playing}>Stop</button>
+        <button onClick={stop} disabled={!playing}>Stop</button>
         <span className="muted small">
           {clips.length} clip{clips.length === 1 ? '' : 's'}
         </span>
       </div>
-      {error && <p className="error">{error}</p>}
-      <div className="timeline">
+      {error && <p className="error" role="alert" style={{ overflowWrap: 'anywhere' }}>{error}</p>}
+      <div className="timeline" data-readonly={readOnly}>
         {project.tracks.map(track => (
           <div key={track.id} className="track">
             <span className="track-label">{track.name}</span>
             {project.clips.filter(c => c.trackId === track.id).map(c => {
-              const left = c.start * PIXELS_PER_SEC;
-              const width = c.duration * PIXELS_PER_SEC;
+              const patch = preview?.clip === c ? preview.patch : undefined;
+              const left = (patch?.start ?? c.start) * PIXELS_PER_SEC;
+              const width = (patch?.duration ?? c.duration) * PIXELS_PER_SEC;
               return (
                 <div
                   key={c.id}
@@ -119,9 +179,10 @@ export default function Timeline() {
                     height: 48,
                     background: colors[track.type],
                   }}
-                  onPointerDown={e => handleMove(e, c.id, left)}
+                  onPointerDown={readOnly ? undefined : e => beginEdit(e, c)}
                 >
                   {c.label && <span className="clip-label">{c.label}</span>}
+                  {!readOnly && <>
                   <div
                     className="left-handle"
                     style={{
@@ -133,7 +194,7 @@ export default function Timeline() {
                       cursor: 'ew-resize',
                       background: '#fff',
                     }}
-                    onPointerDown={e => handleTrim(e, c, 'left')}
+                    onPointerDown={e => beginEdit(e, c, 'left')}
                   />
                   <div
                     className="right-handle"
@@ -146,8 +207,9 @@ export default function Timeline() {
                       cursor: 'ew-resize',
                       background: '#fff',
                     }}
-                    onPointerDown={e => handleTrim(e, c, 'right')}
+                    onPointerDown={e => beginEdit(e, c, 'right')}
                   />
+                  </>}
                 </div>
               );
             })}

@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { currentSession } from '../api/accounts';
 import {
   type CapabilityStatus,
   type HealthInfo,
@@ -23,53 +25,62 @@ const CAPABILITY_LABEL: Record<CapabilityStatus, string> = {
  * Server access, status, and voice-clone reference management.
  *
  * Model-provider credentials (ElevenLabs, HuggingFace) live in the server's
- * environment and never reach the browser. The one thing the browser holds is
- * this server's own access key, when the operator sets API_KEY.
+ * environment and never reach the browser.
  */
 export default function SettingsPage() {
-  const { models, loading, error, refresh } = useModels();
+  const { models, loading, error, refresh, account, expired } = useModels();
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [voices, setVoices] = useState<VoiceReference[]>([]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-  const [keyInput, setKeyInput] = useState(getApiKey());
-  const [keySaved, setKeySaved] = useState(getApiKey() !== '');
+  const legacy = currentSession === 'disabled';
+  const canUpload = legacy || (typeof currentSession === 'object' && currentSession.kind === 'full');
+  const [keyInput, setKeyInput] = useState(() => legacy ? getApiKey() : '');
+  const [keySaved, setKeySaved] = useState(keyInput !== '');
 
   useEffect(() => {
     const ac = new AbortController();
-    fetchHealth(ac.signal).then(setHealth).catch(() => setHealth(null));
+    const signal = AbortSignal.any([ac.signal, account]);
+    if (signal.aborted) return;
+    fetchHealth(signal)
+      .then(result => { if (!signal.aborted) setHealth(result); })
+      .catch(() => { if (!signal.aborted) setHealth(null); });
     return () => ac.abort();
-  }, [models]);
+  }, [models, account]);
 
-  const reloadVoices = () =>
-    listVoiceReferences()
-      .then(r => setVoices(r.voices))
-      .catch(() => setVoices([]));
+  const reloadVoices = useCallback(() => {
+    if (account.aborted) return;
+    return listVoiceReferences()
+      .then(result => { if (!account.aborted) setVoices(result.voices); })
+      .catch(() => { if (!account.aborted) setVoices([]); });
+  }, [account]);
 
   useEffect(() => {
     void reloadVoices();
-  }, []);
+  }, [reloadVoices]);
 
   const onUpload = async () => {
     const file = fileRef.current?.files?.[0];
-    if (!file) return;
+    if (account.aborted || !file) return;
     setBusy(true);
     setNotice(null);
     try {
       const rec = await uploadVoiceReference(file, file.name.replace(/\.[^.]+$/, ''));
+      if (account.aborted) return;
       setNotice(`Added reference "${rec.name}"`);
       if (fileRef.current) fileRef.current.value = '';
       await reloadVoices();
       refresh();
     } catch (err: unknown) {
-      setNotice(err instanceof Error ? err.message : String(err));
+      if (!account.aborted) setNotice(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (!account.aborted) setBusy(false);
     }
   };
 
   const saveKey = (value: string) => {
+    if (account.aborted) return;
     setApiKey(value);
     setKeyInput(value.trim());
     setKeySaved(value.trim() !== '');
@@ -80,35 +91,44 @@ export default function SettingsPage() {
   };
 
   const onDelete = async (id: string) => {
+    if (account.aborted) return;
     setBusy(true);
     try {
       await deleteVoiceReference(id);
       await reloadVoices();
       refresh();
     } finally {
-      setBusy(false);
+      if (!account.aborted) setBusy(false);
     }
   };
 
+  if (expired) return null;
   return (
     <div className="panel">
-      <h2>Access key</h2>
-      <p className="muted small">
-        Only needed when the server sets <code>API_KEY</code>. Stored in this browser and sent
-        with every request.
-      </p>
-      <div className="row">
-        <input
-          type="password"
-          value={keyInput}
-          onChange={e => setKeyInput(e.target.value)}
-          placeholder={keySaved ? '' : 'not set'}
-          autoComplete="off"
-          aria-label="API key"
-        />
-        <button onClick={() => saveKey(keyInput)}>Save</button>
-        {keySaved && <button onClick={() => saveKey('')}>Clear</button>}
-      </div>
+      {legacy ? (
+        <>
+          <Link to="/account">Account</Link>
+          <h2>Access key</h2>
+          <p className="muted small">
+            Only needed when the server sets <code>API_KEY</code>. Stored in this browser for
+            editor and server requests.
+          </p>
+          <div className="row">
+            <input
+              type="password"
+              value={keyInput}
+              onChange={e => setKeyInput(e.target.value)}
+              placeholder={keySaved ? '' : 'not set'}
+              autoComplete="off"
+              aria-label="API key"
+            />
+            <button onClick={() => saveKey(keyInput)}>Save</button>
+            {keySaved && <button onClick={() => saveKey('')}>Clear</button>}
+          </div>
+        </>
+      ) : (
+        <p>{currentSession === 'signed out' ? <Link to="/account">Sign in</Link> : 'Server access uses your account.'}</p>
+      )}
 
       <h2>Model server</h2>
 
@@ -191,27 +211,26 @@ export default function SettingsPage() {
       )}
 
       <h2>Voice references</h2>
-      <p className="muted small">
-        Uploaded samples are used for zero-shot voice cloning. Only clone a voice you have
-        permission to use.
-      </p>
-
-      <div className="row">
-        <input ref={fileRef} type="file" accept="audio/*" disabled={busy} />
-        <button onClick={onUpload} disabled={busy}>
-          Upload reference
-        </button>
-      </div>
-
+      {!legacy && <p className="muted">Full accounts can upload personal voice samples. Deletion is unavailable.</p>}
+      {canUpload && (
+        <>
+          <p className="muted small">
+            Uploaded samples are used for zero-shot voice cloning. Only clone a voice you have
+            permission to use.
+          </p>
+          <div className="row">
+            <input ref={fileRef} type="file" accept="audio/*" disabled={busy} />
+            <button onClick={onUpload} disabled={busy}>Upload reference</button>
+          </div>
+        </>
+      )}
       {notice && <p className="muted">{notice}</p>}
 
       <ul className="voices">
         {voices.map(v => (
           <li key={v.id}>
             {v.name} <span className="muted small">({Math.round(v.bytes / 1024)} KB)</span>
-            <button onClick={() => onDelete(v.id)} disabled={busy}>
-              remove
-            </button>
+            {legacy && <button onClick={() => onDelete(v.id)} disabled={busy}>remove</button>}
           </li>
         ))}
         {voices.length === 0 && <li className="muted">none yet</li>}

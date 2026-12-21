@@ -281,6 +281,27 @@ describe('play', () => {
     engine.stop();
   });
 
+  it('keeps the longer clip playing when the short source fires ended twice', async () => {
+    const engine = new AudioEngine(tenSeconds);
+    const clips = [clip({ duration: 1 }), clip({ id: 'c2', blobId: 'b2', duration: 5 })];
+    let settled = false;
+    const done = engine.play(clips).then(() => (settled = true));
+    await settle();
+    const [short, long] = ctx().sources;
+
+    short.finish();
+    await settle();
+    // Chromium can deliver a second ended event that the fake's finish() filters out.
+    short.onended?.();
+    await settle();
+    expect(long.stopped).toBe(false);
+    expect(settled).toBe(false);
+
+    long.finish();
+    await done;
+    expect(settled).toBe(true);
+  });
+
   // The playing flag follows this promise, so it must not settle while
   // anything is still sounding.
   it('settles only when the last clip has ended', async () => {
@@ -328,6 +349,112 @@ describe('stop', () => {
     release();
     await settle();
     expect(ctx().sources).toHaveLength(0);
+  });
+
+  // The old request may never settle. Replay must start before it does,
+  // and a late result must neither replace nor evict the new buffer.
+  it.each(['resolves', 'rejects'])('replays a stalled source even if the old load later %s', async outcome => {
+    let finishOld!: () => void;
+    const stalled = new Promise<Blob>((resolve, reject) => {
+      finishOld = outcome === 'resolves' ? () => resolve(new Blob(['3'])) : () => reject(new Error('offline'));
+    });
+    const load = vi.fn(async () => new Blob(['10'])).mockReturnValueOnce(stalled);
+    const engine = new AudioEngine(load);
+    const first = engine.play([clip()]);
+    await settle();
+    engine.stop();
+    const replay = engine.play([clip(), clip({ id: 'c2', start: 3 })]);
+    await first;
+    await settle();
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(ctx().sources).toHaveLength(2);
+    const decoded = ctx().sources[0].buffer;
+    expect(decoded).toEqual({ duration: 10 });
+    expect(ctx().sources[1].buffer).toBe(decoded);
+
+    finishOld();
+    await settle();
+    expect(ctx().sources.map(s => s.stopped)).toEqual([false, false]);
+    finishAll();
+    await replay;
+
+    const again = engine.play([clip()]);
+    await settle();
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(ctx().sources[2].buffer).toBe(decoded);
+    finishAll();
+    await again;
+  });
+
+  it('a stalled decode finishing after replay cannot replace the new buffer', async () => {
+    let finishOld!: () => void;
+    const stalled = new Promise<{ duration: number }>(resolve => {
+      finishOld = () => resolve({ duration: 3 });
+    });
+    const decode = vi.spyOn(FakeContext.prototype, 'decodeAudioData').mockReturnValueOnce(stalled);
+    try {
+      const engine = new AudioEngine(tenSeconds);
+      const first = engine.play([clip()]);
+      await settle();
+      expect(decode).toHaveBeenCalledOnce();
+      engine.stop();
+      await first;
+
+      const replay = engine.play([clip()]);
+      await settle();
+      expect(ctx().sources).toHaveLength(1);
+      const decoded = ctx().sources[0].buffer;
+      expect(decoded).toEqual({ duration: 10 });
+      finishAll();
+      await replay;
+
+      finishOld();
+      await settle();
+      const again = engine.play([clip()]);
+      await settle();
+      expect(decode).toHaveBeenCalledTimes(2);
+      expect(ctx().sources).toHaveLength(2);
+      expect(ctx().sources[1].buffer).toBe(decoded);
+      finishAll();
+      await again;
+    } finally {
+      decode.mockRestore();
+    }
+  });
+
+  it('keeps already decoded clips when Stop abandons a different load', async () => {
+    const load = vi.fn((c: Clip) => c.blobId === 'slow' ? new Promise<Blob>(() => {}) : tenSeconds());
+    const engine = new AudioEngine(load);
+    const first = engine.play([clip(), clip({ id: 'c2', blobId: 'slow' })]);
+    await settle();
+    engine.stop();
+    await first;
+
+    const replay = engine.play([clip()]);
+    await settle();
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(ctx().sources).toHaveLength(1);
+    finishAll();
+    await replay;
+  });
+
+  it('never schedules after Stop, even when the buffers just became ready', async () => {
+    const engine = new AudioEngine(tenSeconds);
+    const warm = engine.play([clip()]);
+    await settle();
+    finishAll();
+    await warm;
+
+    // Exercise each boundary between a cache hit, Promise.all, the race
+    // and scheduling. Stop can arrive after the buffers won the race.
+    for (let delay = 0; delay <= 6; delay++) {
+      const done = engine.play([clip()]);
+      for (let i = 0; i < delay; i++) await Promise.resolve();
+      const count = ctx().sources.length;
+      engine.stop();
+      await done;
+      expect(ctx().sources).toHaveLength(count);
+    }
   });
 
   it('is what a second play() does to the first, and the second still plays', async () => {

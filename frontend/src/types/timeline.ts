@@ -20,6 +20,8 @@ export interface Clip {
    * the audio is fetched back from.
    */
   audioId?: string;
+  /** Playback scope of a server recording. Omitted from the saved document. */
+  projectId?: string;
   /** What the clip shows on the timeline: the prompt it was generated from. */
   label?: string;
   start: number;

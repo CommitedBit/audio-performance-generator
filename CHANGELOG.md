@@ -8,7 +8,78 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 
 ## [Unreleased]
 
+### Added
+- Owners and Editors can adjust clip gain and fades. The editor saves
+  completed moves, trims and level changes automatically. Failed saves
+  stay visible. Retry checks for a lost reply before writing again.
+  Cancelled drags leave the timeline unchanged.
+- Signed-in users can find owned, shared and downloaded stories in
+  Projects, search and sort them, and open the current timeline. Full
+  accounts can create private stories. Owners can rename them. Viewers
+  have playback controls only. The download installer is pending.
+- The account gateway keeps earlier story revisions and their recording
+  references on every full save and saved track rename. Removing a clip
+  ends access through that timeline when its last use ends. Other stories
+  and earlier revisions keep the recording. Upgrade the catalog to nine
+  before editing saved stories.
+- The account gateway can create, reopen and update a complete story.
+  Track order, trims, gain and fades survive restart. Saves verify recording
+  access and duration and reject stale revisions.
+- An offline import command previews a private copy of legacy recordings
+  and voice samples and registers it to one full account. Reviewing and
+  applying the same inventory twice preserves the original IDs and
+  creates no shares or duplicate entries.
+- In account mode the gateway and model services restrict recordings,
+  voice libraries, job lists and cancellation to the signed-in account
+  and current project permissions. The editor uses the session instead
+  of asking for a service key. All services require catalog v6.
+- Project Owners can grant each Editor mix approval, offline access and,
+  for full accounts, independent copying. Sample owners can approve a
+  cloned voice for one Editor and story. Each permission can be revoked
+  separately. Removing or demoting an Editor ends all grants on that story.
+- Project Owners can change roles and remove members. Owners and Editors
+  can rename shared tracks, Viewers can read them and Listeners only see
+  the approved mix status. Removing access also cancels older invitations
+  for the same login and story.
+- Administrators can invite full accounts. Full accounts can create private
+  project records and invite guests to individual stories. Each invitation
+  works once, and existing accounts can join multiple projects.
+- Optional gateway accounts with installer-only first administrator setup,
+  sign-in, account switching, sign-out and expiring browser sessions.
+  Account changes close unsaved timelines and prompts across the browser's
+  open tabs. Late generation results cannot repopulate a closed timeline.
+- An opt-in SQLite catalog gives accounts, devices, projects and media
+  stable IDs. Rolling back the schema preserves its records and leaves
+  existing audio and voice files untouched.
+
 ### Fixed
+- Gateways mounted under an ASGI prefix now handle invitations, projects
+  and voice permissions after sign-in. Mounted gateway and model service
+  health probes work when a service key is configured.
+- Switching accounts, signing out or detecting session expiry stops playback
+  and clears the previous account's editor, decoded audio and voice lists.
+  Returning tabs check the current session before showing private content.
+- Cancelling queued speech now returns the cancelled job and its finish time
+  to the waiting speech request instead of interrupting that request.
+- Reject generated WAVs with a different constant level in each channel.
+  A stereo clip can still carry sound on just one side.
+- Cancel interrupted timeline moves and trims without changing the clip.
+  A second pointer can no longer finish another pointer’s edit.
+- Stop cancels outstanding playback requests. Play can retry a stalled
+  clip immediately, and a late load cannot restart or replace the audio.
+- Smoke runs keep completed cases when a later step fails. An unavailable
+  final model inventory fails the run, and log collection errors leave the
+  original failure visible.
+- Smoke checks reject malformed, truncated and constant WAV output. They
+  measure every channel and compare duration and signal levels before rounding.
+- Let longer clips finish when a shorter overlapping clip sends more
+  than one end event.
+- Playback now uses the server's copy of a clip even when the browser
+  denies access to IndexedDB before a cache write can start.
+- Playback errors identify the clip, track and start time when audio
+  cannot load. A missing server file now includes instructions to retry.
+- Leaving the editor stops a pending audio download. A late download,
+  cache write or decode can no longer add a clip after you return.
 - A trimmed clip could start with one sample at full volume, even when
   muted. Playback now starts at the clip's intended level, including
   silence at the start of a fade-in.

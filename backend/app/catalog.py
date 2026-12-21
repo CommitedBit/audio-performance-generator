@@ -1,0 +1,232 @@
+"""Explicit, reversible SQLite schema for server projects.
+
+The catalog is a separate file. Migrations never inventory media or choose an
+owner. Rollback preserves project data and revokes credentials or grants it can no longer enforce.
+"""
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+_APPLICATION_ID = 0x53544331  # STC1 identifies this sidecar, independent of schema version.
+_TABLES = {
+    "accounts": """id TEXT PRIMARY KEY NOT NULL,
+        name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+        kind TEXT NOT NULL CHECK (kind IN ('full', 'guest'))""",
+    "devices": """id TEXT PRIMARY KEY NOT NULL,
+        account_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id)""",
+    "projects": """id TEXT PRIMARY KEY NOT NULL,
+        owner_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        title TEXT NOT NULL CHECK (length(trim(title)) > 0)""",
+    "media": """id TEXT PRIMARY KEY NOT NULL,
+        owner_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        kind TEXT NOT NULL CHECK (kind IN ('audio', 'voice')),
+        source_id TEXT NOT NULL CHECK (instr(source_id, char(0)) = 0
+            AND length(source_id) BETWEEN 1 AND 64
+            AND source_id NOT GLOB '*[^A-Za-z0-9_-]*'),
+        UNIQUE (kind, source_id)""",
+}
+_AUTH = {
+    "credentials": """account_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}accounts"(id),
+        login TEXT UNIQUE NOT NULL COLLATE NOCASE,
+        salt BLOB NOT NULL,
+        verifier BLOB NOT NULL,
+        admin INTEGER NOT NULL DEFAULT 0 CHECK (admin IN (0, 1))""",
+    "sessions": """digest BLOB PRIMARY KEY NOT NULL,
+        account_id TEXT NOT NULL REFERENCES "{auth}credentials"(account_id),
+        expires_at INTEGER NOT NULL""",
+}
+_SHARING = {
+    "memberships": """project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id),
+        account_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        role TEXT NOT NULL CHECK (role IN ('editor', 'viewer', 'listener')),
+        PRIMARY KEY (project_id, account_id)""",
+    "invitations": """digest BLOB PRIMARY KEY NOT NULL,
+        issuer_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        login TEXT NOT NULL COLLATE NOCASE,
+        project_id TEXT REFERENCES "{prefix}projects"(id),
+        role TEXT,
+        expires_at INTEGER NOT NULL,
+        CHECK ((project_id IS NULL AND role IS NULL) OR
+            (project_id IS NOT NULL AND role IS NOT NULL AND role IN ('editor', 'viewer', 'listener')))""",
+}
+_TRACKS = {
+    "track_names": """project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id),
+        track_id TEXT NOT NULL CHECK (track_id IN ('track-voice', 'track-sfx', 'track-music')),
+        name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 80 AND instr(name, char(0)) = 0),
+        PRIMARY KEY (project_id, track_id)""",
+}
+_GRANTS = {
+    "editor_grants": """project_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        permission TEXT NOT NULL CHECK (permission IN ('approveMix', 'offline', 'copy')),
+        grantor_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        PRIMARY KEY (project_id, account_id, permission),
+        FOREIGN KEY (project_id, account_id) REFERENCES "{sharing}memberships"(project_id, account_id)
+            ON DELETE CASCADE""",
+    "voice_grants": """project_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        voice_id TEXT NOT NULL REFERENCES "{prefix}media"(id) ON DELETE CASCADE,
+        grantor_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        PRIMARY KEY (project_id, account_id, voice_id),
+        FOREIGN KEY (project_id, account_id) REFERENCES "{sharing}memberships"(project_id, account_id)
+            ON DELETE CASCADE""",
+}
+_MEDIA = {
+    "private_takes": """media_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}media"(id),
+        project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id)""",
+    "project_audio": """project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id),
+        media_id TEXT NOT NULL REFERENCES "{prefix}media"(id),
+        PRIMARY KEY (project_id, media_id)""",
+    "media_relays": """digest BLOB PRIMARY KEY NOT NULL,
+        method TEXT NOT NULL, route TEXT NOT NULL, expires_at INTEGER NOT NULL,
+        session_digest BLOB REFERENCES "{auth}sessions"(digest) ON DELETE CASCADE,
+        project_id TEXT REFERENCES "{prefix}projects"(id),
+        CHECK (session_digest IS NOT NULL OR
+            (method = 'GET' AND route = '/v1/models' AND project_id IS NULL))""",
+}
+_IMPORT = {
+    "legacy_import": """singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        owner_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        manifest TEXT NOT NULL CHECK (length(manifest) = 64),
+        mapping TEXT NOT NULL CHECK (length(mapping) = 64)""",
+}
+_DOCUMENTS = {
+    "story_documents": """project_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}projects"(id),
+        revision INTEGER NOT NULL CHECK (revision > 0),
+        body BLOB NOT NULL CHECK (typeof(body) = 'blob' AND length(body) BETWEEN 1 AND 1048576)""",
+}
+_HISTORY = {
+    "story_versions": """project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id),
+        revision INTEGER NOT NULL CHECK (revision > 0),
+        body BLOB NOT NULL CHECK (typeof(body) = 'blob' AND length(body) BETWEEN 1 AND 1048576),
+        superseded_at INTEGER NOT NULL,
+        PRIMARY KEY (project_id, revision)""",
+    "version_audio": """project_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        media_id TEXT NOT NULL REFERENCES "{prefix}media"(id),
+        PRIMARY KEY (project_id, revision, media_id),
+        FOREIGN KEY (project_id, revision) REFERENCES "{history}story_versions"(project_id, revision)""",
+}
+# Existing projects have no trustworthy edit time. Leave them undated until their next change.
+_ACTIVITY = {
+    "project_activity": """project_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}projects"(id),
+        updated_at INTEGER NOT NULL CHECK (typeof(updated_at) = 'integer' AND updated_at >= 0)""",
+}
+_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY, _ACTIVITY)
+
+
+class CatalogError(RuntimeError):
+    """The selected database cannot safely be opened as a project catalog."""
+
+
+def _prefix(group: int, version: int) -> str:
+    return "" if group <= version else f"_saved_v{group}_"
+
+
+def history_prefix(db: sqlite3.Connection) -> str | None:
+    """Parked versions still protect their recordings. Older installations may have none."""
+    prefix = _prefix(9, db.execute("PRAGMA user_version").fetchone()[0])
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (prefix + "story_versions",)).fetchone():
+        return prefix
+    return None
+
+
+def _schema(version: int, installed: int) -> dict[str, str]:
+    # SQLite rewrites quoted foreign keys on rename. Include parked groups
+    # and their references in the same exact schema check as live tables.
+    tables = {}
+    for i, group in enumerate(_GROUPS[:installed], 1):
+        for name, definition in group.items():
+            table = _prefix(i, version) + name
+            columns = definition.format(
+                prefix=_prefix(1, version), auth=_prefix(2, version), sharing=_prefix(3, version),
+                history=_prefix(9, version),
+            )
+            tables[table] = f'CREATE TABLE "{table}" ({columns})'
+    return tables
+
+
+def _state(db: sqlite3.Connection) -> tuple[int, int]:
+    """Return the active version and the highest installed (possibly parked) group."""
+    app = db.execute("PRAGMA application_id").fetchone()[0]
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    objects = dict(db.execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
+    if not app and not version and not objects:
+        return 0, 0
+    if app != _APPLICATION_ID or not 0 <= version <= len(_GROUPS):
+        raise CatalogError("Unrecognized catalog or unsupported version")
+    installed = version
+    for i, group in enumerate(_GROUPS, 1):
+        if i > version and _prefix(i, version) + next(iter(group)) in objects:
+            installed = i
+    if not installed or objects != _schema(version, installed):
+        raise CatalogError("Catalog schema mismatch")
+    return version, installed
+
+
+def _rename(db: sqlite3.Connection, tables: dict[str, str], old: str, new: str) -> None:
+    for name in tables:
+        db.execute(f'ALTER TABLE "{old}{name}" RENAME TO "{new}{name}"')
+
+
+def migrate(path: Path, target: int = len(_GROUPS)) -> None:
+    """Install or park the catalog, including saved stories and their recording references."""
+    if type(target) is not int or not 0 <= target <= len(_GROUPS):
+        raise ValueError("Unsupported catalog version")
+    if target == 0 and not Path(path).exists():
+        return
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA foreign_keys = ON")
+        # DDL does not start a transaction implicitly. Take the write lock
+        # before checking the version so two installers cannot race.
+        db.execute("BEGIN IMMEDIATE")
+        current, installed = _state(db)
+        if db.execute("PRAGMA foreign_key_check").fetchone():
+            raise CatalogError("Catalog contains an unknown owner")
+        if current == target:
+            return
+        if not installed:
+            db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
+        for i in range(current, target, -1):
+            if i == 6:
+                db.execute("DELETE FROM media_relays")
+            # Older versions can change a role without invalidating its grants.
+            # Reapplying the schema must never revive that earlier consent.
+            if i == 5:
+                db.execute("DELETE FROM editor_grants")
+                db.execute("DELETE FROM voice_grants")
+            # Bearer credentials must never spring back to life on upgrade.
+            if i == 3:
+                db.execute("DELETE FROM invitations")
+            if i == 2:
+                db.execute("DELETE FROM sessions")
+            _rename(db, _GROUPS[i - 1], "", _prefix(i, target))
+        for i in range(current + 1, target + 1):
+            group = _GROUPS[i - 1]
+            if i <= installed:
+                _rename(db, group, _prefix(i, current), "")
+            else:
+                schema = _schema(i, i)
+                for name in group:
+                    db.execute(schema[name])
+        db.execute(f"PRAGMA user_version = {target}")
+        if _state(db) != (target, max(installed, target)) or db.execute("PRAGMA foreign_key_check").fetchone():
+            raise CatalogError("Incomplete catalog migration")
+
+
+@contextmanager
+def connect(path: Path) -> Iterator[sqlite3.Connection]:
+    """Open only an active catalog. Commit together or roll back on error."""
+    uri = Path(path).resolve().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        # Reserve the writer before reading the schema. Two deferred readers
+        # cannot both upgrade their locks when the same import is retried.
+        db.execute("BEGIN IMMEDIATE")
+        if not _state(db)[0]:
+            raise CatalogError("Project catalog is inactive")
+        yield db

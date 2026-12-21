@@ -74,15 +74,19 @@ request goes through `docker compose exec`. The steps:
    - **first:** downloads the weights, so allow up to an hour on a fresh volume
    - **warm:** the models are already loaded
    - **cold:** after restarting the model services, the weights load from disk
-4. **Check every clip.** Each must come from the right model, be the right
-   length, and not be silent. The script also records each model's time and
-   peak VRAM.
+4. **Check every clip.** The script checks the model, duration and complete
+   16-bit PCM WAV frames. It measures RMS across all samples and requires
+   variation in at least one channel. A failed check keeps the downloaded
+   clip for inspection. The script also records each model's time and peak VRAM.
 
 Everything lands in `smoke-results/<timestamp>/` (or the new directory
 `--out DIR` names): the clips, `report.txt`, and
 `results.json`, which holds the timings and VRAM peaks used for model sizing.
-On failure the compose logs are saved there too. Listen to the clips:
-automated checks can tell sound from silence, but not good from bad.
+The script updates `results.json` after each completed case, so an interrupted
+run can leave partial results. Check the exit status and `report.txt` before
+using them. An unavailable final model inventory fails the run. After a
+failure on a started stack, the script also tries to save the compose logs.
+Listen to the clips to judge their quality.
 
 `--quick` skips the restart round. `--dev` runs the same flow against the local
 placeholder stack, to test the script itself.
@@ -252,9 +256,9 @@ The API ships **unauthenticated and bound to loopback**. Both matter:
 - Compose publishes on `127.0.0.1` by default. Docker's published ports
   **bypass ufw**, so `0.0.0.0` would expose the GPU to your whole LAN.
 - Set `API_KEY` before exposing it anywhere, then enter the same value in the
-  UI on the **Server** page. The browser stores it and sends it with every
-  request, and the gateway enforces it; `/health` stays open so container
-  probes keep working.
+  UI on the **Server** page. The editor uses it for model and media
+  requests. Account and project endpoints use their own credentials.
+  Health probes stay open.
 - nginx deliberately does **not** attach the key for you. A proxy that
   injects the key authenticates every anonymous caller along with you, so
   `API_KEY` would protect nothing on an exposed port.
@@ -273,9 +277,10 @@ read or upload voice-clone reference samples.
 
 Several failure modes here produce a clean exit code and unusable audio: an
 amplitude-collapsed decode, a deprecated TensorRT engine, a model on the wrong
-device. Every generated clip is checked for an RMS floor and for being a
-constant signal, and the job **fails** rather than storing silence and
-reporting success.
+device. The service checks each generated WAV for a minimum overall RMS
+level and variation over time in at least one channel. If both stereo
+channels are stuck at different constant levels, the job **fails** before
+the service stores the clip.
 
 The same rule applies to the stack as a whole:
 
@@ -347,8 +352,10 @@ with no server-side state and survives a gateway restart. Audio needs no
 routing — every service shares one data volume and the gateway reads it
 directly.
 
-A queued job can be cancelled; a running one cannot. Once work is inside torch
-it is uninterruptible, so `DELETE` returns `409` rather than pretending.
+`DELETE` returns the cancelled job with `200` while it is still queued. If a
+speech request is waiting for that job, it receives `202` with the same
+terminal `cancelled` status, a finish time and no audio. Stop polling there.
+Running or finished jobs return `409` on cancellation.
 
 ## Developing against the remote box
 
@@ -416,6 +423,473 @@ replacement's weights terms, and note that at least one model in this space
 (Breeze TTS 2) restricts the **generated audio**, not just the weights.
 
 Voice cloning: only clone a voice you have permission to use.
+
+## Project catalog
+
+The backend has an opt-in SQLite catalog for account, device, project and
+media identities. The running services do not initialize it or import existing
+files. The gateway can save a full timeline through the projects API.
+
+For a disposable rehearsal, run this from `backend/` in the development environment.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from app import catalog, records
+
+with TemporaryDirectory() as folder:
+    path = Path(folder) / "catalog.db"
+    catalog.migrate(path)
+    with catalog.connect(path) as db:
+        owner = records.create_account(db, "Example")
+        story = records.create_project(db, owner, "Harbor")
+    catalog.migrate(path, target=0)
+    catalog.migrate(path)
+    with catalog.connect(path) as db:
+        assert db.execute("SELECT id FROM projects").fetchone()["id"] == story
+```
+
+Use a dedicated database on local storage. Keep writer transactions short.
+The schema and its version change together. Version two adds credentials
+and sessions. Version three adds invitations and project memberships.
+Version four adds shared track names. Version five adds individual Editor
+permissions. Version six adds private takes, project audio references and
+one-use worker tickets. Version seven adds a private import receipt.
+Version eight adds the current story document and revision. Version nine
+keeps superseded documents and references to their recordings. Stop all
+writers, preserve a private copy of the catalog and media, and run
+`catalog.migrate(path)` before enabling story edits. An upgrade preserves
+the current document. It cannot recover older edits discarded before the
+upgrade.
+
+Version ten adds project edit dates and enables the Projects library.
+Upgrade all account services together. Existing stories show an unknown
+edit date until their next change. Downgrading to nine parks the edit
+dates and disables the library and its title-change command. The current
+code still records edits to a parked activity table.
+
+Downgrading to eight parks the history. The current gateway can still
+open documents but refuses full saves and track renames on saved stories
+until version nine is active again. Downgrading to seven also parks
+the current document and disables full opens. Existing audio links and
+membership rules remain active at seven and eight.
+A downgrade to five parks the audio references,
+discards tickets and disables account media requests until re-upgrade.
+**Downgrading below five revokes all individual grants.**
+Earlier versions cannot keep grants synchronized with role changes.
+Reissue grants explicitly after upgrading again. Downgrading to three parks those
+names and disables project detail and role changes.
+Downgrading to two cancels outstanding invitations and parks memberships.
+Downgrading to one also revokes sessions and parks credentials.
+Version zero also parks the core records and disables catalog access.
+Reapply with the current migration code to restore the records. Older
+binaries may reject a catalog containing parked tables. Keep the database
+private even while rolled back.
+Rollback preserves new records and cannot recover a lost database.
+
+### Import a private copy of earlier recordings and voice samples
+
+This is a one-time local operation before the first media write in account
+mode. A catalog can already contain accounts and projects. The recipient
+must be an enrolled full account. No administrator, project member or
+Editor receives access by default. Sample sharing still requires the
+sample owner's permission for that Editor and project.
+
+1. Confirm the designated login. Stop the gateway, workers and any other
+   writers. Preserve the original media, the prior application and its
+   configuration. Make a consistent offline backup of the catalog including
+   any SQLite state, or use SQLite's backup API. Work on separate copies.
+2. In a private location on the server, make an independent copy of just
+   the legacy `audio/` and `voices/` directories with their JSON sidecars.
+   Keep both directories even if one is empty. Do not use hard links,
+   symlinks, extra files or a directory served by an old installation.
+   Keep the copied database outside this directory.
+3. From `backend/` set absolute, resolved local paths. Substitute the copied
+   catalog, copied media and actual login. With this version of the code,
+   migrate the copied catalog to version seven before previewing.
+
+   ```sh
+   export STORY_CATALOG=/private/story/copy.db
+   export DATA_DIR=/private/story/copied-media
+   python -c 'import os; from pathlib import Path; from app import catalog; p = Path(os.environ["STORY_CATALOG"]).resolve(strict=True); catalog.migrate(p)'
+   python -m app.import_media --owner alice
+   ```
+
+4. Keep the JSON report private. Compare the account ID, counts, source
+   IDs, byte sizes and SHA-256 hashes of both payloads and sidecars against
+   the originals. A blocked run exits 1 and registers nothing. The report
+   includes issues and any valid items it could inventory. Recover missing
+   or unreadable files on a fresh copy and preview again. Never drop an
+   entry just to finish the import. The scan checks file integrity and
+   metadata, not decodability. Check playback separately.
+5. For a reviewed `ready` report, replace `DIGEST` with its `manifest` value.
+   Run `python -m app.import_media --owner alice --apply DIGEST`. This
+   verifies the owner and bytes again, registers the files in place and
+   records the mapping in one transaction. Check for `imported` and a
+   catalog ID for each item. Repeating the command immediately should
+   return `unchanged` and identical IDs. Changes to the files, mappings,
+   attachments or sample grants block replay. There is no incremental
+   import. Leave writers stopped throughout verification.
+6. Use the copied volume and matching catalog together on all services
+   in account mode. Check the recipient's voice list and recording playback,
+   then verify an unrelated account has neither. Keep the report to map
+   each old source ID to its new catalog ID. A recording browser is pending.
+
+To roll back **before accepting new writes**, stop all services and switch
+to a separate restore of the prior catalog, application, configuration and
+matching prior media. Keep the attempted import isolated. Never give a
+legacy service the private volume. Downgrading to six parks the import
+receipt and leaves the media registrations in place. After new writes,
+reconcile them before restoring an earlier snapshot.
+
+### Optional gateway sign-in
+
+Use a private test installation with a fresh HTTPS origin, a dedicated
+media volume and separate browser profiles. Earlier installations can
+have publicly cached recordings or a saved service key. Signing out cannot
+recall downloaded material. Close other open tabs before handing a shared
+device to someone else.
+
+1. Choose a new catalog in a private, writable directory on local storage.
+   Set `STORY_CATALOG` to the absolute file path. From `backend/` run
+   `python -m app.setup_admin alice` in the development environment.
+   Supply a password of 15–128 characters at the hidden prompts. Login
+   names are case-insensitive and use 1–64 ASCII letters, digits, dots,
+   underscores or hyphens. Setup refuses an existing account and never
+   promotes one. There is no HTTP setup endpoint.
+2. Give the gateway **and every worker** the same local catalog, the same
+   media directories and identical settings. Set `STORY_ORIGIN` to the exact
+   public HTTPS origin, including a non-default port if applicable and no
+   trailing slash. Serve the editor and `/api/` on that origin. Preserve
+   Origin and cookie headers through the proxy. Keep workers on a private
+   network. The default Compose files leave accounts off.
+3. Open **Account**. Sign in, check the session or sign out.
+   Switching accounts invalidates the previous browser session on the server.
+   Other devices keep their own sessions. A successful switch or sign-out
+   closes unsaved timelines and prompts in tabs that share the session.
+   This editor has no durable draft recovery yet.
+
+The bundled nginx proxy strips `/api` before forwarding requests. If you
+mount the gateway under `/api` in an ASGI application, let the server set
+the mount prefix in `root_path`. Invitations, projects and voice permissions
+use the same route inside the mount. Check `/api/health` for liveness and
+`/api/health/ready` for gateway readiness. Neither probe needs an account
+or a service key. Readiness can return 503 while the gateway is alive.
+
+The gateway serves `GET`, `POST` and `DELETE` at `/v1/session`. The browser
+uses a Secure, HttpOnly, SameSite=Strict cookie. Sessions expire after
+12 hours, including when the browser stays open. The gateway stores token
+digests and salted PBKDF2 password verifiers. Keep TLS termination and
+request throttling at a trusted boundary. This change adds no login rate
+limiter or password recovery flow.
+
+### What happens in other tabs
+
+Account tabs send a change notice through BroadcastChannel or a temporary
+storage marker. The notice carries no identity or story content. Each tab
+checks the cookie with the server. When the account changes, the editor
+stops playback, clears decoded audio and reloads the available models and
+voice list. A delayed response cannot add a clip to the next session, even
+when the same writer signs back in.
+
+The editor hides private content during focus and page restoration checks.
+If the check fails, choose **Retry**. The same writer can resume the
+in-memory work after a successful check. A rejected login leaves the
+previous account in place. A denied recording request leaves the current
+timeline available for a retry. Session expiry closes it.
+
+If both notification mechanisms are blocked, another open window may
+continue showing its previous contents until it checks again. Visible
+tabs check on focus and every minute. Background timers can be delayed.
+Use separate browser profiles on a shared device.
+
+### Invitations and private project records
+
+For a v2 through v7 test catalog, first stop all services and keep a private
+copy of the database. From `backend/` with the same `STORY_CATALOG` set,
+upgrade using the current migration code. Fresh administrator setup already
+installs the current schema.
+
+```sh
+python - <<'PYTHON'
+import os
+from pathlib import Path
+from app import catalog
+
+path = Path(os.environ["STORY_CATALOG"])
+if not path.is_absolute() or not path.is_file():
+    raise SystemExit("Choose an existing catalog by absolute path.")
+catalog.migrate(path)
+PYTHON
+```
+
+Restart all services. Open **Account → Invitations** on the same
+HTTPS origin. The page lists project titles and your role. Select a title
+to check your current access. Track names here belong to the server project.
+The separate editor still runs in memory. These controls do not yet save
+clips or restrict legacy recording and generation routes.
+
+- An administrator can invite a login to a full account. Anyone with a
+  full account can create a private project and becomes its Owner.
+- An Owner can invite a login to a single project as an Editor, Viewer
+  or Listener. A new project-only account starts as a guest. Guests can
+  join additional projects by invitation. They cannot create a project.
+- Copy the code while it is visible and share it privately with the intended
+  person. The app sends no email. Each code works once for the specified
+  login within seven days. Keep the code secret. For a new login, the
+  person with the code sets the password.
+- New users enter the code, invited login and a new password while signed
+  out, then sign in separately. Existing users sign in first and enter only
+  the code. Accepting a full invitation upgrades a guest in place, keeping
+  the same login and memberships. It grants no administrator rights.
+
+The gateway lists and creates records with `GET` and `POST /v1/projects`.
+Use `POST /v1/invitations` to issue a code and `POST /v1/invitations/accept`
+to accept it. These routes use the same origin checks as sign-in. The
+browser supplies the displayed account ID in `X-Story-Account` to prevent
+accidental changes after another tab switches users. Only the session
+cookie establishes identity. The catalog stores a digest of each code.
+
+### Projects in the browser
+
+Sign in and choose **Projects** next to **Editor**. Full accounts can
+create a private story with **New project**. Use **Owned** and **Shared**
+to switch between your stories and invitations you have accepted. Search
+by title or sort alphabetically or by most recent edit. **Refresh** checks
+the current account's access again. Owners can rename a project here.
+
+Choose **Open** to load the server timeline and check your current role.
+Owners and Editors can move a clip or drag its edges to trim it. Release
+the pointer to save. For levels, choose a clip under **Clip settings**.
+Gain 1 keeps the original level. Enter fade times in seconds. Press Enter
+or leave the field to apply a typed value. Escape cancels it. Viewers
+can play the timeline. Listeners see no timeline, revision or edit date.
+The last approved mix will be available when mix delivery is implemented.
+
+The editor saves automatically, even if you visit Projects while a save
+is running. New edits made during a save go into the next update. Wait
+for **Synced to server** before closing the tab or signing out.
+If **Unsaved edits** appears, keep the tab open. **Retry save** checks
+whether the last update arrived before sending more changes. If someone
+else changed the story, the editor keeps your edits in this tab and
+stops saving. Review your changes before reopening the story. Confirming
+a reopen discards unsaved edits. A save already sent may still finish.
+
+**Close project** returns to the personal editor. Personal generation
+and its scratch timeline remain separate from the server project.
+An empty story starts with three tracks. Adding project takes is pending.
+**Downloaded** lists only visible projects
+with a completed, verified download receipt for this account on this
+device. The download installer and offline reopening are pending. Playing
+a recording online never creates such a receipt.
+
+The library uses `GET /v1/projects?view=library`. Rows include
+`updatedAt` in Unix milliseconds and `revision` in addition to the
+ordinary summary. Unknown dates and hidden fields are null. Opening
+a timeline returns its current role in `X-Story-Role`. Owners rename with
+`POST /v1/projects/{project_id}/title` using three strings, `title`,
+`previousTitle` and `revision`. Send the open document's `ETag` as
+`If-Match` if updating an open copy. This also catches track changes
+before the first full save. A stale tag returns 412 and a changed title
+or revision returns 409. A successful rename returns a fresh row and tag.
+
+### Saving a complete story through the gateway
+
+Use the same HTTPS origin and session cookie as sign-in. A full account can
+start a private project with `POST /v1/projects`. The existing `{"title":"Harbor"}`
+form still returns a summary and allocates the ID. Opening that ID returns
+three tracks with the current server track names and an empty clip list
+until the first document save.
+
+Alternatively, send a complete JSON document to the same endpoint with a
+fresh stable ID, for example a new UUID. A successful create returns the
+whole document, HTTP 201 and a quoted `ETag`. A repeated ID returns 409
+and never replaces the existing story. The following example assumes the
+caller has a one-second personal recording registered as `take_1`.
+
+```json
+{
+  "schemaVersion": 1,
+  "project": {
+    "id": "ad4505c9-c24a-45f1-9fbf-610fddbaa747",
+    "name": "Harbor",
+    "tracks": [
+      {"id": "track-voice", "type": "voice", "name": "Narration"},
+      {"id": "track-sfx", "type": "sfx", "name": "Foley"},
+      {"id": "track-music", "type": "music", "name": "Music"}
+    ],
+    "clips": [
+      {
+        "id": "line-1", "trackId": "track-voice", "audioId": "take_1",
+        "label": "Opening line", "start": 0.5, "offset": 0.125,
+        "duration": 0.75, "sourceDuration": 1,
+        "gain": 0.8, "fadeIn": 0.05, "fadeOut": 0.1
+      }
+    ]
+  }
+}
+```
+
+- `GET /v1/projects/{project_id}` returns the current document and its
+  `ETag` to an Owner, Editor or Viewer. A Listener has no timeline access.
+- `PUT /v1/projects/{project_id}` replaces the document for an Owner or
+  Editor. Send the exact current tag in `If-Match` and keep the ID unchanged.
+  Only the Owner can change the project name. Keep the returned tag for the
+  next edit. A missing tag returns 428. A stale one returns 412. Preserve
+  the local edit and compare against a fresh GET before retrying.
+- Project, track, clip and recording IDs use 1–64 ASCII letters, digits,
+  underscores or hyphens. Track and clip IDs must each be unique within
+  their list. Supply at least one track. Project names are limited to 160
+  characters and track names to 80. Clip labels are shared text.
+- Supply all fields shown. Times are seconds and gain is linear. Values
+  must be finite and nonnegative. Each clip must have positive duration
+  within its source. Long fades survive trimming. Unknown fields, duplicate
+  keys and unsupported versions fail. Omit drafts, job state, browser keys,
+  credentials and recording bytes. Both the request and the saved UTF-8
+  JSON are limited to 1 MiB.
+- `audioId` identifies the source used in `/v1/audio/{audioId}`. A writer
+  can place a recording already attached to this story, their own private
+  take for this story, or their own personal recording as a full account.
+  Attaching it makes the full recording playable to project readers using
+  `X-Story-Project`. Removing its last clip unlinks that recording from
+  this timeline without deleting the file.
+- Writes check the recorded length against a PCM WAV header and file size
+  or complete Layer III frames. The WAV header must fit within 64 KiB and
+  each MP3 within 64 MiB. These checks do not decode the audio. Opening a
+  story checks its catalog links independently of local file availability.
+
+The gateway commits the title, current document and recording links together.
+If a stored timeline is unavailable, the Owner can still remove a member.
+
+### Keeping recordings across edits
+
+Each full save or track rename on a saved timeline preserves the previous
+document, its revision number, the time it was replaced and one link per
+distinct recording. Three clips from the same take need only one link
+in that revision. The database prevents removal of a recording used by
+any current or retained revision, even when history is parked.
+
+The API exposes only the current timeline. Removing the last clip from
+one story ends playback through that story for a Viewer. A second story
+using the same recording can still play it. A historical link grants no
+access to the file. Account services reject recording deletion, including
+requests from the creator. Keep legacy services on separate storage.
+
+These revisions accumulate in the catalog, including the full document
+for each edit. Monitor available disk space. Automatic expiry, naming,
+preview and restore are pending.
+
+### Project roles
+
+Each project has one Owner. A full account or administrator can still be
+a Listener on another person's story. Administrator status alone gives no
+access to that story.
+
+| Role | Actions in the project panel |
+| --- | --- |
+| Owner | See and rename tracks, list members, change roles and remove members |
+| Editor | See and rename tracks, including as a guest |
+| Viewer | Read track names |
+| Listener | Check whether an approved mix is available |
+
+All four roles can check mix availability. The panel reports that no mix
+is available until the server can produce approved mixes. Listeners receive
+no track names or member list. Only the Owner sees member logins.
+
+Open a project to see the current role. Use **Refresh access** to check
+again after someone changes your access. To rename a track, enter a name
+of 1–80 characters and use its Rename button. Owners can select a role for
+each member or confirm removal. Changing a role or removing a member also
+cancels earlier pending invitations for that login on this project. The
+person's other memberships and account stay in place.
+
+The gateway checks the session and current project role together on every
+request. `GET /v1/projects/{project_id}/access` returns the permitted
+details. The sibling `tracks` and `members` routes support `GET` and
+`POST` and independently check access. A write includes the previous
+track name or role. If that value has changed, the server returns 409 and
+the panel refreshes without replaying the write. A removed member loses
+online access on the next request. An already visible page can still show
+what it previously received.
+
+### Individual Editor permissions
+
+In **Server → Account → Invitations**, select a project and open **Project
+permissions**. The Owner controls three permissions separately for each
+Editor on that project. Each starts off for a new Editor.
+
+| Permission | Who can receive it | What it covers |
+| --- | --- | --- |
+| Mix approval | Any Editor | Approve or withdraw the Listener mix |
+| Offline access | Any Editor | Download the project for offline editing |
+| Independent copy | An Editor with a full account | Make a private, independent copy |
+
+Editors can refresh this panel to see their current permissions. The Owner
+has those three permissions on their own story. None gives permission to
+use another person's cloned voice.
+
+For a registered voice sample, the sample owner controls permission for
+each Editor and story. The sample owner can be outside the project.
+
+1. The Editor copies the **Editor reference** from that project's permissions
+   and shares it privately with the sample owner. It identifies the story and
+   account. It does not sign anyone in or provide access by itself.
+2. The sample owner signs in, opens **Voice permissions** on the Invitations
+   page and enters the reference for the chosen sample. Verify the reference
+   with the Editor before granting access. This view shows sample labels and
+   references without disclosing story titles or membership lists.
+3. The Editor refreshes project permissions to see the approved voice ID.
+   The sample owner can revoke that specific approval without disturbing
+   other voices, stories or permissions.
+
+The project Owner can use their own samples. Editors require a grant even
+for a sample they own. A demotion or removal ends every individual grant
+received on that story. Rejoining or returning to Editor starts with none.
+
+The mix, offline download, copy and voice picker workflows still need
+integration. Existing samples require separate registration.
+
+The gateway serves `GET` and `POST` at `/v1/projects/{project_id}/permissions`
+and `/v1/voice-permissions`. Each write sets one permission explicitly.
+Only the sample owner sees the original voice label. The Editor receives
+catalog IDs without the sample files or storage names.
+
+### Recording access in account mode
+
+Configure the gateway and workers together. With both account variables
+absent the existing shared-key behavior applies. **Never run a legacy
+service against the private media volume**, including during rollback.
+Stop access first, keep the catalog and files together, and use a separate
+data directory for legacy operation. An incomplete configuration or an
+older catalog blocks private media access.
+
+- The editor checks the same-origin session before starting. Only an
+  installation reporting accounts disabled (404) uses a saved key or
+  custom API host. Account mode uses the browser session through
+  `/api`, skips the old audio cache and requests fresh playback bytes.
+  A stale `X-Story-Account` fails if another tab switched users.
+- The gateway issues a single-use, 30-second ticket per internal request
+  to `/_story/v1/…`. Workers check the ticket against the method, route,
+  query and live session. Health probes can request model discovery only.
+  Keep internal HTTP traffic private and exclude credentials, cookies
+  and `X-Story-Relay` from logs. The service key cannot unlock these
+  account routes. The gateway handles sign-in.
+- Without `X-Story-Project`, full accounts can generate personal takes.
+  With this header the server checks the project and allows an Owner or
+  Editor to generate and manage their own jobs in that project. Job
+  history remains in process memory. An unplaced take stays private to
+  its creator within its original scope. Removal blocks new requests
+  for that project, even with the recording ID.
+- A project recording becomes readable by an Owner, Editor or Viewer
+  only when explicitly attached to that timeline. The editor sends the
+  open story's ID in `X-Story-Project` when playing those recordings.
+  Listener mixes are pending. The server refuses unregistered files,
+  global storage reports and recording or sample deletion in account mode.
+- Full accounts can upload voice samples. Their names appear only in
+  the uploader's library. Provider discovery omits clone and remote voice
+  lists. The service checks local sample use against ownership or an
+  individual project grant before synthesis. Keep this rehearsal local
+  until the voice picker and project generation are connected.
 
 ## Status
 

@@ -1,0 +1,54 @@
+.projects {
+  max-width: 56rem;
+  margin: 24px auto;
+  overflow-wrap: anywhere;
+}
+
+.projects h1 { margin: 0; font-size: 1.6rem; }
+.projects h2 { margin: 0 0 6px; font-size: 1.05rem; font-weight: 600; }
+.projects .muted { font-size: 14px; }
+
+.projects-header, .projects-actions, .projects form, .projects li, .projects-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.projects-header, .projects li { justify-content: space-between; gap: 16px; }
+.projects-header { margin-bottom: 20px; }
+.projects .projects-primary { color: #0d1017; background: var(--accent); font-weight: 600; }
+.projects [role='status']:not(:empty) { margin-bottom: 12px; }
+.projects form { align-items: flex-end; gap: 12px; }
+.projects form strong { flex-basis: 100%; }
+.projects form label { display: grid; flex: 1 1 16rem; min-width: 0; }
+.projects input, .projects select { min-width: 0; width: 100%; }
+.projects-library { padding: 0; }
+
+.projects [role='tablist'] { display: flex; border-bottom: 1px solid var(--border); padding-inline: 8px; }
+.projects [role='tab'] {
+  padding: 13px 16px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 600;
+}
+.projects [role='tab']:hover { color: var(--text); }
+.projects [role='tab'][aria-selected='true'] { color: var(--text); box-shadow: inset 0 -3px var(--accent); }
+.projects-filter { display: grid; grid-template-columns: 1fr auto; gap: 10px; padding: 16px 20px; }
+.projects ul { padding: 0; margin: 0; list-style: none; }
+.projects li { padding: 18px 20px; border-top: 1px solid var(--border); }
+.projects li > :first-child { flex: 1 1 19rem; min-width: 0; }
+.projects-meta { color: var(--muted); font-size: 13px; gap: 6px 14px; }
+.projects-role { color: var(--text); background: var(--border); padding: 2px 8px; border-radius: 5px; }
+.projects-empty { padding: 36px 20px 52px; text-align: center; }
+.projects-empty p { max-width: 26rem; margin: 8px auto 0; }
+
+@media (max-width: 32rem) {
+  .projects { margin-top: 8px; }
+  .projects [role='tab'] { flex: auto; padding: 12px 4px; }
+  .projects-filter { grid-template-columns: minmax(0, 1fr); padding: 14px; }
+  .projects li { padding: 14px; gap: 12px; }
+  .projects li .projects-actions { width: 100%; }
+  .projects li button { flex: 1; }
+}

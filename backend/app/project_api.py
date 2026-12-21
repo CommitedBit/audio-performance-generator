@@ -1,0 +1,218 @@
+"""Catalog metadata and one-use invitations, accessible only through the gateway."""
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+from fastapi import APIRouter, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
+from starlette.routing import get_route_path
+
+from . import (
+    catalog,
+    invitations,
+    permission_api,
+    project_access,
+    records,
+    roles,
+    sessions,
+    story_documents,
+    story_format,
+)
+from .session_api import COOKIE, NO_STORE, configuration, error, json_fields
+
+router = APIRouter()
+PROJECTS = "/v1/projects"
+VOICE_PERMISSIONS = "/v1/voice-permissions"
+INVITE = "/v1/invitations"
+ACCEPT = INVITE + "/accept"
+_STORY = PROJECTS + "/{project_id}"
+
+
+def handles(path: str) -> bool:
+    # Keep unrelated and nested service paths behind the legacy key.
+    return any(route.path_regex.fullmatch(path) for route in router.routes)
+
+
+_VISIBLE = (
+    "SELECT p.id, p.title, CASE WHEN p.owner_id = :actor THEN 'owner' ELSE m.role END AS role "
+    "FROM projects p LEFT JOIN memberships m ON m.project_id = p.id AND m.account_id = :actor "
+    "WHERE p.owner_id = :actor OR m.account_id IS NOT NULL"
+)
+
+
+def _projects(db: sqlite3.Connection, actor: str) -> list[dict]:
+    rows = db.execute(_VISIBLE + " ORDER BY p.title COLLATE NOCASE, p.id", {"actor": actor})
+    return [dict(row) for row in rows]
+
+
+def _library(db: sqlite3.Connection, actor: str, project: str | None = None) -> list[dict]:
+    # Sort on the projected value. A hidden edit must not reorder a Listener's stories.
+    rows = db.execute(
+        f"WITH visible AS ({_VISIBLE}) "
+        "SELECT p.id, p.title, p.role, CASE WHEN p.role != 'listener' THEN a.updated_at END AS updatedAt, "
+        "CASE WHEN p.role != 'listener' THEN COALESCE(d.revision, 0) END AS revision "
+        "FROM visible p LEFT JOIN project_activity a ON a.project_id = p.id "
+        "LEFT JOIN story_documents d ON d.project_id = p.id "
+        "WHERE :project IS NULL OR p.id = :project ORDER BY updatedAt DESC, p.title COLLATE NOCASE, p.id",
+        {"actor": actor, "project": project},
+    )
+    return [dict(row) for row in rows]
+
+
+def _issue(db: sqlite3.Connection, actor: str, fields: dict[str, str]) -> str:
+    if fields.keys() == {"login", "kind"} and fields["kind"] == "full":
+        return invitations.issue(db, actor, fields["login"])
+    if fields.keys() == {"login", "kind", "projectId", "role"} and fields["kind"] == "project":
+        return invitations.issue(db, actor, fields["login"], project_id=fields["projectId"], role=fields["role"])
+    raise ValueError("invalid invitation")
+
+
+def _command(
+    path: Path, route: str, project_id: str | None, fields: dict | None, token: str | None, expected: list[str],
+    match: list[str],
+) -> Response:
+    with catalog.connect(path) as db:
+        # A v2 catalog can still serve sessions, but must not accept new
+        # projects until sharing and membership checks are installed.
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version < 3:
+            raise catalog.CatalogError("Sharing unavailable")
+        identity = sessions.current_in(db, token)
+        if route == ACCEPT and fields is not None and fields.keys() != {"code"}:
+            if fields.keys() != {"code", "login", "password"}:
+                raise ValueError("invalid acceptance")
+            if identity:
+                raise ValueError("cannot create an account while signed in")
+            # A revoked cookie carries no identity. Do not lock a signed-out
+            # browser out of signup until the cookie expires.
+            if expected:
+                return error(401, "Check the current session")
+            result = invitations.redeem(db, fields["code"], login=fields["login"], password=fields["password"])
+            return JSONResponse(result, headers=NO_STORE)
+        # The optional account header is only a stale-tab guard. The cookie
+        # identifies the actor even when a client also has the service key.
+        if not identity or (expected and expected != [identity["id"]]):
+            return error(401, "Sign in required")
+        actor = identity["id"]
+        if route in ("library", "title"):
+            if version < 10:
+                raise catalog.CatalogError("Project library unavailable")
+            if route == "library":
+                return JSONResponse({"projects": _library(db, actor)}, headers=NO_STORE)
+            tag = story_documents.rename_title(db, actor, project_id, fields, match=match)
+            row, = _library(db, actor, project_id)
+            return JSONResponse(row, headers={**NO_STORE, "ETag": tag, "X-Story-Role": row["role"]})
+        if route == _STORY or (route == PROJECTS and fields is not None and fields.keys() != {"title"}):
+            if version < 8:
+                raise catalog.CatalogError("Story storage unavailable")
+            if fields is None:
+                raw, tag = story_documents.open_story(db, actor, project_id)
+            else:
+                if project_id is not None and not match:
+                    return error(428, "Open the project before saving.")
+                raw, tag = story_documents.save(
+                    db, actor, fields, project_id, match[0] if len(match) == 1 else None,
+                )
+            role = roles.require(db, actor, project_id, "readTimeline") if project_id is not None else "owner"
+            return Response(raw, status_code=201 if project_id is None else 200, media_type="application/json",
+                            headers={**NO_STORE, "ETag": tag, "X-Story-Role": role})
+        if route in ("permissions", VOICE_PERMISSIONS):
+            if version < 5:
+                raise catalog.CatalogError("Individual permissions unavailable")
+            if project_id is None:
+                result = permission_api.voice_permissions(db, actor, fields)
+            else:
+                result = permission_api.project_permissions(db, actor, project_id, fields)
+            return JSONResponse(result, headers=NO_STORE)
+        if project_id is not None:
+            if version < 4:
+                raise catalog.CatalogError("Project access unavailable")
+            result = project_access.command(db, actor, project_id, route, fields)
+            return JSONResponse(result, headers=NO_STORE)
+        if route == PROJECTS:
+            if fields is None:
+                return JSONResponse({"projects": _projects(db, actor)}, headers=NO_STORE)
+            title = story_documents.title(fields["title"])
+            project_id = records.create_project(db, actor, title)
+            return JSONResponse({"id": project_id, "title": title, "role": "owner"}, status_code=201, headers=NO_STORE)
+        if route == INVITE and fields is not None:
+            return JSONResponse({"code": _issue(db, actor, fields)}, status_code=201, headers=NO_STORE)
+        if route == ACCEPT and fields is not None and fields.keys() == {"code"}:
+            return JSONResponse(invitations.redeem(db, fields["code"], actor_id=actor), headers=NO_STORE)
+        raise ValueError("invalid request")
+
+
+@router.get(_STORY)
+@router.put(_STORY)
+async def project_document(request: Request, project_id: str) -> Response:
+    return await _serve(request, _STORY, project_id)
+
+
+@router.post(_STORY + "/title")
+@router.get(_STORY + "/permissions")
+@router.post(_STORY + "/permissions")
+@router.get(_STORY + "/access")
+@router.get(_STORY + "/tracks")
+@router.post(_STORY + "/tracks")
+@router.get(_STORY + "/members")
+@router.post(_STORY + "/members")
+async def project_resource(request: Request, project_id: str) -> Response:
+    resource = request.scope["path"].rsplit("/", 1)[-1]
+    return await _serve(request, resource, project_id)
+
+
+@router.get(VOICE_PERMISSIONS)
+@router.post(VOICE_PERMISSIONS)
+@router.get(PROJECTS)
+@router.post(PROJECTS)
+@router.post(INVITE)
+@router.post(ACCEPT)
+async def project_command(request: Request) -> Response:
+    # Use the same path as gateway_auth. A mounted invitation otherwise
+    # passes routing and then fails dispatch with an invalid-request error.
+    route = get_route_path(request.scope)
+    if route == PROJECTS and request.method == "GET" and request.query_params.getlist("view") == ["library"]:
+        route = "library"
+    return await _serve(request, route, None)
+
+
+async def _document_body(request: Request) -> dict | Response:
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+        return error(415, "Expected a JSON object")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > story_format.MAX_BYTES:
+            return error(413, "Project too large")
+        body.extend(chunk)
+    # Parse before reserving the SQLite writer. Invitations and credentials
+    # keep their smaller, string-only payload limit.
+    return await run_in_threadpool(story_format.loads, bytes(body))
+
+
+async def _serve(request: Request, route: str, project_id: str | None) -> Response:
+    path = configuration(request)
+    if isinstance(path, Response):
+        return path
+    try:
+        fields = None
+        if request.method in ("POST", "PUT"):
+            reader = _document_body if route in (PROJECTS, _STORY) else json_fields
+            fields = await reader(request)
+            if isinstance(fields, Response):
+                return fields
+        return await run_in_threadpool(
+            _command, path, route, project_id, fields, request.cookies.get(COOKIE),
+            request.headers.getlist("x-story-account"), request.headers.getlist("if-match"),
+        )
+    except story_documents.StaleRevision:
+        return error(412, "Project changed. Reopen before saving.")
+    except roles.ConflictError:
+        return error(409, "Project changed. Refresh before trying again.")
+    except (PermissionError, sqlite3.IntegrityError):
+        return error(403, "Action unavailable")
+    except ValueError:
+        return error(400, "Invalid request")
+    except (sqlite3.Error, catalog.CatalogError, OSError):
+        return error(503, "Project catalog unavailable")

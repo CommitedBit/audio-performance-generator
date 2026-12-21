@@ -1,0 +1,23 @@
+.clip-settings {
+  display: grid;
+  grid-template-columns: minmax(12rem, 1fr) repeat(3, minmax(7.5rem, 10rem));
+  align-items: start;
+  gap: 10px 14px;
+}
+
+.clip-settings label { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
+.clip-settings select, .clip-settings input[type='number'] { width: 100%; max-width: 100%; min-width: 0; }
+.clip-settings select { overflow: hidden; text-overflow: ellipsis; }
+.clip-settings > .muted { grid-column: 1 / -1; }
+
+@media (max-width: 46rem) {
+  .clip-settings { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .clip-settings label:first-child { grid-column: 1 / -1; }
+}
+
+@media (max-width: 30rem) {
+  .clip-settings { grid-template-columns: minmax(0, 1fr); }
+  .clip-settings label { grid-template-columns: 1fr minmax(5rem, 44%); }
+  .clip-settings label:first-child { grid-template-columns: minmax(0, 1fr); }
+  .clip-settings .error { grid-column: 1 / -1; }
+}

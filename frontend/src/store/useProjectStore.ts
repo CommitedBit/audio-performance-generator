@@ -7,6 +7,17 @@ export type ClipSource = Pick<Clip, 'audioId' | 'label'>;
 
 export interface ProjectState {
   project: Project;
+  // Keep the last acknowledged object, so a late save cannot mark a newer edit clean.
+  server?: {
+    accountId: string;
+    id: string;
+    role: 'owner' | 'editor' | 'viewer';
+    revision: number;
+    etag: string;
+    clean: Project;
+  };
+  saving?: boolean;
+  saveError?: { message: string; retry: () => void };
   selectedClipId?: string;
   playing: boolean;
   addClip: (trackId: string, blobId: string, duration: number, source?: ClipSource) => void;
@@ -16,7 +27,7 @@ export interface ProjectState {
   setPlaying: (playing: boolean) => void;
 }
 
-const useProjectStore = create<ProjectState>(set => ({
+const useProjectStore = create<ProjectState>((set, get) => ({
   project: {
     id: 'project1',
     name: 'New Project',
@@ -33,6 +44,7 @@ const useProjectStore = create<ProjectState>(set => ({
   playing: false,
   addClip: (trackId, blobId, duration, source = {}) =>
     set(state => {
+      if (state.server?.role === 'viewer') return state;
       const clipsForTrack = state.project.clips.filter(c => c.trackId === trackId);
       const start = clipsForTrack.reduce((acc, c) => Math.max(acc, c.start + c.duration), 0);
       const clip: Clip = {
@@ -40,7 +52,8 @@ const useProjectStore = create<ProjectState>(set => ({
         trackId,
         blobId,
         audioId: source.audioId,
-        label: source.label,
+        label: source.label ?? (state.server ? '' : undefined),
+        projectId: state.server?.id,
         start,
         offset: 0,
         duration,
@@ -55,24 +68,16 @@ const useProjectStore = create<ProjectState>(set => ({
         project: { ...state.project, clips: [...state.project.clips, clip] },
       };
     }),
-  moveClip: (clipId, start) =>
-    set(state => ({
-      project: {
-        ...state.project,
-        clips: state.project.clips.map(c =>
-          c.id === clipId ? { ...c, start } : c
-        ),
-      },
-    })),
+  moveClip: (id, start) => get().updateClip(id, { start }),
   updateClip: (id, partial) =>
-    set(state => ({
-      project: {
-        ...state.project,
-        clips: state.project.clips.map(c =>
-          c.id === id ? { ...c, ...partial } : c
-        ),
-      },
-    })),
+    set(state => {
+      const { project, server } = state;
+      const clip = project.clips.find(c => c.id === id);
+      // A clamped trim or a drag back to its origin must not create a revision.
+      if (server?.role === 'viewer' || !clip ||
+        Object.entries(partial).every(([key, value]) => clip[key as keyof Clip] === value)) return state;
+      return { project: { ...project, clips: project.clips.map(c => c === clip ? { ...c, ...partial } : c) } };
+    }),
   setPlaying: playing => set({ playing }),
 }));
 

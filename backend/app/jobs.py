@@ -10,13 +10,16 @@ two audio models concurrently -- raise MAX_CONCURRENT_JOBS only if VRAM allows.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import enum
 import logging
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .media_access import Actor
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +49,8 @@ class Job:
     # separate lane so they never wait behind local inference.
     lane: str = "local"
     _future: asyncio.Future | None = field(default=None, repr=False, compare=False)
+    # Ownership must never travel in meta, which is returned to the browser.
+    _actor: Actor | None = field(default=None, repr=False)
 
     def public(self) -> dict:
         return {
@@ -82,12 +87,13 @@ class JobQueue:
         self._remote_sem = asyncio.Semaphore(REMOTE_CONCURRENCY)
 
     def submit(self, kind: str, fn: Callable[[Job], dict], meta: dict | None = None,
-               *, remote: bool = False) -> Job:
+               *, remote: bool = False, actor: Actor | None = None) -> Job:
         """Queue `fn`, which runs on a worker thread and returns a result dict.
 
         `fn` receives its own Job so it can report progress.
         """
-        job = Job(id=uuid.uuid4().hex, kind=kind, meta=meta or {}, lane="remote" if remote else "local")
+        job = Job(id=uuid.uuid4().hex, kind=kind, meta=meta or {}, lane="remote" if remote else "local",
+                  _actor=actor)
         self._jobs[job.id] = job
         self._order.append(job.id)
         self._evict()
@@ -95,8 +101,11 @@ class JobQueue:
         return job
 
     async def _run(self, job: Job, fn: Callable[[Job], dict]) -> dict:
-        # Position counts only jobs waiting in the same lane.
-        waiting = [j for j in self._jobs.values() if j.status is JobStatus.QUEUED and j.lane == job.lane]
+        # Another account's or project's pending work is private too.
+        waiting = [
+            j for j in self._jobs.values()
+            if j.status is JobStatus.QUEUED and j.lane == job.lane and j._actor == job._actor
+        ]
         job.meta["queue_position"] = max(0, len(waiting) - 1)
         async with self._sem if job.lane == "local" else self._remote_sem:
             if job.status is JobStatus.CANCELLED:
@@ -119,19 +128,23 @@ class JobQueue:
             except Exception as exc:                     # noqa: BLE001
                 log.exception("job %s (%s) failed", job.id, job.kind)
                 job.status = JobStatus.ERROR
-                # The message reaches the UI, so keep the type name -- a bare
-                # str(exc) on a CUDA OOM is unhelpfully empty.
-                job.error = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                # Provider and catalog errors can expose private paths and service details.
+                if job._actor is not None:
+                    job.error = "generation failed"
+                else:
+                    job.error = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
                 return {}
             finally:
                 job.finished_at = time.time()
 
     async def wait_for(self, job: Job, timeout: float | None = None) -> Job:
         if job._future is not None:
-            # A timeout is the normal path for slow work: the caller then gets
-            # the job back to poll instead of holding the connection open.
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(asyncio.shield(job._future), timeout=timeout)
+            # DELETE can cancel the queued task while a speech request waits.
+            # Wait for completion without propagating cancellation between the
+            # two tasks. A timeout leaves the job available for polling.
+            done, _ = await asyncio.wait({job._future}, timeout=timeout)
+            if done and not job._future.cancelled():
+                job._future.result()  # Surface unexpected worker exceptions.
         return job
 
     def get(self, job_id: str) -> Job | None:
@@ -144,13 +157,22 @@ class JobQueue:
         # A job already inside torch cannot be interrupted; cancelling only
         # helps while it is still queued. Say so rather than pretending.
         if job.status is JobStatus.QUEUED and job._future is not None:
+            # A queued task can be cancelled before it enters _run's finally.
+            job.finished_at = time.time()
             job.status = JobStatus.CANCELLED
             job._future.cancel()
             return True
         return False
 
-    def list(self, limit: int = 50) -> list[dict]:
-        return [self._jobs[i].public() for i in reversed(self._order[-limit:]) if i in self._jobs]
+    def list(self, limit: int = 50, *, actor: Actor | None = None) -> list[dict]:
+        visible = []
+        for job_id in reversed(self._order):
+            job = self._jobs.get(job_id)
+            if job is not None and job._actor == actor:
+                visible.append(job.public())
+                if len(visible) == limit:
+                    break
+        return visible
 
     def stats(self) -> dict:
         counts: dict[str, int] = {}
