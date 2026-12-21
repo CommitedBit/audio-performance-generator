@@ -80,6 +80,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   cannot load. A missing server file now includes instructions to retry.
 - Leaving the editor stops a pending audio download. A late download,
   cache write or decode can no longer add a clip after you return.
+- A trimmed clip could start with one sample at full volume, even when
+  muted. Playback now starts at the clip's intended level, including
+  silence at the start of a fade-in.
 
 ## [0.3.2] - 2026-11-07
 

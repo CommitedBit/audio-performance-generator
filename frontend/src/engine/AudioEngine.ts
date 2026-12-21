@@ -89,6 +89,9 @@ export class AudioEngine {
         if (!plan) return;
         // A GainNode per clip carries its level and fades.
         const gain = ctx.createGain();
+        // At fractional frame boundaries the source can sound one sample
+        // before the first gain event. Even a muted trim would play at unity.
+        gain.gain.value = plan.gain[0].value;
         for (const p of plan.gain) {
           if (p.kind === 'set') gain.gain.setValueAtTime(p.value, p.time);
           else gain.gain.linearRampToValueAtTime(p.value, p.time);
