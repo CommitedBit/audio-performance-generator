@@ -746,6 +746,35 @@ tab. If another edit has already changed the story, review your local
 work before reopening. Automatic merging and offline recovery are
 still in development.
 
+### Live project updates
+
+With catalog 16, leave a saved project open in **Editor**. A move, trim,
+gain change or new take that someone else saves appears automatically.
+Owners, Editors and Viewers can follow the timeline. Listeners cannot.
+Your unfinished draft and unplaced takes stay private. Adding a take to
+the timeline still shares its label and full recording.
+
+An incoming change stops playback. Press **Play** to hear the new
+version. While you drag a clip, type a level, save or confirm placement,
+the editor waits before replacing the timeline. If two people change
+the same version before either sees the other's work, a save can still
+require review.
+
+**Reconnecting to live updates** means the last confirmed version is
+still on screen. Keep the tab open. The editor checks again automatically.
+After a change in access or a server restore that invalidates your
+version, check **Projects** before reopening.
+
+The browser uses same-origin HTTPS through the existing `/api/` proxy.
+Each `GET /api/v1/projects/{id}/live` waits up to eight seconds for a
+change. Forward the session cookie and the `X-Story-Account`,
+`X-Story-Project` and `X-Story-Since` headers. The last contains the
+complete quoted ETag of the confirmed story. Keep responses uncached.
+The supplied nginx configuration already forwards these headers and
+allows sufficient time. No separate port or upgrade handshake is needed.
+
+### Recording repairs
+
 **If a recording needs repair**, keep the project open. Play checks every
 source before starting the story. The alert identifies a track, time and
 clip. The editor marks all uses of the affected recording and keeps their
@@ -1218,8 +1247,7 @@ loads, VRAM use and audio quality are unverified until
 
 **Not built yet:**
 - Mixdown and export.
-- Project persistence. Clips live in memory and are lost on reload, though
-  their audio survives on the server.
+- Offline reopening and synchronization of downloaded projects.
 - Undo.
 - The planned LLM director (see [docs/plan.md](docs/plan.md)).
 

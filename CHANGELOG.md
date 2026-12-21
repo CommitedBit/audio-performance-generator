@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners, Editors and Viewers now see committed timeline changes while
+  a saved project is open. A dropped connection resumes from the last
+  confirmed version. Private drafts stay with their authors.
 - Saved projects on catalog 16 commit each move, trim, gain or fade once.
   Retry can recover a lost confirmation across a server restart without
   applying the change twice. A trim at the minimum length no longer

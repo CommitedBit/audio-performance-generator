@@ -14,12 +14,13 @@ export type Placement = {
 
 export function timelineLocked(server: ProjectState['server']) {
   const phase = server?.placement?.phase;
-  return server?.role === 'viewer' || phase === 'pending' || phase === 'retry' ||
+  return server?.role === 'viewer' || !!server?.liveStopped || phase === 'pending' || phase === 'retry' ||
     phase === 'changed' || phase === 'denied';
 }
 
 export interface ProjectState {
   project: Project;
+  gesture?: symbol;
   pendingEdits: readonly TimelineEdit[];
   // Keep the last acknowledged object, so a late save cannot mark a newer edit clean.
   server?: {
@@ -30,6 +31,8 @@ export interface ProjectState {
     etag: string;
     clean: Project;
     editReceipts?: boolean;
+    liveVisit?: symbol;
+    liveStopped?: 'denied' | 'diverged';
     placement?: Placement;
   };
   saving?: boolean;
@@ -106,6 +109,18 @@ const useProjectStore = create<ProjectState>((set, get) => ({
 }));
 
 export default useProjectStore;
+
+// A preview or half-typed number hasn't made the project dirty yet.
+// Don't replace it with an incoming snapshot. Old cleanups can't release
+// a gesture from a later visit to the same story.
+export function holdUpdates() {
+  if (!useProjectStore.getState().server?.liveVisit) return;
+  const gesture = Symbol();
+  useProjectStore.setState({ gesture });
+  return () => {
+    if (useProjectStore.getState().gesture === gesture) useProjectStore.setState({ gesture: undefined });
+  };
+}
 
 // Pure helper: returns clips ordered by start time.
 // NOTE: do NOT pass this to useProjectStore() as a selector. It allocates a new

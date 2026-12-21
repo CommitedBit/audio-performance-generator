@@ -82,6 +82,18 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   and the complete returned timeline before retiring one change. A replay
   can return a newer current timeline with an older receipt. Stop on
   divergence. Never retry a failed edit as a whole-document PUT.
+- On `X-Story-Live: 1`, the open editor follows `/v1/projects/{id}/live`
+  through the same proxy. The cursor is the last confirmed story ETag.
+  The gateway checks current access and reads in one read-only snapshot
+  per check. Release the connection and worker before waiting. Listen for
+  disconnects during the wait because a zero-time check can miss them
+  through the gateway middleware. Only story changes wake this reader.
+  Private drafts and unplaced takes must never appear in its response.
+- Recheck the exact visit, clean timeline and gesture state after parsing
+  a live response. Replace the clean baseline and project together so
+  autosave cannot echo a remote edit. The live visit token survives
+  track changes, which must leave an author's draft and job in progress.
+  Reopening even the same ID starts a new visit.
 
 ## Invariants: don't break these, and know why they exist
 
