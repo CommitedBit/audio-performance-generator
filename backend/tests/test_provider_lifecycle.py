@@ -7,7 +7,14 @@ import time
 import pytest
 from helpers import FakeProvider, reload_settings
 
-from app.providers.base import Capability, Provider, check_audio_sane, pcm_to_wav, wav_duration
+from app.providers.base import (
+    Capability,
+    Provider,
+    SilentOutputError,
+    check_audio_sane,
+    pcm_to_wav,
+    wav_duration,
+)
 
 
 def test_concurrent_loads_build_the_model_once():
@@ -127,13 +134,46 @@ def test_pcm_to_wav_handles_channels_first_stereo():
 def test_check_audio_sane_rejects_silence_and_dc():
     import numpy as np
 
-    from app.providers.base import SilentOutputError
-
     with pytest.raises(SilentOutputError, match="silent"):
         check_audio_sane(pcm_to_wav(np.zeros(1000, dtype=np.float32), 24000))
     with pytest.raises(SilentOutputError, match="constant"):
         check_audio_sane(pcm_to_wav(np.full(1000, 0.5, dtype=np.float32), 24000))
     check_audio_sane(pcm_to_wav(np.sin(np.linspace(0, 100, 1000)).astype(np.float32), 24000))
+
+
+@pytest.mark.parametrize(("left", "right", "frames", "reason"), [
+    (0, 0, 1000, "silent"),
+    (8192, -8192, 1000, "constant"),
+    # A float32 mean over long interleaved channels can drift enough to
+    # make even a constant signal appear to vary above the RMS floor.
+    (12345, -23457, 240000, "constant"),
+])
+def test_check_audio_sane_rejects_constant_stereo_channels(left, right, frames, reason):
+    import numpy as np
+
+    stereo = np.full((2, frames), [[left], [right]], dtype=np.int16)
+    with pytest.raises(SilentOutputError, match=reason):
+        check_audio_sane(pcm_to_wav(stereo, 24000))
+
+
+def test_check_audio_sane_keeps_the_overall_silence_floor():
+    import numpy as np
+
+    # The right channel alone clears the floor. The whole recording does not.
+    stereo = np.array([[0, 0] * 500, [4, -4] * 500], dtype=np.int16)
+    with pytest.raises(SilentOutputError, match="silent"):
+        check_audio_sane(pcm_to_wav(stereo, 24000))
+
+
+def test_check_audio_sane_accepts_antiphase_and_one_sided_stereo():
+    import numpy as np
+
+    tone = np.sin(2 * np.pi * 1000 * np.arange(2400) / 24000)
+    check_audio_sane(pcm_to_wav([tone, -tone], 24000))
+    check_audio_sane(pcm_to_wav([tone, np.zeros_like(tone)], 24000))
+    # Seven PCM counts peak in one channel puts the pooled RMS just above 1e-4.
+    quiet = np.rint(7 * tone).astype(np.int16)
+    check_audio_sane(pcm_to_wav([np.zeros_like(quiet), quiet], 24000))
 
 
 def test_info_shape(use_providers):
