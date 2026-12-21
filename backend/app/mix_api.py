@@ -124,6 +124,7 @@ def render(request: Request, project_id: str, *, preview: bool = False) -> Respo
                 return error(400, "Expected a complete mix")
             if preview and db.execute("PRAGMA user_version").fetchone()[0] < 17:
                 return error(503, "Mix approval unavailable")
+            baseline = mix_approvals.approval_tag(db, project_id) if preview else None
             matches = request.headers.getlist("if-match")
             if not matches:
                 return error(428, "Project version required")
@@ -145,14 +146,17 @@ def render(request: Request, project_id: str, *, preview: bool = False) -> Respo
                 if isinstance(current, Response):
                     return current
                 if save:
-                    # The baseline and pending audio must describe the same instant.
-                    # Keep the original tag even if the timeline has since advanced.
+                    # Never attach a preview to a different approval than the
+                    # one present when rendering started.
+                    if baseline != mix_approvals.approval_tag(db, project_id):
+                        return error(409, "Approval changed. Preview again.")
                     token = request.cookies[COOKIE]
                     handle = mix_approvals.preview(db, current, project_id, token, tag, result.body)
                     result.headers["X-Story-Mix-Preview"] = handle
                     approved = mix_approvals.status(db, project_id)
-                    if approved:
+                    if approved and baseline:
                         result.headers["X-Story-Approved-Version"] = approved["version"]
+                        result.headers["X-Story-Approval-Tag"] = baseline
                 return result
         finally:
             _mix_slot.release()
@@ -166,7 +170,7 @@ def render(request: Request, project_id: str, *, preview: bool = False) -> Respo
         return error(503, "Mix unavailable")
 
 
-def approval(request: Request, project_id: str) -> Response:
+def approval(request: Request, project_id: str, *, withdraw: bool = False) -> Response:
     path = configuration(request)
     if isinstance(path, Response):
         return path
@@ -182,6 +186,15 @@ def approval(request: Request, project_id: str) -> Response:
                 return error(400, "Unexpected mix parameters")
             if db.execute("PRAGMA user_version").fetchone()[0] < 17:
                 return error(503, "Mix approval unavailable")
+            if withdraw:
+                tags = request.headers.getlist("if-match")
+                if not tags:
+                    return error(428, "Approval tag required")
+                if (len(tags) != 1 or not re.fullmatch(r'"mix-[0-9a-f]{64}"', tags[0])
+                        or "x-story-mix-preview" in request.headers or "x-story-mix-sha256" in request.headers):
+                    return error(400, "Expected one approval tag")
+                mix_approvals.withdraw(db, actor, project_id, request.cookies[COOKIE], tags[0])
+                return JSONResponse({"approved": None}, headers=NO_STORE)
             if write:
                 tags = request.headers.getlist("if-match")
                 handles = request.headers.getlist("x-story-mix-preview")
@@ -197,10 +210,19 @@ def approval(request: Request, project_id: str) -> Response:
                 )
             else:
                 approved = mix_approvals.status(db, project_id)
-            return JSONResponse({"approved": approved}, headers=NO_STORE)
+            # Read the withdrawal tag in the same snapshot as the receipt.
+            headers = dict(NO_STORE)
+            if approved:
+                current = mix_approvals.approval_tag(db, project_id)
+                if current is None:
+                    raise catalog.CatalogError("Missing approval")
+                headers["X-Story-Approval-Tag"] = current
+            return JSONResponse({"approved": approved}, headers=headers)
     except mix_approvals.ExpiredSession:
         return error(401, "Sign in required")
     except mix_approvals.Conflict:
+        if withdraw:
+            return error(409, "Approval changed. Check the current mix.")
         return error(409, "Preview changed. Preview again before approving.")
     except PermissionError:
         return error(403, "Action unavailable")

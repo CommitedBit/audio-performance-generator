@@ -332,11 +332,13 @@ async def listen_mix(request: Request, project_id: str) -> Response:
 
 @router.get(_STORY + "/mix/approval")
 @router.post(_STORY + "/mix/approve")
+@router.post(_STORY + "/mix/withdraw")
 async def mix_approval(request: Request, project_id: str) -> Response:
     async for chunk in request.stream():
         if chunk:
             return error(400, "Expected empty body")
-    return await run_in_threadpool(mix_api.approval, request, project_id)
+    withdraw = get_route_path(request.scope).endswith("/withdraw")
+    return await run_in_threadpool(mix_api.approval, request, project_id, withdraw=withdraw)
 
 
 @router.get(_STORY + "/download")

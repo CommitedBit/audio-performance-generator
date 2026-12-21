@@ -1390,7 +1390,7 @@ clips, one hour of summed clip durations, 256 distinct recordings and
 512 MiB of total source data. MP3 decoding has a 60-second timeout
 per recording and a 256 MiB decoded file limit.
 
-### Preview and approve a Listener mix
+### Approve, replace or withdraw a Listener mix
 
 Open a saved project online as the Owner or an Editor with the
 individual **mix approval** grant. In **Listener mix**, choose
@@ -1398,20 +1398,34 @@ individual **mix approval** grant. In **Listener mix**, choose
 version on the approval button. If the timeline changes, the player
 keeps the audio you previewed and the editor shows the newer version.
 Choose **Approve version** to approve those exact bytes, or preview
-the newer saved version instead. Previewing alone leaves the previous
-approval in place. Withdrawal is still pending. Check the entire
-performance before sharing it.
+the newer saved version instead. Check the entire performance before
+sharing it.
+
+Listeners keep hearing the last approved version during a new preview.
+If a source is missing or saving the replacement fails, the previous
+approval stays in place. A successful approval switches to the new
+recording in a single transaction.
+
+To stop sharing immediately, choose **Withdraw version** for the version
+shown. This works even if a replacement is still rendering or a source
+is missing. It stops new playback requests without changing membership,
+the saved story or the recordings used to edit it. An open player stops
+when it next checks access. A withdrawal cannot recall delivered audio.
+To share again, preview and approve a version.
 
 The panel shows the approved version. A newer preview by the same
 account on another device supersedes its previous preview for that
-project. Approval invalidates all pending previews for that project.
-If another approver acts first, check the approved version and preview
-again. After an interrupted approval, use **Refresh approval** if shown
-or reopen the project to check the result.
+project. Approval and withdrawal invalidate all stored previews of that
+project. If another approver acts first, check the current status before
+trying again. After an interrupted approval or withdrawal, use **Refresh
+approval** if shown or reopen the project to check the result.
 
 The following requests use the same session and project headers as the
-private render. Both POST requests require the configured Origin and
-an empty body. Prefix paths with `/api` through the proxy.
+private render. All POST requests require the configured Origin and
+an empty body. Prefix paths with `/api` through the proxy. When an
+approval is in effect, successful status, preview and approval responses
+also return `X-Story-Approval-Tag`. This opaque quoted tag identifies
+one approval. It changes even if the same version is approved again.
 
 - `GET /v1/projects/{id}/mix/approval` returns `approved` as null or
   a receipt containing the quoted `version` and the WAV's `sha256`.
@@ -1427,6 +1441,12 @@ an empty body. Prefix paths with `/api` through the proxy.
   stored audio, then saves the approved WAV and returns its receipt in
   `approved`. It never renders again. A superseded, mismatched or consumed
   preview returns 409. A lost grant returns 403.
+- `POST /v1/projects/{id}/mix/withdraw` takes the exact approval tag in
+  `If-Match`, without a preview ID or waveform digest. A successful
+  withdrawal returns `{"approved":null}`. A missing tag returns 428.
+  A malformed tag returns 400. A stale tag or absent approval returns
+  409. A lost grant returns 403. A stale request cannot withdraw an
+  intervening approval.
 
 ### Listen to the approved performance
 

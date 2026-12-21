@@ -283,7 +283,13 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     Inspect network responses and storage for private text, samples,
     source audio and working revision data. Remove membership in a
     second session during playback and check that the player closes.
-    Withdrawal of an approval is still pending.
+  - Keep membership intact and try a replacement with a missing source.
+    Check that the earlier approval still plays. Restore the source,
+    approve its new preview and try withdrawing with the old approval
+    tag. A stale request must leave the replacement intact. Reopen the
+    editor and choose **Withdraw version** as the Owner or individually
+    authorized Editor. Recheck both states after a gateway restart.
+    Previews saved before withdrawal must no longer be usable.
   - Download a saved story in Projects as Owner and as individually
     granted full and guest Editors. Check the manifest at
     `GET /v1/projects/{project_id}/download` with both account and
