@@ -208,6 +208,10 @@ def _worker(job: Job) -> Iterator[tuple[sqlite3.Connection, tuple[str, ...]]]:
     if actor is None or actor.project_id is None or job._request_id is None:
         raise ValueError
     with catalog.connect(actor.path) as db:
+        # Purge removed the reservation, so no terminal update can release
+        # its lock. Only the worker that already holds it should close it.
+        if job._lease is not None and records.deleted(db, actor.project_id):
+            _release(job)
         _require_schema(db)
         yield db, (actor.project_id, actor.account_id, job._service, job.id, job._request_id)
 

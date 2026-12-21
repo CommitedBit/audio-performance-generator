@@ -129,12 +129,28 @@ def authorize_generation(
         return VoiceBinding(actor, row["id"], row["owner_id"], row["source_id"])
 
 
+def check_output_scope(actor: Actor) -> None:
+    # A model can finish long after the Owner has removed the story.
+    # Skip writing those bytes. Registration still checks again at commit.
+    if actor.project_id is not None:
+        with catalog.connect(actor.path, read_only=True) as db:
+            if records.deleted(db, actor.project_id):
+                raise PermissionError("Project unavailable")
+
+
 def record_audio(actor: Actor, source_id: str) -> None:
     # A completed job never attaches itself to the timeline. Keep its original
     # scope even when the requester was removed while the model was running.
     with catalog.connect(actor.path) as db:
         _require_schema(db)
+        if actor.project_id is not None and records.deleted(db, actor.project_id):
+            raise PermissionError("Project unavailable")
         media = records.register_media(db, actor.account_id, "audio", source_id)
+        # Legacy registration is idempotent. It must never give a retired
+        # source a fresh scope, even in a copy that can already play it.
+        retired = catalog.installed_table(db, 20, "retired_takes")
+        if retired and db.execute(f"SELECT 1 FROM {retired} WHERE media_id=?", (media,)).fetchone():
+            raise PermissionError("Recording unavailable")
         if actor.project_id is not None:
             db.execute("INSERT INTO private_takes VALUES (?, ?)", (media, actor.project_id))
 
@@ -199,7 +215,7 @@ def _audio(
     if actor.project_id is None:
         row = db.execute(
             "SELECT 1 FROM media m WHERE m.kind='audio' AND m.source_id=? AND m.owner_id=? "
-            "AND NOT EXISTS (SELECT 1 FROM private_takes t WHERE t.media_id=m.id)", args,
+            f"AND {story_audio.personal_audio(db)}", args,
         ).fetchone()
     else:
         role = roles.require(db, actor.account_id, actor.project_id, "readTimeline")

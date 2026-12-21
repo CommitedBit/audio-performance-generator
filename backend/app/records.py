@@ -7,6 +7,8 @@ import time
 from typing import Literal
 from uuid import uuid4
 
+from . import catalog
+
 
 def _check_account_id(value: str) -> None:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value):
@@ -54,6 +56,14 @@ def touch_project(db: sqlite3.Connection, project_id: str) -> None:
     )
 
 
+def deleted(db: sqlite3.Connection, project_id: str) -> bool:
+    # A stale client could otherwise recreate a deleted story after rollback.
+    table = catalog.installed_table(db, 20, "deleted_projects")
+    return table is not None and db.execute(
+        f"SELECT 1 FROM {table} WHERE project_id=?", (project_id,),
+    ).fetchone() is not None
+
+
 def create_project(db: sqlite3.Connection, owner_id: str, title: str, *, project_id: str | None = None) -> str:
     _check_account_id(owner_id)
     _check_name(title)
@@ -62,6 +72,8 @@ def create_project(db: sqlite3.Connection, owner_id: str, title: str, *, project
         project_id = uuid4().hex
     elif not valid_project_id(project_id):
         raise ValueError("invalid project id")
+    if deleted(db, project_id):
+        raise sqlite3.IntegrityError("Project ID unavailable")
     result = db.execute(
         "INSERT INTO projects (id, owner_id, title) "
         "SELECT ?, id, ? FROM accounts WHERE id = ? AND kind = 'full'",

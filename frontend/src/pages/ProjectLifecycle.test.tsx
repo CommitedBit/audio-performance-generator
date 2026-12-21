@@ -335,3 +335,273 @@ it('ignores a stale selection after a newer list replaced it in the same window'
   expect(send).toHaveBeenCalledTimes(2);
   expect(host.textContent).toMatch(/changed/i);
 });
+
+const purgeButton = 'Delete permanently Harbor';
+const purged = 'Project permanently deleted.';
+function supported(rows: unknown[] = [trash], mode = '1') {
+  const result = list(rows,mode);
+  result.headers.set('X-Story-Purge','1');
+  return result;
+}
+const deleted = (extra = {}, status = 204) => new Response(null,{status,headers:{
+  'Cache-Control':'no-store','X-Story-Purge':'1','X-Story-Project':'sea',...extra,
+}});
+async function inTrash(response = supported()) {
+  await mount(response);
+  await click('Trash');
+  return vi.spyOn(window,'confirm').mockReturnValue(true);
+}
+
+it('asks the Owner about every irreversible effect and sends nothing on cancel', async () => {
+  const confirm = await inTrash();
+  confirm.mockReturnValueOnce(false);
+  await click(purgeButton);
+  expect(confirm).toHaveBeenCalledOnce();
+  const message = confirm.mock.calls[0][0];
+  expect(message).toContain('Permanently delete Harbor?');
+  expect(message).toMatch(/cannot be undone/i);
+  expect(message).toMatch(/named versions/i);
+  expect(message).toMatch(/private drafts/i);
+  expect(message).toMatch(/takes/i);
+  expect(message).toMatch(/independent copies.*(stay|kept|unchanged|unaffected)/i);
+  expect(message).toMatch(/offline changes.*sync/i);
+  expect(send).toHaveBeenCalledOnce();
+  expect(titles()).toEqual(['Harbor']);
+  expect(button('Restore Harbor').disabled).toBe(false);
+});
+
+it('binds confirmation to the selected project when names coincide', async () => {
+  const confirm = await inTrash(supported([{...active,id:'twin'},trash]));
+  confirm.mockReturnValue(false);
+  await click('Delete permanently sea · Harbor');
+  expect(confirm.mock.calls[0][0]).toContain('Permanently delete sea · Harbor?');
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it('deletes exactly once with scoped preconditions and waits for a fresh library', async () => {
+  const confirm = await inTrash(supported([{...trash,stateVersion:17}]));
+  const finish = delayed();
+  const action = button(purgeButton);
+  act(() => { action.click(); action.click(); });
+  expect(confirm).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(titles()).toEqual(['Harbor']);
+  expect(button(purgeButton).disabled).toBe(true);
+  expect(button('Restore Harbor').disabled).toBe(true);
+  expect(host.textContent).not.toContain(purged);
+  const [url,init] = send.mock.calls[1];
+  expect(url).toBe('/api/v1/projects/sea/purge');
+  expect(init).toMatchObject({ method:'POST',cache:'no-store',redirect:'error',credentials:'same-origin',mode:'same-origin' });
+  expect([...new Headers(init?.headers)]).toEqual([['content-type','application/json'],
+    ['x-story-account','ada'],['x-story-project','sea']]);
+  expect(JSON.parse(String(init?.body))).toEqual({stateVersion:'17',confirmation:'delete-project-and-named-versions'});
+  const reload = delayed();
+  await act(async () => finish(deleted()));
+  expect(titles()).toEqual(['Harbor']);
+  expect(host.textContent).not.toContain(purged);
+  await act(async () => reload(supported([{...active,id:'twin',title:'Independent'}])));
+  expect(send.mock.calls.map(c=>c[0])).toEqual([path,url,path]);
+  expect(tab()).toBe('Trash');
+  expect(host.textContent).toContain(purged);
+  expect(titles()).toEqual([]);
+  expect(button(purgeButton)).toBeUndefined();
+  expect(vi.mocked(syncOffline).mock.calls.map(([rows])=>rows.map(r=>r.id))).toEqual([[],['twin']]);
+  expect(vi.mocked(inspectDownloads).mock.calls.map(([rows])=>rows.map(r=>r.id))).toEqual([[],['twin']]);
+  await click('Owned');
+  expect(button('Open Independent')).toBeDefined();
+});
+
+it('never purges automatically and limits the action to Owner Trash with both capabilities', async () => {
+  const confirm = vi.spyOn(window,'confirm').mockReturnValue(true);
+  await mount(supported([active,{...archived,id:'one',title:'Hill'},{...trash,id:'two',title:'Sea'}]));
+  expect(button('Delete permanently Harbor')).toBeUndefined();
+  await click('Archived');
+  expect(button('Delete permanently Hill')).toBeUndefined();
+  await click('Trash');
+  expect(button('Delete permanently Sea')).toBeDefined();
+  for (const response of [supported([trash],'0'),list([trash])]) {
+    send.mockResolvedValueOnce(response);
+    await click('Refresh projects');
+    expect(button(purgeButton)).toBeUndefined();
+  }
+  expect(confirm).not.toHaveBeenCalled();
+  expect(send.mock.calls.every(([,init])=>init?.method==='GET')).toBe(true);
+});
+
+it('retires an offline deletion choice until a fresh online check', async () => {
+  const confirm = await inTrash();
+  expect(button(purgeButton)).toBeDefined();
+  act(() => { window.dispatchEvent(new Event('offline')); });
+  expect(button(purgeButton)).toBeUndefined();
+  act(() => { window.dispatchEvent(new Event('online')); });
+  expect(button(purgeButton)).toBeUndefined();
+  send.mockResolvedValueOnce(supported());
+  await click('Refresh projects');
+  expect(button(purgeButton)).toBeDefined();
+  expect(confirm).not.toHaveBeenCalled();
+});
+
+it('does not block a clean editor already stopped by Trash', async () => {
+  const clean = {...store.getState().project,id:'sea'};
+  store.setState({project:clean,server:{role:'owner',id:'sea',accountId:'ada',revision:3,etag:'x',clean}});
+  await inTrash();
+  expect(store.getState().server?.liveStopped).toBe('denied');
+  send.mockResolvedValueOnce(deleted()).mockResolvedValueOnce(supported([]));
+  await click(purgeButton);
+  expect(host.textContent).toContain(purged);
+  expect(store.getState().server?.liveStopped).toBe('denied');
+});
+
+it.each(['timeline','queue','draft','saving','error','placement'])('protects unsaved %s before permanent deletion', async mode => {
+  const clean = {...store.getState().project,id:'sea'};
+  const confirm = await inTrash();
+  const drafts = await import('../store/useDrafts');
+  if (mode==='draft') vi.spyOn(drafts,'hasPendingDrafts').mockReturnValue(true);
+  act(() => store.setState({project:mode==='timeline'?{...clean,name:'Pending'}:clean,
+    server:{role:'owner',id:'sea',accountId:'ada',revision:3,etag:'x',clean,liveStopped:'denied',
+      placement:mode==='placement'?{phase:'retry',take:{kind:'speech',audioId:'a',duration:2,finishedAt:100}}:undefined},
+    saving:mode==='saving',saveError:mode==='error'?{message:'Error',retry:vi.fn()}:undefined,
+    pendingEdits:mode==='queue'?[{projectId:'sea',editId:'x',clipId:'c',baseRevision:3,kind:'gain',before:1,after:2}]:[]}));
+  await click(purgeButton);
+  expect(confirm).not.toHaveBeenCalled();
+  expect(send).toHaveBeenCalledOnce();
+  expect(host.querySelector('[role=alert]')?.textContent).toMatch(/unsaved|pending/i);
+});
+
+it.each(['offline','new work','changed listing','account'])('rechecks %s after deletion confirmation', async reason => {
+  const confirm = await inTrash();
+  confirm.mockImplementation(() => {
+    if (reason==='offline') window.dispatchEvent(new Event('offline'));
+    if (reason==='changed listing') localStorage.setItem('story.offline.check','another-tab');
+    if (reason==='account') expireAccount();
+    if (reason==='new work') {
+      const clean = {...store.getState().project,id:'sea'};
+      store.setState({project:{...clean,name:'New'},server:{role:'owner',id:'sea',accountId:'ada',revision:3,etag:'x',clean}});
+    }
+    return true;
+  });
+  await click(purgeButton);
+  expect(confirm).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledOnce();
+  expect(host.textContent).not.toContain(purged);
+});
+
+it.each([deleted({'X-Story-Project':'other'}),deleted({'X-Story-Purge':'0'}),deleted({'Cache-Control':'public'}),
+  deleted({'Content-Range':'bytes 0-0/1'}),deleted({},200),new Response('sensitive detail',{status:503})])(
+  'rejects incomplete deletion receipt %# without claiming success or repeating', async response => {
+    await inTrash();
+    send.mockResolvedValueOnce(response);
+    await click(purgeButton);
+    expect(host.querySelector('[role=alert]')?.textContent).toMatch(/deletion unconfirmed/i);
+    expect(host.textContent).not.toContain('sensitive');
+    expect(host.textContent).not.toContain(purged);
+    expect(button(purgeButton)).toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+it.each([409,403])('reports stale or denied deletion %i without a second post', async status => {
+  await inTrash();
+  send.mockResolvedValueOnce(new Response(null,{status}));
+  await click(purgeButton);
+  expect(host.querySelector('[role=alert]')?.textContent).toMatch(status===409?/changed/i:/access/i);
+  expect(host.textContent).not.toContain(purged);
+  send.mockResolvedValueOnce(supported([restored]));
+  await click('Refresh projects');
+  expect(button(purgeButton)).toBeUndefined();
+  expect(send.mock.calls.filter(([,init])=>init?.method==='POST')).toHaveLength(1);
+});
+
+it('reports a lost deletion reply as unconfirmed and refreshes without retrying', async () => {
+  await inTrash();
+  send.mockRejectedValueOnce(new Error('sensitive detail'));
+  await click(purgeButton);
+  expect(host.querySelector('[role=alert]')?.textContent).toMatch(/Deletion unconfirmed.*Refresh Projects.*Trash/);
+  expect(host.textContent).not.toContain('sensitive');
+  send.mockResolvedValueOnce(supported([]));
+  await click('Refresh projects');
+  expect(host.textContent).not.toContain(purged);
+  expect(send.mock.calls.filter(([,init])=>init?.method==='POST')).toHaveLength(1);
+});
+
+it.each(['navigation','logout','offline'])('drops late deletion after %s', async mode => {
+  await inTrash();
+  const finish = delayed();
+  await click(purgeButton);
+  if (mode==='logout') act(expireAccount);
+  if (mode==='navigation') act(() => root.render(null));
+  if (mode==='offline') act(() => { window.dispatchEvent(new Event('offline')); });
+  expect(send.mock.calls[1][1]?.signal?.aborted).toBe(true);
+  await act(async () => finish(deleted()));
+  expect(host.textContent).not.toContain(purged);
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
+it.each([active,archived,trash])('never reopens a deleted row in a contradictory refresh %#', async row => {
+  await inTrash();
+  send.mockResolvedValueOnce(deleted()).mockResolvedValueOnce(supported([row]));
+  await click(purgeButton);
+  expect(host.textContent).not.toContain(purged);
+  expect(host.querySelector('[role=alert]')).toBeTruthy();
+  expect(button(purgeButton)).toBeUndefined();
+  expect(vi.mocked(syncOffline)).toHaveBeenCalledOnce();
+  expect(vi.mocked(inspectDownloads)).toHaveBeenCalledOnce();
+  send.mockResolvedValueOnce(supported([row]));
+  await click('Refresh projects');
+  expect(syncOffline).toHaveBeenCalledOnce();
+  expect(inspectDownloads).toHaveBeenCalledOnce();
+});
+
+it('distinguishes a failed refresh after a valid deletion receipt', async () => {
+  await inTrash();
+  send.mockResolvedValueOnce(deleted()).mockRejectedValueOnce(new Error('sensitive'));
+  await click(purgeButton);
+  expect(host.querySelector('[role=alert]')?.textContent).toMatch(/deletion confirmed.*refresh projects/i);
+  expect(host.textContent).not.toContain('sensitive');
+  expect(host.textContent).not.toContain(purged);
+  expect(button(purgeButton)).toBeUndefined();
+  send.mockResolvedValueOnce(supported([]));
+  await click('Refresh projects');
+  expect(send.mock.calls.filter(([,init])=>init?.method==='POST')).toHaveLength(1);
+});
+
+it.each(['','unexpected'])('checks the actual 204 body when a browser exposes a stream (%#)', async body => {
+  await inTrash();
+  const response = new Response(body,{ headers:deleted().headers });
+  Object.defineProperty(response,'status',{ value:204 });
+  send.mockResolvedValueOnce(response).mockResolvedValueOnce(supported([]));
+  await click(purgeButton);
+  if (body) expect(host.querySelector('[role=alert]')?.textContent).toMatch(/deletion unconfirmed/i);
+  else expect(host.textContent).toContain(purged);
+});
+
+it('does not resume a stale list that arrived during a successful purge', async () => {
+  await inTrash();
+  const finish = delayed();
+  await click(purgeButton);
+  send.mockResolvedValueOnce(supported([restored]));
+  const concurrent = await listProjects(new AbortController().signal);
+  const access = downloadListing(concurrent,'ada')!;
+  expect(access.aborted).toBe(false);
+  send.mockResolvedValueOnce(supported([]));
+  await act(async () => finish(deleted()));
+  expect(access.aborted).toBe(true);
+  expect(offlineCheck(concurrent[0],'ada')).toBeUndefined();
+  expect(downloadListing(concurrent,'ada')).toBeUndefined();
+  expect(button(purgeButton)).toBeUndefined();
+});
+
+it('drops a delayed 204 body after sign-out', async () => {
+  await inTrash();
+  const response = deleted();
+  let finish!: () => void;
+  vi.spyOn(response,'arrayBuffer').mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve(new ArrayBuffer(0));
+  }));
+  send.mockResolvedValueOnce(response);
+  await click(purgeButton);
+  expect(send).toHaveBeenCalledTimes(2);
+  act(expireAccount);
+  await act(async () => finish());
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(host.textContent).not.toContain(purged);
+});

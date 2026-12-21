@@ -261,6 +261,8 @@ def _run_generation(
                 # No frames is no audio -- e.g. an error page served as mp3.
                 raise SilentOutputError(f"mp3 from {result.provider_id} contains no audio frames") from exc
 
+        if job._actor is not None:
+            media_access.check_output_scope(job._actor)
         audio_id = storage.save_audio(
             result.audio,
             suffix=".mp3" if result.mime == "audio/mpeg" else ".wav",

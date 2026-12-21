@@ -270,6 +270,13 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     The history scan holds the writer while reconstructing revisions.
     Check long gaps across expiry. A missing comparison must stop a merge.
     Older catalogs still support snapshot saves.
+  - In a disposable catalog at version 20, copy a mix with a placed
+    take. Move the original to Trash, cancel permanent deletion, then
+    restore and trash it again. The earlier confirmation must fail.
+    Confirm the new one as Owner. Check the copy still plays after
+    signing in again. Retry an offline save and finish a pending job.
+    Neither can recreate the original. Check the recording has not
+    appeared in the creator's personal library, even when parked at 19.
   - With catalog 19, archive and reopen a shared story while listening
     to the approved mix. Move it to Trash. Check the Editor, Viewer,
     Listener and an old invitation have lost access. Verify the separate

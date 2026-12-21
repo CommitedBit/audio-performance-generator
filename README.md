@@ -565,6 +565,16 @@ stop until you reapply nineteen. Older binaries reject this parked catalog.
 To use older binaries, restore a matching backup in isolation and
 reconcile suspensions, edits and permissions before enabling access.
 
+Version twenty adds permanent deletion. Stop writers, back up the
+catalog and media together and test `catalog.migrate(path)` on a copy
+before updating the gateway, workers and editor together. To disable
+new deletions with these binaries, use `catalog.migrate(path, target=19)`.
+It preserves the restrictions on deleted IDs and retired recordings.
+Reapplying twenty enables deletion again. Neither step recovers deleted
+projects. Older binaries reject the parked schema. If restoring an earlier
+backup, keep it isolated until subsequent deletions, permissions and
+edits have been reconciled.
+
 Downgrading to eight parks the history. The current gateway can still
 open documents but refuses full saves and track renames on saved stories
 until version nine is active again. Downgrading to seven also parks
@@ -1117,6 +1127,31 @@ or `restore` and the listed counter in `stateVersion`. A 200 reply
 contains `id`, `state` and the next numeric `stateVersion`. A stale
 counter or incompatible transition returns 409. This counter advances
 independently of timeline edits, even when returning to the active list.
+
+### Delete a project permanently
+
+While online, open **Projects → Trash** as the Owner. Choose **Delete
+permanently**, check the project name and confirm. Cancel to keep the
+story in Trash. There is no undo after confirmation. This removes the
+timeline, named versions, drafts, invitations, permissions, mixes and
+generation records for everyone on that project. Pending results and
+offline edits will no longer sync. If the reply is lost, refresh Projects
+to see whether the story is still in Trash.
+
+Independent copies keep their own playback rights. Personal recordings
+and voice samples stay in their libraries. The catalog keeps the deleted
+project ID and deletion time to prevent reuse. It also marks retired
+take IDs so those recordings cannot appear in a personal library.
+Deletion leaves the underlying media files and sidecars in place.
+It cannot erase earlier backups or downloads on someone else's device.
+
+When the library advertises `X-Story-Purge: 1`, send
+`POST /v1/projects/{id}/purge` with the same session, origin and scope
+headers as a lifecycle change. Send just the JSON strings `stateVersion`
+from the current Trash entry and `confirmation` set to
+`delete-project-and-named-versions`. A successful 204 has no body and
+returns `X-Story-Purge: 1` and the matching `X-Story-Project`. A 409
+requires a fresh check of the project's state and a new decision.
 
 ### Make an independent copy
 
