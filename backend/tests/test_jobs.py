@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import threading
 
+import pytest
+
 from app.jobs import REMOTE_CONCURRENCY, JobQueue, JobStatus
 
 
@@ -78,6 +80,63 @@ async def test_cancel_only_works_while_queued():
     await q.wait_for(running, timeout=5)
     await asyncio.sleep(0.05)
     assert ran == []
+
+
+async def test_cancel_before_first_worker_tick_is_already_terminal():
+    q = JobQueue()
+    job = q.submit("speech", lambda job: {"audio_id": "unexpected"})
+    assert q.cancel(job.id)
+    assert job.finished_at is not None
+    assert await q.wait_for(job) is job
+    assert job.status is JobStatus.CANCELLED and job.started_at is None
+
+
+async def test_cancelling_queued_speech_returns_the_job_to_its_waiter():
+    q = JobQueue(max_concurrent=1)
+    gate = threading.Event()
+    ran = threading.Event()
+    music = q.submit("music", _blocking(gate))
+    try:
+        await _until(lambda: music.status is JobStatus.RUNNING)
+        speech = q.submit("speech", lambda job: ran.set() or {})
+        waiter = asyncio.create_task(q.wait_for(speech, timeout=5))
+        await asyncio.sleep(0)  # Let the inline request start waiting before DELETE.
+        assert speech.status is JobStatus.QUEUED and not waiter.done()
+        assert q.cancel(speech.id)
+        assert await asyncio.wait_for(waiter, timeout=2) is speech
+        assert music.status is JobStatus.RUNNING
+        assert speech.status is JobStatus.CANCELLED
+        assert speech.finished_at is not None
+        assert speech.started_at is None and speech.audio_id is None
+    finally:
+        gate.set()
+        await q.wait_for(music, timeout=5)
+    assert not ran.is_set()
+
+
+@pytest.mark.parametrize("cancel_job", [False, True])
+async def test_cancelling_the_waiter_is_independent_of_the_job(cancel_job):
+    q = JobQueue(max_concurrent=1)
+    gate = threading.Event()
+    music = q.submit("music", _blocking(gate))
+    try:
+        await _until(lambda: music.status is JobStatus.RUNNING)
+        speech = q.submit("speech", lambda job: {"audio_id": "voice"})
+        waiter = asyncio.create_task(q.wait_for(speech, timeout=5))
+        await asyncio.sleep(0)
+        assert speech.status is JobStatus.QUEUED and not waiter.done()
+        if cancel_job:
+            assert q.cancel(speech.id)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert speech.status is (JobStatus.CANCELLED if cancel_job else JobStatus.QUEUED)
+    finally:
+        gate.set()
+        await q.wait_for(music, timeout=5)
+    if not cancel_job:
+        await q.wait_for(speech, timeout=5)
+        assert speech.status is JobStatus.DONE and speech.audio_id == "voice"
 
 
 async def test_errors_keep_the_exception_type():
