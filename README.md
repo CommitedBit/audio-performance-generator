@@ -273,9 +273,10 @@ read or upload voice-clone reference samples.
 
 Several failure modes here produce a clean exit code and unusable audio: an
 amplitude-collapsed decode, a deprecated TensorRT engine, a model on the wrong
-device. Every generated clip is checked for an RMS floor and for being a
-constant signal, and the job **fails** rather than storing silence and
-reporting success.
+device. The service checks each generated WAV for a minimum overall RMS
+level and variation over time in at least one channel. If both stereo
+channels are stuck at different constant levels, the job **fails** before
+the service stores the clip.
 
 The same rule applies to the stack as a whole:
 

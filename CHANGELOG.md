@@ -11,6 +11,8 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ### Fixed
 - Cancelling queued speech now returns the cancelled job and its finish time
   to the waiting speech request instead of interrupting that request.
+- Reject generated WAVs with a different constant level in each channel.
+  A stereo clip can still carry sound on just one side.
 
 ## [0.3.2] - 2026-11-07
 
