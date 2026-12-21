@@ -38,7 +38,8 @@ const reasons = {
 
 function clipLocation(clip: Clip, tracks: Track[]): string {
   const track = tracks.find(t => t.id === clip.trackId);
-  const where = `${track?.name ?? clip.trackId} at ${clip.start}s`;
+  const seconds = clip.projectId ? clip.start : Number(clip.start.toFixed(3));
+  const where = `${track?.name ?? clip.trackId} at ${seconds}s`;
   // The label can be an entire speech. Leave room for the recovery steps.
   const label = Array.from(clip.label?.trim() ?? '');
   if (!label.length) return where;
@@ -56,7 +57,23 @@ function sameStory(a: OpenStory, b: OpenStory) {
 
 // One engine, and so one AudioContext, for the page. Made per Timeline mount,
 // each visit to the editor opened another context and none was ever closed.
-const engine = new AudioEngine(loadClipAudio);
+const engine = new AudioEngine(async (clip, ...options) => {
+  if (clip.projectId) return loadClipAudio(clip, ...options);
+  try {
+    return await loadClipAudio(clip, ...options);
+  } catch (err) {
+    // Once the parallel loads reject, the player no longer knows which clip failed.
+    if (!(err instanceof Error) || err.name === 'AbortError') throw err;
+    const where = clipLocation(clip, useProjectStore.getState().project.tracks);
+    if (err instanceof ApiError) {
+      const reason = err.status === 404
+        ? 'Audio missing on the server. Restore the audio file and press Play again.'
+        : err.message;
+      throw new ApiError(err.status, `${where} — ${reason}`);
+    }
+    throw new Error(`${where} — ${err.message}`, { cause: err });
+  }
+});
 
 // Decoded audio can remain in the page's engine even after leaving the editor.
 function stopPrivateAudio() {
