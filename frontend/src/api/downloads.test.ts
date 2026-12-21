@@ -8,6 +8,8 @@ import type { LibraryProject } from './library';
 import { downloadProject, inspectDownloads } from './downloads';
 
 vi.mock('./editorShell', () => ({ prepareEditor: vi.fn() }));
+const pendingWork = vi.hoisted(() => vi.fn(async () => false));
+vi.mock('./offlineWork', () => ({ hasWork: pendingWork }));
 vi.mock('./offlineLibrary', () => ({ rememberDownloads: vi.fn(async () => {}), editorWindow: 7 * 86400000 }));
 const disk = vi.hoisted(() => ({
   open: vi.fn(), get: vi.fn(), put: vi.fn(), abort: vi.fn(), commit: vi.fn(),
@@ -48,6 +50,23 @@ function download(item: LibraryProject = row, signal = new AbortController().sig
   return downloadProject(item, signal);
 }
 
+it('leaves a download with local edits untouched before claiming another attempt', async () => {
+  pendingWork.mockResolvedValueOnce(true);
+  await expect(download()).rejects.toThrow(/sync.*local changes/i);
+  expect(pendingWork).toHaveBeenCalledWith(user.id, row.id, expect.any(AbortSignal));
+  expect(disk.put).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('excludes replacement while an offline editing window holds this account and story', async () => {
+  const request = vi.fn((_key, _options, run) => run(null));
+  vi.stubGlobal('navigator', { locks: { request } });
+  await expect(download()).rejects.toThrow(/another window/);
+  expect(request).toHaveBeenCalledWith('story-download/ada/sea', { mode: 'shared', ifAvailable: true }, expect.any(Function));
+  expect(disk.put).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+});
+
 let destination: string[];
 let old: unknown;
 let pending: unknown;
@@ -55,7 +74,17 @@ let onRead: () => void;
 let onWrite: () => void;
 let inspect: (value: unknown) => unknown;
 
+it('requires cross-window exclusion before modifying a download', async () => {
+  vi.stubGlobal('navigator', {});
+  await expect(download()).rejects.toThrow(/Web Locks/);
+  expect(disk.put).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+});
+
 beforeEach(async () => {
+  vi.stubGlobal('navigator', { locks: {
+    request: (_key: string, _options: unknown, acquire: (lock: object) => Promise<void>) => acquire({}),
+  } });
   for (const fn of [disk.get, disk.put, disk.commit, disk.abort, vi.mocked(prepareEditor)]) fn.mockClear();
   vi.stubGlobal('fetch', send.mockReset().mockRejectedValue(new Error('unexpected request')));
   queue(Response.json(user));

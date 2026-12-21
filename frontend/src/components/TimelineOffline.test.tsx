@@ -221,3 +221,121 @@ it('keeps offline diagnostics out of online project playback', async () => {
   await click('Play');
   expect(alert()).toBe('Playback failed. Press Play again.');
 });
+
+const renderEditable = (editable: boolean) => act(async () => {
+  root.render(<Timeline offline={{ load, signal: visit.signal, editable }} />);
+});
+const spoken = () => host.querySelector<HTMLElement>('.clip[title="Speak"]')!;
+const pointer = (type: string, x: number, target: EventTarget = document) => act(() => {
+  target.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, isPrimary: true, clientX: x }));
+});
+
+function begin(delta: number, handle?: 'left' | 'right') {
+  const target = handle ? spoken().querySelector('.' + handle + '-handle') : spoken();
+  expect(target).not.toBeNull();
+  pointer('pointerdown', 100, target!);
+  pointer('pointermove', 100 + delta);
+}
+
+function permit(role: 'editor' | 'owner' = 'editor') {
+  store.setState({ server: { ...store.getState().server!, role, revision: 8, editReceipts: true } });
+}
+
+it.each(['editor', 'owner'] as const)('records one stable edit per offline %s gesture and plays the result', async role => {
+  permit(role);
+  await renderEditable(true);
+  expect(host.querySelector('.timeline')?.getAttribute('data-readonly')).toBe('false');
+  begin(50);
+  expect(spoken().style.left).toBe('50px');
+  expect(store.getState().pendingEdits).toEqual([]);
+  pointer('pointerup', 150);
+  const first = store.getState().pendingEdits[0];
+  begin(25, 'left');
+  pointer('pointerup', 125);
+  begin(-25, 'right');
+  pointer('pointerup', 75);
+  const { pendingEdits, project: edited, server } = store.getState();
+  const ref = { projectId: 'p', clipId: 'line', baseRevision: 8,
+    editId: expect.stringMatching(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/) };
+  expect(pendingEdits).toEqual([
+    { ...ref, kind: 'move', before: 0, after: 0.5 },
+    { ...ref, kind: 'trimStart', before: 0.25, after: 0.5 },
+    { ...ref, kind: 'trimEnd', before: 1.25, after: 1 },
+  ]);
+  expect(new Set(pendingEdits.map(edit => edit.editId)).size).toBe(3);
+  expect(pendingEdits[0].editId).toBe(first.editId);
+  expect(edited.clips[1]).toMatchObject({ start: 0.75, offset: 0.5, duration: 1 });
+  expect(server?.clean).toBe(project);
+  expect(project.clips[1]).toMatchObject(line);
+  await click('Play');
+  expect(sources.map(s => s.start.mock.calls[0])).toEqual([[1.5, 0, 2], [1.75, 0.5, 1], [3.5, 1, 1]]);
+  await click('Stop');
+  expect(store.getState().pendingEdits).toBe(pendingEdits);
+  expect(loadClipAudio).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('never advertises offline movement even with stale live flags', async () => {
+  vi.spyOn(accounts, 'currentSession', 'get').mockReturnValue({ id: 'ada', name: 'Ada', kind: 'full', admin: false });
+  permit();
+  store.setState({ server: { ...store.getState().server!, liveVisit: Symbol(), activity: true } });
+  await renderEditable(true);
+  begin(80);
+  expect(spoken().style.left).toBe('80px');
+  expect(store.getState().gesture).toBeUndefined();
+  pointer('pointercancel', 180);
+  expect(spoken().style.left).toBe('0px');
+  expect(store.getState().pendingEdits).toEqual([]);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each(['abort', 'lock'])('discards the held offline move on %s before the pointer releases', async cause => {
+  permit();
+  await renderEditable(true);
+  begin(70);
+  expect(spoken().style.left).toBe('70px');
+  if (cause === 'abort') {
+    act(() => {
+      visit.abort();
+      document.dispatchEvent(new PointerEvent('pointerup', { pointerId: 7, clientX: 170 }));
+    });
+  } else {
+    await renderEditable(false);
+  }
+  expect(spoken().style.left).toBe('0px');
+  expect(host.querySelector('.left-handle')).toBeNull();
+  pointer('pointerup', 170);
+  expect(store.getState().project).toBe(project);
+  expect(store.getState().pendingEdits).toEqual([]);
+});
+
+it('requires explicit consent, a matching editable story and edit receipts before offline changes', async () => {
+  permit();
+  await mount();
+  expect(host.querySelector('.left-handle')).toBeNull();
+  const editor = store.getState().server!;
+  for (const server of [undefined, { ...editor, role: 'viewer' as const }, { ...editor, id: 'other' },
+    { ...editor, liveStopped: 'denied' as const }, { ...editor, editReceipts: false }]) {
+    await act(async () => store.setState({ server }));
+    await renderEditable(true);
+    expect(host.querySelector('.left-handle')).toBeNull();
+    pointer('pointerdown', 100, spoken());
+    pointer('pointermove', 130);
+    pointer('pointerup', 130);
+    expect(store.getState().project).toBe(project);
+  }
+});
+
+it('refuses new offline pointer events between abort and rendering the lock', async () => {
+  permit();
+  await renderEditable(true);
+  act(() => {
+    visit.abort();
+    for (const type of ['pointerdown', 'pointermove', 'pointerup']) {
+      spoken().dispatchEvent(new PointerEvent(type, {
+        bubbles: true, isPrimary: true, pointerId: 1, clientX: type === 'pointerdown' ? 100 : 180,
+      }));
+    }
+  });
+  expect(store.getState().pendingEdits).toEqual([]);
+});

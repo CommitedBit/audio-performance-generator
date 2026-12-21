@@ -1,6 +1,8 @@
 import { newId } from '../lib/id';
 import { sealPackage, verifyPackage } from './packageIntegrity';
 import { packageState } from './packageStore';
+import { holdDownload } from './downloadLock';
+import { hasWork } from './offlineWork';
 import { accountSignal, inspectionSignal } from './accountScope';
 import { accountRequest, currentSession } from './accounts';
 import { validVariants, type DraftKind, type Variant } from './drafts';
@@ -202,10 +204,19 @@ export async function downloadProject(item: LibraryProject, cancel: AbortSignal)
   const accountId = currentSession.id;
   const signal = AbortSignal.any([cancel, accountSignal()]);
   const token = newId();
+  const lock = new AbortController();
   let staging = false;
   try {
     signal.throwIfAborted();
     if (await prepareEditor() !== 'ready') throw new DownloadError('Prepare the offline editor before downloading.');
+    const access = await holdDownload(accountId, item.id, 'shared', AbortSignal.any([signal, lock.signal]));
+    if (access === 'unavailable') throw new DownloadError('Downloads need a browser with Web Locks.', false);
+    if (access === 'busy') {
+      throw new DownloadError('This download is open in another window. Close it and retry.');
+    }
+    if (await hasWork(accountId, item.id, signal)) {
+      throw new DownloadError('Sync your local changes before replacing this download.', false);
+    }
     // Claim the attempt before the network wait. Otherwise a delayed
     // first response could hide a newer tab's already verified download.
     await packageState(accountId, item.id, signal, () => ({ attempt: { token } }));
@@ -237,5 +248,7 @@ export async function downloadProject(item: LibraryProject, cancel: AbortSignal)
     }
     if (error instanceof DownloadError) throw error;
     throw new DownloadError(staging ? storage : 'Download failed. Check your connection and browser storage, then try again.');
+  } finally {
+    lock.abort();
   }
 }

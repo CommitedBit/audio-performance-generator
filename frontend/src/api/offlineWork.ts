@@ -1,0 +1,190 @@
+import { createStore, promisifyRequest } from 'idb-keyval';
+import { newId } from '../lib/id';
+import { MIN_CLIP_SECONDS } from '../lib/trim';
+import { applyEdit, sameTiming, type TimelineEdit } from '../store/timelineEdits';
+import type { Clip, Project } from '../types/timeline';
+import { validVariants, type DraftKind, type Submission, type Variant } from './drafts';
+import type { OfflineRef } from './offlineFiles';
+
+export type WorkBase = {
+  accountId: string; ref: OfflineRef; project: Project; drafts: Record<DraftKind, Variant[]>; etag: string;
+};
+export type OfflineWork = {
+  edits: readonly TimelineEdit[];
+  drafts: Partial<Record<DraftKind, Submission[]>>;
+};
+type Restored = { work: OfflineWork; generation?: string; project: Project };
+
+export class OfflineWorkError extends Error {}
+
+function check(valid: unknown): asserts valid {
+  if (!valid) throw new OfflineWorkError('Local changes do not match this download. Keep the browser data and reopen the original project.');
+}
+
+function record(item: unknown, size?: number) {
+  return item && typeof item === 'object' && Object.getPrototypeOf(item) === Object.prototype &&
+    (size === undefined || Object.keys(item).length === size);
+}
+
+function list(items: unknown) {
+  if (!Array.isArray(items)) return false;
+  const keys = Object.keys(items);
+  return keys.length === items.length && keys.every((key, index) => key === String(index));
+}
+
+function uuid(id: unknown) {
+  return typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id);
+}
+
+// The same before values and trim bounds must still be valid when this
+// sequence is eventually submitted to the server.
+function replay(clip: Clip, edit: TimelineEdit) {
+  const { kind, before, after } = edit;
+  const minimum = Math.min(MIN_CLIP_SECONDS, clip.duration);
+  const source = clip.sourceDuration!;
+  if (kind === 'timing') {
+    check(record(before, 3) && record(after, 3) && sameTiming(clip, before) && !sameTiming(before, after));
+    check([after.start, after.offset, after.duration].every(n => Number.isFinite(n) && n >= 0));
+  } else {
+    check(['move', 'trimStart', 'trimEnd', 'gain', 'fadeIn', 'fadeOut'].includes(kind));
+    const field = kind === 'move' ? 'start' : kind === 'trimStart' ? 'offset' : kind === 'trimEnd' ? 'duration' : kind;
+    check(before === clip[field] && Number.isFinite(after) && after >= 0 && after !== before);
+    if (kind === 'trimStart') {
+      check(after >= clip.offset - Math.min(clip.start, clip.offset) && after <= clip.offset + (clip.duration - minimum));
+    }
+    if (kind === 'trimEnd') check(after <= Math.max(minimum, source - clip.offset));
+  }
+  const next = applyEdit(clip, edit);
+  check(next.duration >= minimum && next.offset < source && next.offset + next.duration - source <= 1e-9 &&
+    Number.isFinite(next.start + next.duration) && Number.isFinite(next.fadeIn! + next.fadeOut!));
+  return next;
+}
+
+function restore(base: WorkBase, work: OfflineWork): Project {
+  check(record(work, 2) && list(work.edits) && record(work.drafts));
+  const ids = new Set<string>();
+  const clips = new Map(base.project.clips.map(clip => [clip.id, clip]));
+  for (const edit of work.edits) {
+    check(record(edit, 7) && edit.projectId === base.ref.id && edit.baseRevision === base.ref.revision &&
+      uuid(edit.editId) && !ids.has(edit.editId));
+    ids.add(edit.editId);
+    const clip = clips.get(edit.clipId);
+    check(clip);
+    clips.set(clip.id, replay(clip, edit));
+  }
+  for (const [kind, items] of Object.entries(work.drafts)) {
+    check((kind === 'voice' || kind === 'music' || kind === 'sfx') && list(items));
+    const targets = new Map<string | null, number>(base.drafts[kind].map(v => [v.id, v.revision]));
+    targets.set(null, 0);
+    for (const item of items) {
+      check(record(item, 4) && uuid(item.requestId) && !ids.has(item.requestId) &&
+        targets.has(item.id) && targets.get(item.id) === item.revision);
+      ids.add(item.requestId);
+      targets.delete(item.id);
+      const { value } = item;
+      check(record(value, 2) && record(value.settings, 3) && validVariants([{ ...value, id: 'local', revision: 1 }]));
+      check(![value.text, value.settings.model, value.settings.voice].some(s => /[\uD800-\uDFFF]/u.test(s)));
+    }
+  }
+  return { ...base.project, clips: [...clips.values()] };
+}
+
+function read(base: WorkBase, cursor: IDBCursorWithValue | null): Restored {
+  if (!cursor) return { work: { edits: [], drafts: {} }, project: base.project };
+  const row = cursor.value;
+  check(record(row, 8) && row.format === 1 && row.accountId === base.accountId && row.projectId === base.ref.id &&
+    row.revision === base.ref.revision && row.integrity === base.ref.integrity && row.etag === base.etag &&
+    uuid(row.generation));
+  return { work: row.work, generation: row.generation, project: restore(base, row.work) };
+}
+
+let database: ReturnType<typeof createStore> | undefined;
+
+async function transaction<T>(
+  key: string[], signal: AbortSignal, mode: 'readonly' | 'readwrite',
+  handle: (cursor: IDBCursorWithValue | null, store: IDBObjectStore) => T,
+): Promise<T> {
+  signal.throwIfAborted();
+  const open = database ??= createStore('story-offline-work', 'work');
+  const limit = new AbortController();
+  const stop = AbortSignal.any([signal, limit.signal]);
+  // A blocked open need not fire an error. Retrying must get a new connection.
+  const timer = setTimeout(() => {
+    if (database === open) database = undefined;
+    limit.abort();
+  }, 30_000);
+  let cancel!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    cancel = () => reject(stop.reason);
+    stop.addEventListener('abort', cancel, { once: true });
+  });
+  try {
+    const result = open(mode, async store => {
+      stop.throwIfAborted();
+      const tx = store.transaction;
+      const abort = () => {
+        try { tx.abort(); } catch { /* Already complete. */ }
+      };
+      stop.addEventListener('abort', abort, { once: true });
+      let error: unknown;
+      let value!: T;
+      try {
+        // Cursor distinguishes a corrupt undefined value from an absent key.
+        // Compare and put in this callback while the transaction is active.
+        const request = store.openCursor(key);
+        request.onsuccess = () => {
+          if (stop.aborted) return;
+          try { value = handle(request.result, store); }
+          catch (cause) { error = cause; abort(); }
+        };
+        await promisifyRequest(tx);
+        return value;
+      } catch (cause) {
+        throw error ?? cause;
+      } finally {
+        stop.removeEventListener('abort', abort);
+      }
+    });
+    const value = await Promise.race([result, cancelled]);
+    stop.throwIfAborted();
+    return value;
+  } catch (cause) {
+    signal.throwIfAborted();
+    if (cause instanceof OfflineWorkError) throw cause;
+    if (cause instanceof DOMException && cause.name === 'QuotaExceededError') {
+      throw new OfflineWorkError('Browser storage is full. Free space and retry saving.');
+    }
+    throw new OfflineWorkError('Browser storage is unavailable. Allow storage and try again.');
+  } finally {
+    stop.removeEventListener('abort', cancel);
+    clearTimeout(timer);
+  }
+}
+
+export function hasWork(accountId: string, projectId: string, signal: AbortSignal) {
+  return transaction([accountId, projectId], signal, 'readonly', cursor => !!cursor);
+}
+
+export function readWork(base: WorkBase, signal: AbortSignal) {
+  return transaction([base.accountId, base.ref.id], signal, 'readonly', cursor => read(base, cursor));
+}
+
+export async function writeWork(
+  base: WorkBase, work: OfflineWork, expected: string | undefined, signal: AbortSignal,
+): Promise<string> {
+  signal.throwIfAborted();
+  const { accountId, ref: { id: projectId, revision, integrity }, etag } = base;
+  const key = [accountId, projectId];
+  let snapshot: OfflineWork;
+  try { snapshot = structuredClone(work); }
+  catch { throw new OfflineWorkError('Could not save these changes. Check your edits and try again.'); }
+  restore(base, snapshot);
+  return transaction(key, signal, 'readwrite', (cursor, store) => {
+    if (read(base, cursor).generation !== expected) {
+      throw new OfflineWorkError('Another window changed this project. Reopen it before saving again.');
+    }
+    const generation = newId();
+    store.put({ format: 1, accountId, projectId, revision, integrity, etag, generation, work: snapshot }, key);
+    return generation;
+  });
+}

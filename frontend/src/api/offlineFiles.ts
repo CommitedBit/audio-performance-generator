@@ -111,5 +111,5 @@ export async function openOffline(accountId: string, ref: OfflineRef, signal: Ab
   checkTime(saved.role, saved.checkedAt);
   const project = timeline(saved.document, expected.id);
   const load = loader(accountId, expected, signal, project, saved.checkedAt) satisfies LoadAudio;
-  return { project, load, checkedAt: saved.checkedAt };
+  return { project, load, checkedAt: saved.checkedAt, etag: saved.etag, drafts: saved.drafts };
 }

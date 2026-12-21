@@ -919,8 +919,25 @@ Bookmark `/projects` or `/` without a query string. Reopen that address in
 the same browser profile, with the same scheme, host and port, even after
 closing all windows. When the server cannot be reached, choose **Open
 offline** beside the saved story. Confirm its title and revision. Use
-**Play**, **Stop** and **Close project**. Offline playback is read-only.
+**Play**, **Stop** and **Close project**. With Web Locks available, you
+can also move and trim clips, adjust gain and fades, and write dialogue,
+music and sound effect drafts. Select a version to continue an alternate
+draft. Each version keeps its downloaded settings. Generation needs a
+connection. Only one window can edit a download at a time.
 Without an eligible download the editor opens with an empty timeline.
+
+Wait for **Saved on this device** before closing. This confirms the
+browser finished saving. **Waiting to sync with server** means that
+other devices still see the server version. This build has no upload
+step for offline changes yet. Reopen offline in the same browser to
+resume. **Retry** checks the session only.
+
+If a save fails, keep the window open, check browser storage and choose
+**Retry save**. Locking after a failed save asks before dropping unsaved
+work. A fresh download cannot replace one with local changes. Keep the
+original browser data even if access expires, the server revision changes
+or a recording needs repair. Those events can hide the download until
+renewal, reconciliation or repair is available.
 
 If a recording is missing or damaged, the editor identifies the affected
 recording when possible and avoids playing a partial mix. Reconnect and
@@ -929,7 +946,7 @@ choose **Retry** to check your session. In **Owned** or **Shared**, choose
 disconnecting again. Editors need a fresh download after seven days.
 
 This browser remembers the last verified library. Anyone using that
-unlocked profile while offline can see and play its downloads. Use
+unlocked profile while offline can see private drafts and edit downloads. Use
 **Lock downloads** before handing over the device. To resume, reconnect,
 sign in if needed and open **Projects** so it can check access and files.
 Signing out also locks downloads. Neither action erases the files on disk.
