@@ -19,6 +19,7 @@ import os
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from starlette.routing import get_route_path
 
 # Probes and CORS preflight must work without a key.
 OPEN_PATHS = frozenset({"/health", "/health/ready", "/docs", "/openapi.json", "/redoc"})
@@ -26,7 +27,8 @@ OPEN_PATHS = frozenset({"/health", "/health/ready", "/docs", "/openapi.json", "/
 
 async def api_key_middleware(request: Request, call_next):
     expected = os.getenv("API_KEY") or ""
-    if not expected or request.url.path in OPEN_PATHS or request.method == "OPTIONS":
+    # ASGI mounts retain the public prefix. Match the exact route the router sees.
+    if not expected or get_route_path(request.scope) in OPEN_PATHS or request.method == "OPTIONS":
         return await call_next(request)
 
     supplied = request.headers.get("x-api-key") or ""

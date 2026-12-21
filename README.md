@@ -551,6 +551,13 @@ device to someone else.
    closes unsaved timelines and prompts in tabs that share the session.
    This editor has no durable draft recovery yet.
 
+The bundled nginx proxy strips `/api` before forwarding requests. If you
+mount the gateway under `/api` in an ASGI application, let the server set
+the mount prefix in `root_path`. Invitations, projects and voice permissions
+use the same route inside the mount. Check `/api/health` for liveness and
+`/api/health/ready` for gateway readiness. Neither probe needs an account
+or a service key. Readiness can return 503 while the gateway is alive.
+
 The gateway serves `GET`, `POST` and `DELETE` at `/v1/session`. The browser
 uses a Secure, HttpOnly, SameSite=Strict cookie. Sessions expire after
 12 hours, including when the browser stays open. The gateway stores token

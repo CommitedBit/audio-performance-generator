@@ -7,6 +7,7 @@ from pathlib import Path
 from fastapi import APIRouter, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from starlette.routing import get_route_path
 
 from . import catalog, invitations, permission_api, project_access, records, roles, sessions
 from .session_api import COOKIE, NO_STORE, configuration, error, json_fields
@@ -115,7 +116,9 @@ async def project_resource(request: Request, project_id: str) -> Response:
 @router.post(INVITE)
 @router.post(ACCEPT)
 async def project_command(request: Request) -> Response:
-    return await _serve(request, request.scope["path"], None)
+    # Use the same path as gateway_auth. A mounted invitation otherwise
+    # passes routing and then fails dispatch with an invalid-request error.
+    return await _serve(request, get_route_path(request.scope), None)
 
 
 async def _serve(request: Request, route: str, project_id: str | None) -> Response:
