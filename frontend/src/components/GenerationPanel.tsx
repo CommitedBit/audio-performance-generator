@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiError,
   type Capability,
@@ -100,7 +100,9 @@ export default function GenerationPanel() {
     }
   }
 
-  useEffect(() => () => abortRef.current?.abort(), []);
+  // Retire the request during the commit, before a pending promise can
+  // write into the shared store. Ordinary clip edits keep the tracks.
+  useLayoutEffect(() => () => abortRef.current?.abort(), [project.id, project.tracks]);
 
   const handleGenerate = async () => {
     const prompt = text.trim();
@@ -121,6 +123,12 @@ export default function GenerationPanel() {
 
     const ac = new AbortController();
     abortRef.current = ac;
+    // The store can change before React commits. A reopened project
+    // can reuse every id, but it has a new set of tracks.
+    const isCurrent = () => {
+      const current = useProjectStore.getState().project;
+      return !ac.signal.aborted && current.id === project.id && current.tracks === project.tracks;
+    };
     setStartedAt(Date.now());
     setNow(Date.now());
     setBusy(true);
@@ -141,16 +149,21 @@ export default function GenerationPanel() {
         ac.signal,
         setJob
       );
-      // Best effort when the server kept the audio: see saveBlob.
+      if (!isCurrent()) return;
+      // Neither IndexedDB nor decoding can be aborted once started.
       const blobId = await saveBlob(blob, finished.audio_id);
+      if (!isCurrent()) return;
 
       // Trust the server's measured duration; fall back to decoding only if it
       // is missing, since decoding costs a full pass over the audio.
       let duration = Number(finished.meta?.duration ?? 0);
       if (!duration || Number.isNaN(duration)) {
+        const bytes = await blob.arrayBuffer();
+        if (!isCurrent()) return;
         const ctx = new AudioContext();
         try {
-          const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
+          const buf = await ctx.decodeAudioData(bytes);
+          if (!isCurrent()) return;
           duration = buf.duration;
         } finally {
           void ctx.close();
@@ -166,11 +179,12 @@ export default function GenerationPanel() {
       setText('');
       setJob(null);
     } catch (err: unknown) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (!isCurrent() || (err instanceof DOMException && err.name === 'AbortError')) return;
       // The old panel swallowed this into console.error, leaving a dead button
       // and no explanation. Put it on screen.
       setError(err instanceof ApiError ? `${err.message} (HTTP ${err.status})` : String(err));
     } finally {
+      if (!isCurrent()) setJob(null);
       setBusy(false);
       abortRef.current = null;
     }
