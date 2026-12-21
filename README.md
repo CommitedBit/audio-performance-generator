@@ -896,7 +896,7 @@ Wait for **Download verified**. Projects reads back the saved timeline,
 drafts and full recordings, checks their counts and checksums, and
 checks that the offline editor is available. **Downloaded** checks the
 files again and shows only verified projects for this account, current
-role and saved revision. Opening a saved project still needs a connection.
+role and saved revision. Stay signed in on a trusted browser profile.
 
 For **Download incomplete**, find the story in **Owned** or **Shared**
 and choose **Retry download** while connected. This repeats the full
@@ -917,10 +917,24 @@ connectivity, then choose **Retry offline setup**.
 
 Bookmark `/projects` or `/` without a query string. Reopen that address in
 the same browser profile, with the same scheme, host and port, even after
-closing all windows. The offline editor shows an empty timeline. Reconnect
-and choose **Retry** to check your session again. Projects, recordings,
-drafts and account details stay out of the public editor cache. Keep any tab
-with unsaved changes open until it syncs.
+closing all windows. When the server cannot be reached, choose **Open
+offline** beside the saved story. Confirm its title and revision. Use
+**Play**, **Stop** and **Close project**. Offline playback is read-only.
+Without an eligible download the editor opens with an empty timeline.
+
+If a recording is missing or damaged, the editor identifies the affected
+recording when possible and avoids playing a partial mix. Reconnect and
+choose **Retry** to check your session. In **Owned** or **Shared**, choose
+**Retry download** for the story. Wait for **Download verified** before
+disconnecting again. Editors need a fresh download after seven days.
+
+This browser remembers the last verified library. Anyone using that
+unlocked profile while offline can see and play its downloads. Use
+**Lock downloads** before handing over the device. To resume, reconnect,
+sign in if needed and open **Projects** so it can check access and files.
+Signing out also locks downloads. Neither action erases the files on disk.
+Projects, recordings, drafts and account details stay out of the public
+editor cache. Keep any tab with unsaved changes open until it syncs.
 
 The status confirms that the editor files were present at the last check.
 If site storage is cleared or evicted, revisit **Projects** online to
@@ -1412,7 +1426,7 @@ loads, VRAM use and audio quality are unverified until
 
 **Not built yet:**
 - Mixdown and export.
-- Offline reopening and synchronization of downloaded projects.
+- Offline editing and synchronization of downloaded projects.
 - Undo.
 - The planned LLM director (see [docs/plan.md](docs/plan.md)).
 

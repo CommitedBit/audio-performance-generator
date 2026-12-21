@@ -4,6 +4,19 @@ import { documentFor, timeline } from './library';
 
 export type SealedPackage = Package & { integrity: string };
 
+// Only identify a recording after the seal has verified its clip metadata.
+export class RecordingIntegrityError extends Error {
+  readonly audioId: string;
+  readonly label: string;
+
+  constructor(audioId: string, label: string) {
+    super('Could not verify the recording.');
+    this.name = 'RecordingIntegrityError';
+    this.audioId = audioId;
+    this.label = label;
+  }
+}
+
 function invalid(): never {
   throw new Error('Could not verify the downloaded project.');
 }
@@ -101,8 +114,14 @@ export async function verifyPackage(
   if (snapshot.integrity !== integrity) invalid();
   for (const file of snapshot.audio) {
     signal.throwIfAborted();
-    const bytes = await file.blob.arrayBuffer();
-    if (bytes.byteLength !== file.bytes || await hash(bytes, signal) !== file.sha256) invalid();
+    try {
+      const bytes = await file.blob.arrayBuffer();
+      if (bytes.byteLength !== file.bytes || await hash(bytes, signal) !== file.sha256) invalid();
+    } catch {
+      signal.throwIfAborted();
+      const clip = snapshot.document.project.clips.find(c => c.audioId === file.audioId);
+      throw new RecordingIntegrityError(file.audioId, clip?.label ?? '');
+    }
   }
   signal.throwIfAborted();
   return snapshot;

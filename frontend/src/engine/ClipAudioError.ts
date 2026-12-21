@@ -2,6 +2,10 @@ import type { Clip } from '../types/timeline';
 
 type RecordingProblem = 'unavailable' | 'damaged' | 'access';
 
+// Only offline validation supplies these messages. Raw storage and server
+// exceptions can contain private paths and must still be filtered.
+export class OfflineFileError extends Error {}
+
 export class RecordingError extends Error {
   readonly reason: RecordingProblem;
 
@@ -45,6 +49,9 @@ export async function decodeClip(
     return buffer;
   } catch (error) {
     if (!clip.projectId || signal?.aborted) throw error;
+    // One package read serves several sources. The first caller to catch
+    // the failure need not be the clip whose recording is missing.
+    if (error instanceof ClipAudioError || error instanceof OfflineFileError) throw error;
     throw new ClipAudioError(clip, error instanceof RecordingError ? error.reason : reason);
   }
 }

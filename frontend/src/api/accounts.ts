@@ -1,4 +1,4 @@
-import { accountSignal, resetAccountScope } from './accountScope';
+import { accountSignal, lockDownloads, resetAccountScope } from './accountScope';
 
 export type Session = 'disabled' | 'signed out' | {
   id: string; name: string; kind: 'full' | 'guest'; admin: boolean;
@@ -57,6 +57,9 @@ export async function accountRequest(
   if (path !== 'session') {
     scope.throwIfAborted();
     if (response.status === 401) expireAccount();
+    if (response.status === 403 && method === 'GET' && (options?.projectId || path.startsWith('projects/'))) {
+      lockDownloads();
+    }
   }
   return response;
 }
@@ -68,6 +71,7 @@ export async function requestSession(method: Method, body?: string, signal?: Abo
   if (method === 'GET') scope.throwIfAborted();
   if (response.status === 404) {
     // A later outage cannot turn an account tab back into a shared-key client.
+    lockDownloads();
     expireAccount();
     return 'disabled';
   }
@@ -76,7 +80,10 @@ export async function requestSession(method: Method, body?: string, signal?: Abo
   if ((method === 'GET' && response.status === 401) || (method === 'DELETE' && response.status === 204)) {
     next = 'signed out';
   } else if (method !== 'DELETE' && response.status === 200) {
-    const account = await response.json();
+    // Headers can already have changed the session cookie, even when
+    // reading the new identity fails partway through the response.
+    if (method === 'POST') lockDownloads();
+    const account = await response.json().catch(() => { throw new Error('Invalid session'); });
     if (typeof account?.id !== 'string' || !account.id || typeof account.name !== 'string' ||
       (account.kind !== 'full' && account.kind !== 'guest') || typeof account.admin !== 'boolean') {
       throw new Error('Invalid session');

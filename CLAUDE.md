@@ -43,9 +43,11 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   for `frontend/offline/worker.js`. Keep `/story-worker.js` revalidatable.
   Use a dedicated origin. An added bundle chunk needs an explicit cache
   decision. Only public build bytes belong here. Keep session checks, API
-  calls and user media on the network. A failed initial check in a controlled
-  tab can show an empty timeline. A failure during editing must still hide
-  private work. Check the active worker before reporting availability.
+  calls and online media requests on the network. Only a failed initial
+  transport check in a controlled tab can offer private offline playback.
+  HTTP errors and unreadable session responses keep the public shell
+  empty. A failure during online editing must still hide private work.
+  Check the active worker before reporting availability.
 - `backend/app/downloads.py` checks the current session, project role
   and individual offline permission before and after measuring sources.
   Keep file reads outside SQLite transactions. `X-Story-Download` on a
@@ -59,6 +61,13 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   `packageIntegrity.ts` checks the exact source set, metadata checksum
   and every full Blob. Checksums detect corruption, not authorship.
   Reinspect actual storage and current access before listing a download.
+- `offlineLibrary.ts` keeps the active directory in private IndexedDB.
+  Local storage holds only an opaque marker for this directory. Retire
+  stale authorizations on sign-out or grant loss before publishing late
+  inspections. `offlineFiles.ts` checks the package on open and on each
+  Play. Share one inspection among simultaneous clip loads. A missing
+  source must fail the whole mix. Never fall back to a server or legacy
+  cache. Abort the visit and reset the timeline on close or access loss.
 - `frontend/src/api/projectJobs.ts` watches a single account's project
   request. Abort retires the watcher. Only the explicit cancel action can
   send DELETE. An uncertain POST or DELETE must never trigger an automatic

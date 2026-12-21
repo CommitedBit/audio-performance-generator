@@ -4,14 +4,25 @@ import useProjectStore, { holdUpdates, orderedClips, timelineLocked } from '../s
 import type { Clip, Track, TrackType } from '../types/timeline';
 import { accountSignal, onAccessPaused, onAccountChange } from '../api/accountScope';
 import { currentSession } from '../api/accounts';
-import { loadClipAudio } from '../hooks/useIndexedAudio';
+import { loadClipAudio as loadOnlineAudio } from '../hooks/useIndexedAudio';
 import { useProjectActivity } from '../hooks/useProjectActivity';
-import { AudioEngine, runPlayback } from '../engine/AudioEngine';
-import { ClipAudioError } from '../engine/ClipAudioError';
+import { AudioEngine, runPlayback, type LoadAudio } from '../engine/AudioEngine';
+import { ClipAudioError, OfflineFileError } from '../engine/ClipAudioError';
 import { type TrimSide, trimClip } from '../lib/trim';
 import './Timeline.css';
 
 const PIXELS_PER_SEC = 100;
+
+type Offline = { load: LoadAudio; signal: AbortSignal };
+const localSource = Symbol();
+type PlaybackClip = Clip & { [localSource]?: Offline };
+
+// Keep the loader on playback copies, never on the saved timeline or in a
+// mutable page-wide setting that another visit could accidentally inherit.
+const loadClipAudio: LoadAudio = (clip: PlaybackClip, ...options) => {
+  const local = clip[localSource];
+  return local ? local.load(clip, ...options) : loadOnlineAudio(clip, ...options);
+};
 
 const colors: Record<TrackType, string> = {
   voice: '#3b82f6', // blue-500
@@ -72,9 +83,9 @@ function stopPrivateAudio() {
 onAccountChange(stopPrivateAudio);
 onAccessPaused(stopPrivateAudio);
 
-export default function Timeline() {
+export default function Timeline({ offline }: { offline?: Offline }) {
   const server = useProjectStore(s => s.server);
-  const readOnly = timelineLocked(server);
+  const readOnly = !!offline || timelineLocked(server);
   const project = useProjectStore(s => s.project);
   const rawClips = useProjectStore(s => s.project.clips);
   const clips = useMemo(() => orderedClips(rawClips), [rawClips]);
@@ -89,7 +100,8 @@ export default function Timeline() {
   const affected = placements.find(c => c.id === issue?.clip.id) ?? placements[0];
   let message = typeof error === 'string' ? error : '';
   if (issue && affected) {
-    const action = issue.reason === 'access' ? 'Then press Play again.'
+    const action = offline ? 'Reconnect and choose Retry download in Projects, then press Play.'
+      : issue.reason === 'access' ? 'Then press Play again.'
       : 'Restore the original recording on the server and press Play again.';
     message = `${clipLocation(affected, project.tracks)} — ${reasons[issue.reason]} ${action}`;
   }
@@ -103,33 +115,59 @@ export default function Timeline() {
 
   // The engine outlives this component; leaving the editor stops what it plays.
   // Bind to the mount so a late cleanup or completion cannot stop the next account.
-  const [scope] = useState(() => currentSession === 'disabled' ? undefined : accountSignal());
+  const [account] = useState(() => currentSession === 'disabled' ? undefined : accountSignal());
+  const local = offline?.signal;
+  const scope = local ?? account;
+  const visit = useRef<AbortSignal>(null);
+  const [retired, setRetired] = useState<AbortSignal>();
   const stop = useCallback(() => {
-    if (!scope?.aborted) engine.stop();
-  }, [scope]);
-  useEffect(() => stop, [stop]);
+    if (scope?.aborted) return;
+    if (local) stopPrivateAudio();
+    else engine.stop();
+  }, [scope, local]);
+  useEffect(() => local ? undefined : stop, [local, stop]);
+  useLayoutEffect(() => {
+    if (!local || local.aborted) return;
+    visit.current = local;
+    const close = () => {
+      visit.current = null;
+      stopPrivateAudio();
+      const current = useProjectStore.getState();
+      if (current.project === project && current.playing) setPlaying(false);
+    };
+    const abort = () => { close(); setRetired(local); };
+    local.addEventListener('abort', abort, { once: true });
+    return () => {
+      local.removeEventListener('abort', abort);
+      if (!local.aborted) close();
+    };
+  }, [local, project, setPlaying]);
   useEffect(() => onAccountChange(() => setFailure(undefined)), []);
 
+  const closed = !!local && (local.aborted || retired === local);
   const play = () => {
-    if (playing || scope?.aborted) return;
+    if (playing || closed || scope?.aborted) return;
     const active = () => {
       const current = useProjectStore.getState();
-      return !scope?.aborted && sameStory(story, {
+      return !scope?.aborted && (!local || visit.current === local) && sameStory(story, {
         id: current.project.id, tracks: current.project.tracks, accountId: current.server?.accountId,
       });
     };
     // A retry stopped during loading has not verified a repair.
-    if (!server) setFailure(undefined);
+    if (!server && !offline) setFailure(undefined);
     const ready = () => { if (active()) setFailure(undefined); };
     // A previous decode cannot authorize another play after server revocation.
     if (scope) engine.clearDecodedAudio();
     // Nothing is awaited before engine.play, so it runs inside this click
     // and can resume the AudioContext.
-    runPlayback(() => engine.play(clips, ready), value => {
+    const playback = offline ? clips.map(clip => ({ ...clip, [localSource]: offline })) : clips;
+    runPlayback(() => engine.play(playback, ready), value => {
       if (active()) setPlaying(value);
     }).catch((err: unknown) => {
       if (!active()) return;
-      if (server) {
+      if (offline && err instanceof OfflineFileError) {
+        setFailure({ story, error: err.message });
+      } else if (server || offline) {
         // Server and decoder diagnostics can contain private paths.
         setFailure({ story, error: err instanceof ClipAudioError ? err : 'Playback failed. Press Play again.' });
       } else {
@@ -203,7 +241,7 @@ export default function Timeline() {
   return (
     <div className="panel">
       <div className="row">
-        <button onClick={play} disabled={playing || clips.length === 0 || server?.placement?.phase === 'pending'}>
+        <button onClick={play} disabled={playing || closed || clips.length === 0 || server?.placement?.phase === 'pending'}>
           Play
         </button>
         <button onClick={stop} disabled={!playing}>Stop</button>

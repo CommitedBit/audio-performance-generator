@@ -3,6 +3,26 @@
 let lifetime = new AbortController();
 const listeners = new Set<(localWrite: boolean) => void>();
 
+// The shared marker contains no account, project or session identifier.
+// Remove it synchronously on sign-out, even if IndexedDB is blocked.
+export const offlineMarker = 'story.offline.library';
+let inspection = new AbortController();
+
+export function inspectionSignal() {
+  return inspection.signal;
+}
+
+export function invalidateInspection() {
+  const previous = inspection;
+  inspection = new AbortController();
+  previous.abort();
+}
+
+export function lockDownloads() {
+  invalidateInspection();
+  try { localStorage.removeItem(offlineMarker); } catch { /* Storage denied. */ }
+}
+
 export function accountSignal(): AbortSignal {
   return lifetime.signal;
 }

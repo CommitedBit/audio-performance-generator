@@ -13,10 +13,12 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   download a saved project, full recordings and their own drafts to
   this browser. Projects checks the stored files before showing a
   verified download and offers a retry after an incomplete transfer.
-  Opening a saved project still needs a connection.
+  Use **Open offline** to play a verified story after restarting the
+  browser without a connection. Missing recordings are identified
+  before playback. Reconnect and retry the download to restore them.
 - On servers with accounts, the packaged editor can reopen to an empty
   timeline without a connection. Projects shows when setup succeeds and
-  lets you retry. Opening a saved story still needs a connection.
+  lets you retry.
 - When Editors add takes together, both appear in commit order at the
   end of each track. Existing overlaps stay where the Editors put them.
 - Editors can trim opposite ends of a line together when both cuts fit.
@@ -109,6 +111,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   existing audio and voice files untouched.
 
 ### Fixed
+- Playing overlapping clips now counts each source ending once and
+  applies its starting gain before the first sample. This prevents
+  early stops in Chromium and a loud sample at a muted or faded trim.
 - A role change now stops playback and hides the open story even during
   a drag or a stalled save. The server checks access again before
   returning verified project recordings and delayed private job results.

@@ -28,6 +28,7 @@ body {
 }
 
 main { padding: 16px; }
+.offline-projects { overflow-wrap: anywhere; }
 
 .appbar {
   display: flex;
