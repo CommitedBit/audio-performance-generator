@@ -564,6 +564,77 @@ describe('generateAudio', () => {
     expect(calls.map(c => `${c.method} ${c.url}`)).toEqual(['POST /api/v1/audio/speech']);
   });
 
+  it('aborts a stalled audio download without cancelling the finished job', async () => {
+    const calls = mockFetch(
+      sequence(
+        () => json(job('queued')),
+        () => json(job('done', { audio_url: '/v1/audio/abc' })),
+        hang
+      )
+    );
+    const ac = new AbortController();
+    const result = outcome(generateAudio('music', { prompt: 'rain' }, ac.signal));
+    await vi.advanceTimersByTimeAsync(600);
+    expect(calls.at(-1)).toMatchObject({ method: 'GET', url: AUDIO_URL });
+    expect(result.settled).toBe(false);
+
+    ac.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result.error).toBe(ac.signal.reason);
+    expect(cancels(calls)).toHaveLength(0);
+  });
+
+  it('does not read a late audio response after the caller has left', async () => {
+    const ac = new AbortController();
+    const response = audio();
+    const read = vi.spyOn(response, 'blob');
+    const request = vi.fn()
+      .mockResolvedValueOnce(json(job('done', { audio_url: '/v1/audio/abc' })))
+      .mockImplementationOnce(async () => {
+        ac.abort();
+        return response;
+      });
+    vi.stubGlobal('fetch', request);
+
+    await expect(generateAudio('music', { prompt: 'rain' }, ac.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(read).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('discards audio when the response body finishes despite an abort', async () => {
+    const response = audio();
+    response.blob = vi.fn(() => new Promise<Blob>(resolve => {
+      setTimeout(() => resolve(new Blob(['RIFF'])), 100);
+    }));
+    const calls = mockFetch(sequence(
+      () => json(job('done', { id: 'voice:j2', kind: 'voice', audio_url: '/v1/audio/abc' })),
+      () => response
+    ));
+    const ac = new AbortController();
+    const result = outcome(generateAudio('voice', { prompt: 'hello' }, ac.signal));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(response.blob).toHaveBeenCalledOnce();
+
+    ac.abort();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(result.error).toBe(ac.signal.reason);
+    expect(calls.map(c => c.method)).toEqual(['POST', 'GET']);
+  });
+
+  it('skips the download when the caller aborts on the done update', async () => {
+    const request = vi.fn()
+      .mockResolvedValueOnce(json(job('done', { id: 'voice:j2', kind: 'voice', audio_url: '/v1/audio/abc' })))
+      .mockResolvedValueOnce(audio());
+    vi.stubGlobal('fetch', request);
+    const ac = new AbortController();
+    const pending = generateAudio('voice', { prompt: 'hello' }, ac.signal, j => {
+      if (j.status === 'done') ac.abort();
+    });
+
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(request).toHaveBeenCalledOnce();
+  });
+
   // Without the cancel, the queued job still took its turn on the GPU for
   // audio nobody would collect. GenerationPanel.test.tsx checks the panel's
   // unmount gets here.

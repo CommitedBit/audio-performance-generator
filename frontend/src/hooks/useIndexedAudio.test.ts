@@ -81,12 +81,52 @@ describe('loadClipAudio', () => {
     expect(set).toHaveBeenCalledWith('k1', blob);
   });
 
+  it('does not start a server fetch if Stop came during the cache lookup', async () => {
+    const asked = server();
+    const controller = new AbortController();
+    vi.mocked(get).mockResolvedValueOnce(undefined);
+    const loading = loadClipAudio({ blobId: 'k1', audioId: 'a1' }, controller.signal);
+    controller.abort();
+
+    await expect(loading).rejects.toMatchObject({ name: 'AbortError' });
+    expect(asked).toEqual([]);
+  });
+
+  it('ignores a response that arrives after Stop instead of caching it', async () => {
+    const controller = new AbortController();
+    vi.mocked(get).mockResolvedValueOnce(undefined);
+    vi.stubGlobal('fetch', async () => {
+      controller.abort();
+      return new Response(new Blob(['stale']));
+    });
+
+    await expect(loadClipAudio({ blobId: 'k1', audioId: 'a1' }, controller.signal))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(set).not.toHaveBeenCalled();
+  });
+
   it('treats a cache that cannot be opened as an empty one', async () => {
     server();
     vi.mocked(get).mockRejectedValueOnce(new DOMException('no IndexedDB here', 'InvalidStateError'));
 
     const blob = await loadClipAudio({ blobId: 'k1', audioId: 'a1' });
     expect(await blob.text()).toBe('from-server');
+  });
+
+  it('returns the server audio when opening IndexedDB throws synchronously on read and write', async () => {
+    const asked = server();
+    const deny = () => {
+      throw new DOMException('IndexedDB access denied', 'SecurityError');
+    };
+    vi.mocked(get).mockImplementationOnce(deny);
+    vi.mocked(set).mockImplementationOnce(deny);
+
+    const blob = await loadClipAudio({ blobId: 'k1', audioId: 'a1' });
+
+    expect(await blob.text()).toBe('from-server');
+    expect(asked).toEqual(['/api/v1/audio/a1']);
+    expect(get).toHaveBeenCalledWith('k1');
+    expect(set).toHaveBeenCalledWith('k1', blob);
   });
 
   it('still returns the audio when caching it again fails', async () => {
