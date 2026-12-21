@@ -40,7 +40,6 @@ also tries to collect compose logs.
 from __future__ import annotations
 
 import argparse
-import array
 import datetime as dt
 import io
 import json
@@ -66,6 +65,8 @@ CASES = [
 FIRST_TIMEOUT = 60 * 60          # a first run may download tens of GB
 LATER_TIMEOUT = 20 * 60
 RMS_FLOOR = 1e-3
+# The service's check_audio_sane also rejects a stuck decoder with a DC offset.
+CHANNEL_STD_FLOOR = 1e-4
 # The gateway answers /health/ready and /v1/models from discovery up to this
 # many seconds old (MODELS_CACHE_SECONDS in backend/app/gateway.py; a copy, as
 # this script cannot import app, pinned by backend/tests/test_smoke_gpu.py).
@@ -212,16 +213,30 @@ class VramSampler(threading.Thread):
 
 def analyse_wav(data: bytes) -> dict:
     with wave.open(io.BytesIO(data), "rb") as wf:
-        channels, rate, width, n = wf.getnchannels(), wf.getframerate(), wf.getsampwidth(), wf.getnframes()
-        frames = wf.readframes(n)
-    if width != 2:
-        return {"channels": channels, "sample_rate": rate, "duration": n / rate, "rms": None}
-    samples = array.array("h", frames)
-    step = max(1, len(samples) // 400_000)          # plenty for an RMS estimate
-    picked = samples[::step]
-    rms = math.sqrt(sum(s * s for s in picked) / max(1, len(picked))) / 32768.0
-    return {"channels": channels, "sample_rate": rate, "duration": round(n / rate, 3), "rms": round(rms, 5),
-            "peak": round(max((abs(s) for s in picked), default=0) / 32768.0, 4)}
+        channels, rate, n = wf.getnchannels(), wf.getframerate(), wf.getnframes()
+        if wf.getsampwidth() != 2 or not rate or not n:
+            raise ValueError("expected nonempty 16-bit PCM with a positive sample rate")
+        # getnframes rounds a partial frame down. Read one past it so both
+        # ragged payloads and short downloads fail before we trust the duration.
+        frames = wf.readframes(n + 1)
+        if len(frames) != n * channels * 2:
+            raise ValueError("incomplete PCM frames")
+
+    # Striding over interleaved samples could skip an entire channel. Use
+    # integer moments per channel so different DC levels cannot look like sound.
+    samples = memoryview(frames).cast("h")
+    energy = max_variance_numerator = 0
+    for i in range(channels):
+        channel = samples[i::channels]
+        squares = sum(s * s for s in channel)
+        energy += squares
+        max_variance_numerator = max(max_variance_numerator, n * squares - sum(channel) ** 2)
+    return {
+        "channels": channels, "sample_rate": rate, "duration": n / rate,
+        "rms": math.sqrt(energy / len(samples)) / 32768,
+        "peak": max(map(abs, samples)) / 32768,
+        "max_channel_std": math.sqrt(max_variance_numerator) / n / 32768,
+    }
 
 
 def wait_live(compose: Compose, report: Report, timeout: float = 600) -> bool:
@@ -334,23 +349,34 @@ def run_case(compose: Compose, report: Report, vram: VramSampler, out: Path,
     if status != 200 or not audio:
         report.fail(f"{label}: audio fetch returned {status}")
         return result
-    suffix = ".mp3" if job.get("meta", {}).get("mime") == "audio/mpeg" else ".wav"
+    mime = job.get("meta", {}).get("mime")
+    suffix = ".mp3" if mime == "audio/mpeg" else ".wav"
     clip = out / f"{capability}-{round_name}{suffix}"
     clip.write_bytes(audio)
     result["file"] = clip.name
-    if suffix == ".wav":
+    # All local smoke providers emit WAV. An unexpected media type used to
+    # bypass every check while still reporting success.
+    if mime not in (None, "audio/wav"):
+        report.fail(f"{label}: expected a local WAV clip")
+        return result
+    try:
         info = analyse_wav(audio)
-        result.update(info)
-        problems = []
-        if not lo <= info["duration"] <= hi:
-            problems.append(f"duration {info['duration']}s outside {lo}-{hi}s")
-        if info["rms"] is not None and info["rms"] < RMS_FLOOR:
-            problems.append(f"rms {info['rms']} below {RMS_FLOOR}")
-        if problems:
-            report.fail(f"{label}: {'; '.join(problems)}")
-            return result
+    except (wave.Error, EOFError, ValueError, RuntimeError) as exc:
+        report.fail(f"{label}: invalid WAV ({str(exc) or type(exc).__name__})")
+        return result
+    result.update(info)
+    problems = []
+    if not lo <= info["duration"] <= hi:
+        problems.append(f"duration {info['duration']:.8g}s outside {lo}-{hi}s")
+    if info["rms"] < RMS_FLOOR:
+        problems.append(f"rms {info['rms']:.8g} below {RMS_FLOOR}")
+    elif info["max_channel_std"] < CHANNEL_STD_FLOOR:
+        problems.append("constant or near-constant signal in every channel")
+    if problems:
+        report.fail(f"{label}: {'; '.join(problems)}")
+        return result
     result["ok"] = True
-    report.ok(f"{label}: {elapsed:6.1f}s  {result.get('duration')}s audio  rms {result.get('rms')}  "
+    report.ok(f"{label}: {elapsed:6.1f}s  {info['duration']:.3f}s audio  rms {info['rms']:.5f}  "
               f"vram peak {result['vram_peak_gb']} GiB")
     return result
 
