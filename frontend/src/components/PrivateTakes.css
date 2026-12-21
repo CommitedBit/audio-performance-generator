@@ -1,0 +1,26 @@
+.private-takes {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+  margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+
+.private-takes h3 { margin: 0; }
+.private-takes ul { list-style: none; margin: 0; padding: 0; }
+.private-takes li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  border-top: 1px solid var(--border);
+  padding: 10px 0;
+}
+.private-takes li:last-child { padding-bottom: 0; }
+.private-takes li [role='status'] { flex: 0 1 auto; color: var(--accent); }
+.take-description { flex: 1 1 14rem; min-width: 0; }
+.take-description span { margin-left: 12px; font-variant-numeric: tabular-nums; }
+.take-description time { display: block; font-size: 13px; margin-top: 3px; }
+@media (max-width: 480px) {
+  .private-takes li { justify-content: space-between; }
+  .take-description { flex-basis: 100%; }
+}

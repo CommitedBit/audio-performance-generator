@@ -238,7 +238,223 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     mostly means storing the document.
   - **Undo/redo.**
 - **Foundation gaps outside the plan:**
-  - The job queue lives in memory, so a restart loses job state.
+  - Live timelines follow committed versions through the standard
+    same-origin proxy. The gateway checks the catalog every 300 ms while
+    idle and renews the request after eight seconds. Multiple saves can
+    arrive as one current snapshot. The client defers updates during
+    active gestures and unconfirmed writes. A role change or incompatible
+    history stops the editor and requires reopening. Competing changes
+    still need a choice of versions and offline recovery remains open.
+  - Activity and drag previews are advisory. Owners and Editors on one
+    gateway exchange account names and temporary geometry for their exact
+    saved revision. The browser samples movement every 160 ms and checks
+    every 640 ms when idle. A three-second lease covers a dropped leave.
+    The gateway keeps sequence numbers for 60 seconds and bounds the
+    table at 4,096 visits. Replicas do not share this state. Test larger
+    groups and background tab throttling before relying on these timings.
+  - Catalog 16 records per-edit receipts in the same transaction as
+    story history, audio links, activity and the current document. The
+    receipt survives restart and contains no clip label or audio.
+    Opt-in edits use the last confirmed tag and may cross verified,
+    compatible receipts. Changes on separate clips can combine. On one
+    clip, gain and fades can cross timing changes. A move can cross
+    an end trim. Keep strict If-Match for older editors. A queued
+    gesture can predate its author's prior acknowledgement. Another
+    device can use the same account. Check the actual receipt ancestry
+    when a queued edit crosses an earlier merge. Retain the request for
+    retries. Retry save can recover an older receipt across verified
+    edits. Test a lost acknowledgement, a later move of the same clip
+    and a new local change together. Repeated live events leave playback
+    alone. A missing history step or an incompatible queued edit after
+    a merged commit can still pause saving. Keep the tab open.
+    The history scan holds the writer while reconstructing revisions.
+    Check long gaps across expiry. A missing comparison must stop a merge.
+    Older catalogs still support snapshot saves.
+  - Rehearse `python -m app.reconcile` twice on disposable isolated
+    restores with a later, stopped standalone catalog. Delete one project,
+    revoke a voice grant and withdraw a mix between the two cutoffs.
+    Check independent recordings, retained roles, the reported gap and
+    stale sign-ins. Check explicit `--no-evidence` separately. Neither
+    result admits clients. Keep the original and the recovery identity
+    protected. Reopening access needs a separate administrator review.
+  - Rehearse `python -m app.restore` on an empty, disconnected machine
+    with a separate receipt and a synthetic recovery identity. Check
+    that a wrong identity, damaged file and occupied directory fail.
+    Test account isolation, voice grants, drafts, finished takes,
+    Archive, Trash, a named version and approved playback on a temporary
+    review copy. Ordinary opens must refuse the held catalog. Reconcile
+    later deletions, withdrawals and access changes before any live use.
+  - Use a disposable catalog and a separate private volume to rehearse
+    `python -m app.backup alice --create` from backend. Verify that
+    omitting the flag only shows status. During collection, save another
+    edit. Check the encrypted inventory against the earlier revision
+    and verify a second backup captures the new one. Deny other accounts.
+    Remove a required test recording and check that failure preserves
+    the previous success. Keep the recovery identity off the server.
+    Test independent recovery before relying on the backup.
+  - In a disposable catalog at version 20, copy a mix with a placed
+    take. Move the original to Trash, cancel permanent deletion, then
+    restore and trash it again. The earlier confirmation must fail.
+    Confirm the new one as Owner. Check the copy still plays after
+    signing in again. Retry an offline save and finish a pending job.
+    Neither can recreate the original. Check the recording has not
+    appeared in the creator's personal library, even when parked at 19.
+  - With catalog 19, archive and reopen a shared story while listening
+    to the approved mix. Move it to Trash. Check the Editor, Viewer,
+    Listener and an old invitation have lost access. Verify the separate
+    sample owner can withdraw a voice grant. Restore after 30 days and
+    check the named voice, current recordings, approved mix and private
+    drafts. Confirm the withdrawn grant stays withdrawn. Check the same
+    suspension when parking at 18 with current binaries.
+  - With catalog 18, name the original voice before replacing it. Confirm
+    the Owner can play it months later while an unnamed version disappears
+    exactly 30 days after replacement. Remove a name from an expired
+    version and check another project using its recording. Keep the
+    approved mix unchanged. Check the parked names at 17 before upgrading
+    again. Restore the named performance as a new edit. Check the next
+    revision in a Viewer tab and restore the intervening edit in turn.
+    An Editor save during confirmation should stop the restore. Verify
+    the Listener mix, grants and each person's private drafts survive.
+  - Check access while a timeline save and a private draft are pending.
+    Change an Editor to Viewer in another session. Playback should stop,
+    the tab should hide unsaved work and delayed replies must stay hidden.
+    Reopen as Viewer to play the shared story, then downgrade to Listener
+    and remove access. Check full and range reads, including role changes
+    during verification. The library now filters verified files by
+    role and current offline permission.
+  - Approve a mix, edit a clip and preview again without approving.
+    Open **Shared** as a Listener in a fresh browser. Play the story.
+    Compare the delivered WAV with the first preview, including trims.
+    Inspect network responses and storage for private text, samples,
+    source audio and working revision data. Remove membership in a
+    second session during playback and check that the player closes.
+  - Keep membership intact and try a replacement with a missing source.
+    Check that the earlier approval still plays. Restore the source,
+    approve its new preview and try withdrawing with the old approval
+    tag. A stale request must leave the replacement intact. Reopen the
+    editor and choose **Withdraw version** as the Owner or individually
+    authorized Editor. Recheck both states after a gateway restart.
+    Previews saved before withdrawal must no longer be usable.
+  - Download a saved story in Projects as Owner and as individually
+    granted full and guest Editors. Check the manifest at
+    `GET /v1/projects/{project_id}/download` with both account and
+    project headers. Verify one full recording per distinct source,
+    including repeated trims, and only this account's draft variants.
+    Remove the grant during transfer and check the final read fails.
+    In IndexedDB inspect `story-offline-projects`, store `packages`,
+    key `[accountId, projectId]`. Interrupt a transfer, deny storage,
+    exhaust quota and alter a stored recording. Check the attempt at
+    `[accountId, projectId, 'attempt']` after interruption. Confirm
+    **Downloaded** omits incomplete stories and **Retry download** in
+    **Owned** or **Shared** replaces the files and clears the marker.
+    Confirm the revision and distinct recording count after readback.
+    With a verified download and active account, stop the server and
+    restart the browser. Choose **Open offline**. Compare the title,
+    revision, overlaps, fades, trims and Stop against the online story.
+    Remove one recording in a disposable profile and require a named
+    error and silence. Reconnect and use **Retry**, then **Retry
+    download**. Relaunch offline and confirm the complete mix plays.
+    Verify **Lock downloads** and signing out in a second window both
+    hide the private timeline. Repeat as an individually granted guest.
+  - Move a clip, trim each edge, change gain and fades and edit private
+    text offline. Wait for **Saved on this device**. Restart offline,
+    compare playback, edit IDs, drafts and preferences. Check another
+    account on the same device and switch back. Exercise a full store,
+    retry and a competing window. Pending work prevents replacement.
+  - With two browsers, move a clip online and shorten its end offline.
+    Save a private draft offline. Return to Projects on the original
+    device. Check access before either upload. Verify both changes
+    arrive on the open timeline, only the writer sees the private
+    text and repeated Refresh does not add revisions. Reopen offline
+    to confirm the updated copy. Check a lost response, competing
+    windows and withdrawal during a sync.
+  - Move the same clip to different positions on the two devices.
+    Rejoin, close the comparison and move the live clip again. Reopen
+    Projects and check both positions against the latest revision.
+    Repeat with each choice. Check unrelated queued edits, a second
+    live change and a private draft. Interrupt the reply, then Refresh
+    and verify the chosen move commits at most once. Other conflicts
+    still need a resolution workflow.
+  - On a disposable profile, remove one recording from an older
+    download with pending edits. Change a different clip online.
+    Upgrade and open Projects. Check that only the lost recording is
+    fetched. Interrupt its transfer, then drop the final edit reply.
+    Refresh, verify a single commit per edit and restart offline.
+    Repeat after removing the whole package with work saved by the
+    current editor. Keep the work store intact throughout. Older rows
+    without the original project details must stay protected.
+  - Revoke just the offline grant. Reopen Projects and verify both
+    changes sync once without a new download. Repeat after downgrade,
+    removal and signing in as someone else. The original work must
+    wait until the same author regains editing. Check private drafts,
+    competing positions and the absence of automatic copies. Hold
+    an earlier library response in a second tab, withdraw access,
+    then release the reply and restart offline. The old story must
+    stay locked, even after signing out and back in before withdrawal.
+    Repeat in one tab by retaining the old rows, refreshing after
+    withdrawal and inspecting the old rows again. Also interrupt an
+    inspection during readback. Verify a cold restart stays locked
+    until a fresh grant arrives.
+  - For full and guest Editors, check the displayed deadline, warning
+    in the last 24 hours and access one millisecond before seven days.
+    Require silence and a hidden timeline and drafts at expiry, including
+    after a restart. A failed library check must leave the old time
+    unchanged. With the grant still active, reopen Projects online,
+    verify the new deadline and resume offline with the same edits
+    and private drafts after sync. Also check removal of the grant while
+    other recordings await inspection. Owners have no expiry.
+  - In a persistent browser profile on a dedicated secure origin, load
+    the production build with accounts. Wait for **Editor available
+    offline** in Projects. Close all windows and stop the test server.
+    Reopen `/`, `/index.html` or `/projects` without a query. Without a
+    download expect an empty timeline with Retry. Restore the server
+    and retry the session.
+    Verify the four public files, a failed install, cache loss, a pending
+    upgrade with an open tab and a server HTTP error. The launch checks
+    covered Chromium and WebKit locally. Check target browsers on physical
+    devices with trusted HTTPS before sign-off.
+  - When competing moves reach different starts, the second Editor
+    compares the saved start with their latest local one. The comparison
+    and private drafts stay separate. The editor rechecks the version on
+    either choice. Only choosing the local start adds a move. Verify both
+    choices, a third move and a lost reply. The comparison lives in the
+    current tab. Offline resumption remains open.
+  - Opposing trims combine when the source interval still fits. Check
+    the left offset, timeline start and duration together in both orders.
+    Crossing handles, two cuts on one edge and a move against a left trim
+    show a choice. Keeping the saved timing adds no revision. Using the
+    other timing commits the whole cut once. Old gateways can open the
+    saved project but cannot interpret the new timing receipt. Finish
+    pending decisions before downgrading and reopen at the current tag.
+  - The queue lives in memory. Project requests and completed takes survive
+    in catalog 13 and later. Catalog 15 marks unfinished work as interrupted
+    on model-service restart when the original worker no longer holds its
+    lock. The picker and timeline never submit a replacement automatically.
+    A crash before the completion transaction may leave unregistered bytes.
+    Personal and service-key jobs lose their history on restart.
+  - Queue counts cover the requester's earlier waiting jobs in this
+    project on one worker, service and lane. A poll on a different
+    worker can return a null position. The count cannot predict wait
+    time. Test shared GPU capacity with the same slot prefix and limit
+    on every worker. CPU contention tests leave real GPU behavior open.
+  - A saved story can now generate a private take. Leaving ends observation.
+    Explicit cancellation can stop queued work. The requester can reopen
+    the original project on another device and preview completed takes
+    while they retain editing rights. Catalog 14 adds explicit placement.
+    The gateway checks current permissions and records the new clip and
+    its receipt in one transaction. Older takes without a saved prompt
+    use a type label. With catalog 16, concurrent additions follow commit
+    order on the first matching track. Retry can confirm a clip even if
+    another take followed it. Other shared edits, missing history or an
+    older gateway can require reopening. Measure long append chains under
+    contention before release. Verification reads intervening snapshots
+    while holding the catalog writer lock.
+  - Dialogue drafts can store an approved catalog voice. Only local
+    Chatterbox serves these references. The worker checks permission again
+    after waiting for the model and fails on a changed sample. Withdrawal
+    does not recall previous takes or interrupt a line already in synthesis.
+    Verify real speaker isolation and quality on the owner's GPU. Local
+    checks use synthetic samples and a stateful model double.
   - No retention or cleanup for generated audio.
   - No Python lockfile. It should cover the base and dev dependencies only:
     the model extras' pins conflict, and a plain `uv lock` would try to

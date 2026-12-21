@@ -1,0 +1,11 @@
+.approved-mix {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 100%;
+  font-size: 14px;
+}
+.approved-mix audio { flex: 1 1 17rem; min-width: 0; max-width: 100%; height: 42px; }
+.approved-mix [role="alert"] { color: var(--error); }
+.projects .approved-mix [role="status"]:not(:empty) { margin: 0; }

@@ -7,7 +7,8 @@
  * change.
  */
 
-const API_BASE: string = import.meta.env.VITE_API_BASE ?? '/api';
+import { currentSession, expireAccount, mediaApiBase as API_BASE } from './accounts';
+import { accountSignal } from './accountScope';
 
 export type Capability = 'voice' | 'music' | 'sfx';
 
@@ -87,8 +88,8 @@ export class ApiError extends Error {
 
 // -- access key ---------------------------------------------------------------
 //
-// When the server sets API_KEY, every request must carry it. The user enters
-// it once on the Server page and it is kept in this browser.
+// Only legacy installations use the shared server key.
+// The user enters it once on the Server page and it is kept in this browser.
 //
 // It is deliberately NOT injected by nginx. A proxy that attaches the key to
 // every request authenticates anonymous callers along with everyone else, so
@@ -118,6 +119,15 @@ export function setApiKey(key: string): void {
 }
 
 function withAuth(init?: RequestInit): RequestInit {
+  if (currentSession !== 'disabled') {
+    const scope = accountSignal();
+    const signal = init?.signal ? AbortSignal.any([scope, init.signal]) : scope;
+    const headers = new Headers(init?.headers);
+    if (typeof currentSession === 'object') headers.set('X-Story-Account', currentSession.id);
+    return {
+      ...init, signal, headers, credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
+    };
+  }
   const key = getApiKey();
   if (!key) return init ?? {};
   // Headers() accepts every HeadersInit shape and leaves FormData uploads
@@ -128,6 +138,10 @@ function withAuth(init?: RequestInit): RequestInit {
 }
 
 function authError(): ApiError {
+  if (currentSession !== 'disabled') {
+    expireAccount();
+    return new ApiError(401, 'Sign in on the Account page and try again.');
+  }
   return new ApiError(
     401,
     getApiKey()
@@ -141,6 +155,8 @@ function isAbortError(err: unknown): boolean {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const scope = accountSignal();
+  if (currentSession === 'signed out' && path !== '/health') throw authError();
   let res: Response;
   try {
     res = await fetch(`${API_BASE}${path}`, withAuth(init));
@@ -154,6 +170,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(0, `cannot reach the model server at ${API_BASE} - is it running?`);
   }
 
+  scope.throwIfAborted();
   if (res.status === 401) throw authError();
   if (!res.ok) {
     // FastAPI puts the useful text in `detail`; keep the status either way.
@@ -164,10 +181,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       /* non-JSON error body; statusText is the best we have */
     }
+    scope.throwIfAborted();
     throw new ApiError(res.status, detail);
   }
 
-  return (await res.json()) as T;
+  const data = await res.json();
+  scope.throwIfAborted();
+  return data as T;
 }
 
 export function fetchModels(signal?: AbortSignal): Promise<ModelsResponse> {
@@ -187,9 +207,9 @@ function generateBody(opts: GenerateOptions): string {
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
-/** Voice generation is quick, so the server holds the request until it is done. */
+/** Even a short line can spend minutes queued behind a cold model load. */
 export function generateSpeech(opts: GenerateOptions, signal?: AbortSignal): Promise<JobInfo> {
-  return request<JobInfo>('/v1/audio/speech', {
+  return request<JobInfo>('/v1/audio/speech?wait=false', {
     method: 'POST',
     headers: JSON_HEADERS,
     body: generateBody(opts),
@@ -234,19 +254,6 @@ export function cancelJob(id: string): Promise<JobInfo> {
   return request<JobInfo>(`/v1/jobs/${id}`, { method: 'DELETE' });
 }
 
-/**
- * Cancel a job nobody is waiting for any more, best effort.
- *
- * A 409 means it is already running (work inside torch cannot be interrupted)
- * and a network error means there is no server to tell. The caller has moved
- * on either way and has nowhere to show either, so neither is an error.
- */
-function abandonJob(id: string): void {
-  void cancelJob(id).catch(() => {
-    /* 409 or unreachable: nothing more to do, and nowhere to report it */
-  });
-}
-
 const TERMINAL: JobStatus[] = ['done', 'error', 'cancelled'];
 
 // Music generation runs for minutes, so polling backs off from 500ms to 3s
@@ -277,12 +284,12 @@ function isTransient(err: unknown): boolean {
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(new DOMException('aborted', 'AbortError'));
+      reject(signal.reason);
       return;
     }
     const onAbort = () => {
       clearTimeout(timer);
-      reject(new DOMException('aborted', 'AbortError'));
+      reject(signal!.reason);
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
@@ -290,14 +297,6 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
-}
-
-export interface WaitOptions {
-  /**
-   * Cancel the server job when `signal` aborts. For callers whose abort means
-   * the result is no longer wanted, not merely that one view stopped watching.
-   */
-  cancelOnAbort?: boolean;
 }
 
 /**
@@ -310,34 +309,29 @@ export interface WaitOptions {
 export async function waitForJob(
   job: JobInfo,
   onUpdate?: (job: JobInfo) => void,
-  signal?: AbortSignal,
-  { cancelOnAbort = false }: WaitOptions = {}
+  signal?: AbortSignal
 ): Promise<JobInfo> {
+  const scope = accountSignal();
+  if (currentSession !== 'disabled') signal = signal ? AbortSignal.any([signal, scope]) : scope;
   let current = job;
   let delay = POLL_FIRST_MS;
   let failingSince: number | null = null;
 
-  try {
-    while (!TERMINAL.includes(current.status)) {
-      await sleep(delay, signal);
-      try {
-        current = await getJob(current.id, signal);
-      } catch (err) {
-        if (!isTransient(err)) throw err;
-        failingSince ??= Date.now();
-        if (Date.now() - failingSince >= OUTAGE_LIMIT_MS) throw err;
-        delay = Math.min(delay * 2, RETRY_MAX_MS);
-        continue;
-      }
-      failingSince = null;
-      delay = Math.min(delay * 1.4, POLL_MAX_MS);
-      onUpdate?.(current);
+  while (!TERMINAL.includes(current.status)) {
+    await sleep(delay, signal);
+    try {
+      current = await getJob(current.id, signal);
+    } catch (err) {
+      if (!isTransient(err)) throw err;
+      failingSince ??= Date.now();
+      if (Date.now() - failingSince >= OUTAGE_LIMIT_MS) throw err;
+      delay = Math.min(delay * 2, RETRY_MAX_MS);
+      continue;
     }
-  } catch (err) {
-    // Stopping the poll alone leaves a queued job to take its turn on the GPU
-    // and produce audio nobody collects.
-    if (cancelOnAbort && isAbortError(err)) abandonJob(current.id);
-    throw err;
+    signal?.throwIfAborted();
+    failingSince = null;
+    delay = Math.min(delay * 1.4, POLL_MAX_MS);
+    onUpdate?.(current);
   }
 
   if (current.status === 'error') {
@@ -349,35 +343,38 @@ export async function waitForJob(
   return current;
 }
 
-async function getAudio(path: string): Promise<Blob> {
-  const res = await fetch(`${API_BASE}${path}`, withAuth());
+async function getAudio(path: string, signal?: AbortSignal): Promise<Blob> {
+  const scope = accountSignal();
+  if (currentSession === 'signed out') throw authError();
+  const res = await fetch(`${API_BASE}${path}`, withAuth({ signal }));
+  signal?.throwIfAborted();
+  scope.throwIfAborted();
   if (res.status === 401) throw authError();
   if (!res.ok) throw new ApiError(res.status, `could not fetch audio: ${res.statusText}`);
-  return await res.blob();
+  const blob = await res.blob();
+  scope.throwIfAborted();
+  return blob;
 }
 
 /** Fetch the finished audio so it can be cached locally and decoded. */
-export async function fetchAudio(job: JobInfo): Promise<Blob> {
+export async function fetchAudio(job: JobInfo, signal?: AbortSignal): Promise<Blob> {
   if (!job.audio_url) throw new ApiError(500, 'job finished without producing audio');
-  return getAudio(job.audio_url);
+  return getAudio(job.audio_url, signal);
 }
 
 /**
  * A clip's audio by the server's id for it. The browser's IndexedDB copy is
  * only a cache, and this is where the audio comes back from once it is gone.
  */
-export function fetchAudioById(audioId: string): Promise<Blob> {
-  return getAudio(`/v1/audio/${audioId}`);
+export function fetchAudioById(audioId: string, signal?: AbortSignal): Promise<Blob> {
+  return getAudio(`/v1/audio/${audioId}`, signal);
 }
 
 /**
  * One clip's audio, start to finish: submit, wait for the job, fetch the file.
  *
- * Aborting `signal` means the caller no longer wants the result (the panel
- * unmounted), so a job still waiting on the server is cancelled rather than
- * left to take its turn on the GPU. The sequence lives here, not in the
- * component, so its abort and cancel cases are tested without a DOM; the
- * panel's own test only checks that unmounting gets here.
+ * Leaving stops observation and any download. Only an explicit Cancel
+ * action can delete a queued job, even while the POST is in flight.
  */
 export async function generateAudio(
   capability: Capability,
@@ -385,13 +382,21 @@ export async function generateAudio(
   signal?: AbortSignal,
   onUpdate?: (job: JobInfo) => void
 ): Promise<{ job: JobInfo; blob: Blob }> {
+  const scope = accountSignal();
   let job = await generate(capability, opts, signal);
+  scope.throwIfAborted();
+  signal?.throwIfAborted();
   onUpdate?.(job);
-  // Voice returns finished work; music and sfx come back queued.
+  // A worker can finish before the first response arrives.
   if (job.status !== 'done') {
-    job = await waitForJob(job, onUpdate, signal, { cancelOnAbort: true });
+    job = await waitForJob(job, onUpdate, signal);
   }
-  return { job, blob: await fetchAudio(job) };
+  scope.throwIfAborted();
+  signal?.throwIfAborted();
+  const blob = await fetchAudio(job, signal);
+  signal?.throwIfAborted();
+  scope.throwIfAborted();
+  return { job, blob };
 }
 
 // -- voice clone references ---------------------------------------------------

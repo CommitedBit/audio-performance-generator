@@ -1,0 +1,10 @@
+.version-history { font-size: 14px; overflow-wrap: anywhere; }
+.version-history ol { list-style: none; padding: 0; margin: 0; }
+.version-history li { padding: 10px 0; border-top: 1px solid var(--border); }
+.version-history p { margin: 8px 0; }
+.version-history .row { margin: 0; }
+.version-history .row + .row { margin-top: 8px; }
+.version-history .spacer { flex: 1 1 15rem; }
+.version-history time { font-size: 13px; }
+.version-history input, .version-history audio { flex: 1 1 18rem; min-width: 0; max-width: 100%; }
+.version-history audio { height: 42px; }

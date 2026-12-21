@@ -17,6 +17,18 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
 
 - `backend/app/main.py`: a model service. Routes go to `registry.resolve`, then
   `JobQueue.submit`, which runs `_run_generation` on a thread.
+- `backend/app/generation_records.py`: claim a project request in the catalog
+  before dispatch. Only the first claimant submits work. Commit the private
+  take and completion together. Read history without repopulating the queue
+  or counting old work in process health.
+- Catalog 15 protects each new project reservation with a per-job flock
+  beside the catalog. Acquire it before the claim commits. Retain it
+  through synchronous synthesis even if an HTTP waiter leaves. Only a
+  successful terminal commit releases the lock during normal operation.
+  Model-service startup reconciles abandoned jobs before accepting work
+  and follows up on live jobs seen at startup to cover overlapping restarts.
+  The gateway never classifies jobs. Keep all workers on the same local
+  directory with reliable flock semantics. Stop older workers before upgrade.
 - `backend/app/gateway.py`: merges every upstream's `/v1/models` (cached for
   `MODELS_CACHE_SECONDS`) and routes each request to the owning service. It
   prefixes job ids `service:id` and serves audio straight off the shared volume.
@@ -27,6 +39,266 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
 - `frontend/src`: `api/client.ts` (API, polling, cancel), `store/` (zustand
   project), `components/Timeline.tsx`, `engine/` (playback scheduling),
   `lib/trim.ts`.
+- `frontend/vite.config.ts` pins the built index, icon, script and stylesheet
+  for `frontend/offline/worker.js`. Keep `/story-worker.js` revalidatable.
+  Use a dedicated origin. An added bundle chunk needs an explicit cache
+  decision. Only public build bytes belong here. Keep session checks, API
+  calls and online media requests on the network. Only a failed initial
+  transport check in a controlled tab can offer private offline editing.
+  HTTP errors and unreadable session responses keep the public shell
+  empty. A failure during online editing must still hide private work.
+  Check the active worker before reporting availability.
+- `backend/app/downloads.py` checks the current session, project role
+  and individual offline permission before and after measuring sources.
+  Keep file reads outside SQLite transactions. `X-Story-Download` on a
+  full audio GET binds it to that timeline ETag. Check the grant again
+  before delivery. Ordinary playback keeps its existing permissions.
+  `frontend/src/api/downloads.ts` rechecks the manifest after transfer
+  and stages the private snapshot in IndexedDB. Keep it separate from
+  the editor cache. `packageStore.ts` claims a per-attempt token before
+  the network wait. Verify the committed candidate in a new transaction
+  before replacing the previous snapshot and removing the marker together.
+  `packageIntegrity.ts` checks the exact source set, metadata checksum
+  and every full Blob. Checksums detect corruption, not authorship.
+  Reinspect actual storage and current access before listing a download.
+- `offlineLibrary.ts` keeps the active directory in private IndexedDB.
+  Local storage holds only an opaque marker for this directory. Retire
+  stale authorizations on sign-out or grant loss before publishing late
+  inspections. `offlineFiles.ts` checks the package on open and on each
+  Play. Share one inspection among simultaneous clip loads. A missing
+  source must fail the whole mix. Never fall back to a server or legacy
+  cache. Abort the visit and reset the timeline on close or access loss.
+- Keep offline changes separate from the verified package. Use
+  `downloadLock.ts` to exclude replacement while editing. Without Web
+  Locks, allow playback only. Check for pending work before staging a
+  replacement. `offlineWork.ts` binds edits and each author's submissions
+  to the account, project, revision, ETag and package digest. Compare
+  the previous generation in the same transaction as the write.
+  `offlineSession.ts` serializes snapshots and acknowledges only a
+  committed generation. Hide on access loss immediately and let
+  accepted writes finish under the original key. Keep online autosave,
+  generation, presence and draft requests out of the offline tree.
+- `offlineSync.ts` runs from a fresh online Projects visit or Refresh.
+  Hold the same exclusive lock as editing. Validate the saved package,
+  replay the local generation and recheck the current story and role
+  before sending private drafts or individual timeline intents.
+  `offlineEdits.ts` chains the committed ETag for each intent while
+  retaining its original base revision and edit ID. A recovered reply
+  can describe a later story. Using its current ETag as the parent
+  could hide an intervening change. Keep draft request IDs separate.
+- Offer position choices only for a verified move conflict. Reconstruct
+  the original local clip from its downloaded base and confirmed
+  ancestors even when a prior receipt includes another writer's move.
+  Recheck the comparison under the lock on every click. Save the choice
+  and new request ID alongside the original queue before replay. Only
+  this move uses the new base. Keep the previous receipt chain for
+  unrelated edits. Block further offline editing while a choice awaits
+  confirmation. Older clients reject that work record (format 2).
+- Work format 3 saves the original sealed metadata alongside edits
+  and optional choices. Keep formats 1 and 2 readable. Verify the
+  original seal before trusting a recovery copy. It contains no audio
+  and cannot grant offline access. An older queue with no surviving
+  base must stay intact. Do not infer its base from a newer story.
+- Repair missing bytes only under a fresh download grant. Match the
+  original sources against the current manifest and check the grant
+  again after transfer. Detach retained files before replacing the
+  same IndexedDB key on WebKit. Verify the original seal and all bytes
+  from disk before upload. Preserve the original work IDs on retry.
+- After all receipts, mark the stale package incomplete before clearing
+  that exact work generation. An interrupted retry can recognize its
+  own marker. Refresh the package only from an authorized manifest,
+  matching the current recordings and verifying the staged copy.
+- Keep online recovery separate from download renewal. `editCheck`
+  requires a current account-bound library row and `offlineCheck` also
+  requires download permission. Recheck the live role under the file
+  lock before uploading. Without a grant, keep the stale package marked
+  incomplete after acknowledging the work and skip the manifest.
+  Viewer and Listener rows may report retained work without reading
+  any private content. Never redirect a queue to a copy or new login.
+- Bind withdrawal to the approval ID through its opaque tag. Identical
+  WAVs and story versions can be approved twice. Check rights and the
+  tag under the writer lock. Keep the old approval until a replacement
+  commits. Both approval and withdrawal invalidate pending previews in
+  that same transaction. Reject a preview if its approval baseline changed
+  during rendering.
+- A Listener receives only the approved WAV. Never render the live story,
+  open its sources or use a pending preview to satisfy a listen request.
+  Poll only approval metadata. Verify the exact audio outside the read
+  transaction, then recheck the session, membership, approval ID and
+  digest together before delivery. Keep this player out of offline storage.
+- A fresh library check writes a random token separate from the
+  directory marker. Recheck it when publishing, even if a prior
+  sign-out left no marker to remove. An older response can retire a
+  withdrawn directory. Only a current response may restore it.
+  In the same window a new list must cancel in-flight inspections,
+  including directory writes. Inspect an Editor download only with
+  the original row from that visit. This check is separate from a
+  valid server timestamp, which is required to extend the deadline.
+- Date an Editor's seven days from the server permission check. An
+  account-bound library response supplies `X-Story-Checked-At` in
+  milliseconds and `X-Story-Account`. Require the current session,
+  matching role and individual permission. Retire lost grants before
+  hashing other projects. Persist later checks in `offlineRenewal.ts`
+  separately from the sealed base so renewal cannot invalidate local
+  edits. Never extend a deadline from a local rescan, a failed response
+  or an uncommitted timestamp. Recheck on open, playback and resume.
+  Hide private work at expiry while earlier local writes finish.
+- `frontend/src/api/projectJobs.ts` watches a single account's project
+  request. Abort retires the watcher. Only the explicit cancel action can
+  send DELETE. An uncertain POST or DELETE must never trigger an automatic
+  repeat. Keep late results away from the timeline and private drafts.
+- `backend/app/takes.py` ties each completed job to its requester, original
+  project and exact private recording. Exclude current and historical
+  timeline references. Recheck access after copying the file. The browser
+  verifies the snapshot digest and plays it through `engine/TakePreview.ts`.
+  Keep previews out of the timeline cache so each play checks access again.
+- In catalog 14 the worker stores the exact submitted prompt separately
+  from job responses. Only an explicit placement can first publish the
+  recording. `story_documents.place_take` checks the requester and current
+  access even on retry. Keep the marker, recording pin, revision and
+  history in one transaction. A retry must never recreate a removed clip.
+  Preserve the tracks array in the client on acknowledgment because
+  replacing it would retire any private draft being typed.
+- Catalog 16 advertises `X-Story-Append`. Only the explicit placement
+  route can advance a stale `X-Story-Base` over verified take additions.
+  Keep `If-Match` exact for new writes. Reconstruct the base and check
+  every saved prefix and placement receipt before appending under the
+  writer lock. Track order and the greatest clip end determine placement.
+  Sorting or shifting earlier clips would break intentional overlaps.
+- Project speech accepts `clone:<catalog ID>` only on local Chatterbox.
+  Preserve the original token for job retries. Bind the requester, story,
+  media ID, owner, source and audio digest at admission. Recheck authority
+  inside the provider lock after model load and copying the verified bytes.
+  Chatterbox 0.1.7 replaces `conds` during cloning. Restore it even when
+  decoding fails or the next account's built-in request can use that clone.
+
+- For saved timelines, `store/timelineEdits.ts` records one scalar change
+  per intent. Keep `app/timeline_edits.py` in sync. Each record has an
+  `editId` (lowercase UUIDv4), `projectId`, `clipId`, `baseRevision`
+  (nonnegative safe integer at gesture start), `kind`, `before` and `after`.
+  `move` uses timeline start. `trimStart` uses source offset, which also
+  shifts start and shortens or extends duration. `trimEnd` uses duration
+  alone. A right handle returns unchanged fields that must never undo a
+  concurrent move. Times including `fadeIn` and `fadeOut` use seconds.
+  `gain` is a multiplier. Compute left trims from the stored offset and
+  keep the end handle's upper bound at least the minimum on both sides.
+  Otherwise, 1 minus 0.9 can generate an unsavable edit below 0.1.
+- On `X-Story-Edits: 1` at open, POST the oldest pending change to
+  `/v1/projects/{id}/edits` with account and project guards. For
+  `X-Story-Merge: 1`, send the confirmed ETag in `X-Story-Base` and
+  verify its echo. Otherwise use strict `If-Match`. Never send both.
+  Retry the identical body, ID and parent ETag. The writer
+  transaction verifies access even on replay. It binds account, project
+  and ID to the normalized intent, parent ETag and committed revision.
+  Check `X-Story-Edit-Id`, `X-Story-Edit-Revision`, role, ETag revision
+  and the complete returned timeline before retiring one change. A replay
+  can return a newer current timeline with an older receipt. Stop on
+  divergence. Never retry a failed edit as a whole-document PUT.
+- Only an explicit merge retry sends `X-Story-Recover: 1`. Accept an
+  older receipt only with a matching `X-Story-Committed-ETag` and a
+  verified history through the latest document. Never expose old bodies.
+  Recheck the first unsent edit from the confirmed commit, since a
+  different tab on the same account can have changed a value twice.
+  If a one-step commit is proven and the queue conflicts, resume from
+  that exact step for the normal comparison. Never invent the contents
+  of a merged intermediate step. An equal live tag is idle only when
+  the full document still matches the clean snapshot.
+- Follow the submitted parent tags when deciding which earlier edits
+  an author has acknowledged. A merged edit can cross changes from a
+  second tab on the same account. Those gaps must still be checked for
+  conflicts with the next gesture in the queue, including edits that
+  changed a value and changed it back.
+- Apply later removals only to a fresh derivative of an isolated restore.
+  Require an authenticated standalone catalog with matching account and
+  deletion history, or explicit suspension without evidence. Never import
+  later privileges or advance the data cutoff. Remove device and login
+  access from the derivative, rebuild its media inventory and keep the
+  catalog held even if the evidence reaches the reported time of loss.
+- Keep recovery entirely separate from a running installation. Verify
+  the external digest, decrypted inventory, exact schema and media links
+  before claiming a new target. Write the completion marker last.
+  Preserve the held catalog ID. Ordinary connections and migrations
+  must refuse it. Use `restore.review` only for a disposable local
+  rehearsal. Never serve the original restored permissions to clients.
+- Only the administrator command with `--create` starts a backup. Keep
+  the recipient public and recovery identity off the server. Recheck
+  authority when opening the SQLite snapshot, release the reader before
+  copying media and use only that snapshot for inventory. Preserve
+  retired recordings still referenced by copies. Scrub transient access
+  from the copy alone. Publish after encrypted readback on a separate
+  mounted filesystem. A failed attempt must preserve the last success.
+- Catalog 20 permanently removes a project only on explicit confirmation
+  by its Owner for that exact Trash entry. Check ownership directly in
+  the writer transaction because Trash blocks normal project roles.
+  Preserve the ID and deletion time and keep retired media IDs out of
+  personal access, including on downgrade. A copy has its own recording
+  links. Never unlink shared files or allow a delayed save, copy request
+  or generation result to bring back an old ID.
+- Catalog 19 keeps project state separate from document revisions.
+  Archive preserves normal use. Trash denies all normal project access,
+  including invitations and the Owner's timeline, until the Owner restores
+  it. Use the same restriction for a parked lifecycle table. Expose the
+  Trash row only in the Owner's library for recovery. Keep the state
+  counter after recovery so an old request cannot move the project again.
+  A sample owner must still be able to revoke existing consent in Trash.
+- In catalog 18, a permanent name protects one exact saved revision.
+  Keep the original supersession time when removing a name. Expiry
+  removes only the automatic snapshot and its own recording links.
+  Keep edit receipts and earlier placement markers so retries cannot
+  recreate work or present an old take as unpublished. The Owner can
+  hear a retained render. Check scope, retention and recording pins
+  again after rendering. Never mint an approval handle for history.
+- Restore as a fresh Owner edit. Verify the selected recordings outside
+  the writer lock, then check scope, both tags, expiry and pins inside
+  the transaction. Take links only from that retained version. Its
+  contributor may have left the project. Keep normal save permissions
+  intact. Never rewind the revision counter or move the approved mix.
+- For a historical edit base, verify the saved bytes and reconstruct
+  every intervening receipt before applying a compatible change to
+  the current document. Comparing only endpoints misses a competing
+  move that returned to its origin. Close the history cursor on early
+  exits so a retained exception cannot block the next catalog writer.
+  A merged reply replaces the clean baseline and replays later local
+  edits together. Wait for a held gesture and preserve the entire queue
+  on an incompatible reply.
+- A move comparison is a 412 with `X-Story-Conflict: move`. Only offer it
+  after checking the entire history. Never report it as a committed edit.
+  Pause timeline writes until the choice. Verify the compared version
+  again. A fresh move gets a new ID. Keeping the saved start creates no
+  receipt, so retain the original tag for the first queued edit. Otherwise
+  the writer can miss a conflicting value that changed and changed back.
+- A left trim moves start, offset and duration together. Only the
+  `edges` comparison proves one opposing trim. Check that both handles
+  still fit before combining. Never clamp crossing cuts into a new
+  selection. The `timing` edit carries both complete placements and
+  changes all three values in one receipt. Replay any earlier history
+  needed by merged timing receipts, including changes before the new
+  request's base. Keep display rounding out of saved seconds.
+- On `X-Story-Live: 1`, the open editor follows `/v1/projects/{id}/live`
+  through the same proxy. The cursor is the last confirmed story ETag.
+  The gateway checks current access and reads in one read-only snapshot
+  per check. Release the connection and worker before waiting. Listen for
+  disconnects during the wait because a zero-time check can miss them
+  through the gateway middleware. Access changes can also wake this reader.
+  Private drafts and unplaced takes must never appear in its response.
+- With `X-Story-Watch: 1`, send the previous role on the next live
+  request. The hint never grants access. Omit the cursor during a
+  gesture, an unconfirmed save or navigation. A role-only reply cannot
+  install a timeline. Stop the visit on denial or role mismatch and
+  invalidate the writers before a late reply can drain queued edits.
+  Recheck the original session and recording link after copying audio,
+  and the project generation permission after waiting on a worker.
+- On `X-Story-Activity: 1` keep movement previews separate from live
+  saves. Share only an existing clip ID, start and duration for a clean
+  version. The gateway supplies the name and checks both users' current
+  editing access. A random visit ID and increasing sequence prevent a
+  delayed request from undoing cancellation. Only a completed release
+  can enter the edit queue. Never insert peer previews into the store.
+- Recheck the exact visit, clean timeline and gesture state after parsing
+  a live response. Replace the clean baseline and project together so
+  autosave cannot echo a remote edit. The live visit token survives
+  track changes, which must leave an author's draft and job in progress.
+  Reopening even the same ID starts a new visit.
 
 ## Invariants: don't break these, and know why they exist
 
@@ -45,6 +317,12 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
 - **`rng_scope`**: a seeded generation holds PyTorch's global RNG exclusively.
   **`gpu_slot`**: flock slots shared across containers (`GPU_LOCK_FILE`).
   Remote (cloud) jobs skip both and run in their own lane.
+- Use the same shared lock prefix and `MAX_CONCURRENT_JOBS` on every
+  worker sharing a GPU. The queue semaphore limits one process. Keep
+  its slot until the provider thread exits, even on task cancellation.
+  Preserve the request context when dispatching to the executor.
+  Live queue positions count only earlier queued jobs for the same
+  actor, service and lane. A failed cancellation must leave them intact.
 - **Stable Audio 3** shares one refcounted pipeline per checkpoint, with a
   call lock per pipeline and a build lock per checkpoint. `_SHARED_LOCK` guards
   bookkeeping only; never hold it across a build.

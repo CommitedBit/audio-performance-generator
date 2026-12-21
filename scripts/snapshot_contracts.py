@@ -137,7 +137,7 @@ LIBRARIES = [
         package="chatterbox",
         uses={
             "chatterbox.tts": (
-                Class("ChatterboxTTS", methods=("from_pretrained", "generate"), attributes=("sr",)),
+                Class("ChatterboxTTS", methods=("from_pretrained", "generate"), attributes=("sr", "conds")),
             ),
         },
     ),

@@ -30,11 +30,17 @@ export function trimClip(
     // the amount trimmed. The edge can go back out as far as the start of
     // the source, but not before 0 on the timeline.
     const d = clamp(delta, -Math.min(offset, start), duration - minLength);
+    // A sub-precision delta can change duration alone, making a left
+    // handle look like an end trim when the offset stayed put.
+    if (offset + d === offset) return { start, offset, duration };
     return { start: start + d, offset: offset + d, duration: duration - d };
   }
 
   // Without a known source length, the current end is the only one known to
   // have audio behind it.
   const sourceEnd = clip.sourceDuration ?? offset + duration;
-  return { start, offset, duration: clamp(duration + delta, minLength, sourceEnd - offset) };
+  // After a left trim, 1 - 0.9 can land just below 0.1. Don't turn
+  // touching the end into a new edit below the minimum.
+  const limit = Math.max(minLength, sourceEnd - offset);
+  return { start, offset, duration: clamp(duration + delta, minLength, limit) };
 }

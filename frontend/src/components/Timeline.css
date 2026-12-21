@@ -1,0 +1,64 @@
+.playback-error { overflow-wrap: anywhere; }
+
+.editing-now {
+  color: #82e4cd;
+  overflow-wrap: anywhere;
+}
+
+/* Leave the real clip and its handles available under a peer's preview. */
+.peer-preview {
+  position: absolute;
+  z-index: 1;
+  top: 24px;
+  height: 48px;
+  border: 2px dashed #82e4cd;
+  border-radius: 4px;
+  background: rgb(38 180 151 / 16%);
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.peer-preview span {
+  display: inline-block;
+  padding: 1px 5px;
+  background: #103a34;
+  color: #bdfff1;
+  font-size: 12px;
+}
+
+/* A take on an empty track begins at zero. Reserve a separate line above
+   the handles so the track name cannot cover the shared prompt. */
+.story-track { min-height: 80px; }
+.story-track .track-label {
+  max-width: calc(100% - 12px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: auto;
+}
+
+/* Keep even a short, overlapping clip visible without moving its handles. */
+.clip[data-audio-error] {
+  z-index: 1;
+  outline: 2px dashed var(--error);
+  outline-offset: 2px;
+}
+
+.clip-warning {
+  position: absolute;
+  left: 8px;
+  bottom: 3px;
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  white-space: nowrap;
+  border-radius: 3px;
+  padding: 0 5px;
+  background: #351719;
+  color: #ffe4e4;
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+  user-select: none;
+}

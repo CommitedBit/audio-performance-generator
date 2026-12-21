@@ -5,6 +5,12 @@
     "chatterbox.tts": {
       "ChatterboxTTS": {
         "attributes": {
+          "conds": {
+            "defined_in": "src/chatterbox/tts.py",
+            "line": 125,
+            "source": "self.conds = conds",
+            "via": "self.conds in __init__"
+          },
           "sr": {
             "defined_in": "src/chatterbox/tts.py",
             "line": 119,

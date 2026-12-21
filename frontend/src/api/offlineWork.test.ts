@@ -1,0 +1,522 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { newId } from '../lib/id';
+import { submission } from './drafts';
+import { documentFor } from './library';
+import type { RecoveryPackage } from './packageIntegrity';
+import {
+  acknowledgeWork, decideMove, hasWork, OfflineWorkError, readRecovery, readWork, writeWork,
+  type MoveDecision, type OfflineWork, type WorkBase,
+} from './offlineWork';
+
+const disk = vi.hoisted(() => ({ open: vi.fn(), put: vi.fn() }));
+vi.mock('idb-keyval', async importOriginal => ({ ...await importOriginal(), createStore: disk.open }));
+
+const signal = new AbortController().signal;
+const clip = { id: 'line', label: 'Line', trackId: 'voice', audioId: 'a', blobId: 'sea:a', projectId: 'sea',
+  start: 3, offset: 1, duration: 5, sourceDuration: 8, gain: 1, fadeIn: 0, fadeOut: 0 };
+const settings = { model: 'local', voice: '', seconds: null };
+const base: WorkBase = {
+  accountId: 'ada', etag: '"3-' + 'a'.repeat(64) + '"',
+  ref: { id: 'sea', title: 'Harbor', revision: 3, role: 'editor', integrity: 'b'.repeat(64) },
+  project: { id: 'sea', name: 'Harbor', tracks: [{ id: 'voice', type: 'voice', name: 'Voice' }], clips: [clip] },
+  drafts: { voice: [{ id: 'v', revision: 2, text: 'Original', settings }], music: [], sfx: [] },
+};
+const move = { editId: newId(), projectId: 'sea', clipId: 'line', baseRevision: 3,
+  kind: 'move', before: 3, after: 6 } as const;
+const voice = submission({ text: ' New 🐋\n', settings }, { id: 'v', revision: 2 });
+const music = submission({ text: 'Waves', settings: { ...settings, seconds: 10 } }, { id: null, revision: 0 });
+const work: OfflineWork = {
+  edits: [move, { ...move, editId: newId(), kind: 'trimStart', before: 1, after: 2 },
+    { ...move, editId: newId(), kind: 'trimEnd', before: 4, after: 2 }],
+  drafts: { voice: [voice], music: [music] },
+};
+const key = '["ada","sea"]';
+const rows = new Map<string, unknown>();
+let beforeCommit: () => Promise<void>;
+let opening: () => Promise<void>;
+let tail: Promise<unknown>;
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+beforeEach(() => {
+  rows.clear();
+  disk.put.mockClear();
+  beforeCommit = opening = async () => {};
+  tail = Promise.resolve();
+  disk.open.mockImplementation(() => (mode: string, use: (store: unknown) => Promise<unknown>) => {
+    // IndexedDB serializes writes, staging put() until complete, including
+    // the possibility of quota failure after a successful request.
+    const run = tail.then(async () => {
+      await opening();
+      let pending: (() => void) | undefined;
+      const transaction = {
+        error: undefined as unknown, oncomplete: () => {}, onabort: () => {},
+        abort() { pending = undefined; transaction.onabort(); },
+      };
+      function openCursor(parts: string[]) {
+        const k = JSON.stringify(parts);
+        const req = { result: rows.has(k) ? { value: structuredClone(rows.get(k)) } : null, onsuccess: () => {} };
+        queueMicrotask(async () => {
+          req.onsuccess();
+          try {
+            await beforeCommit();
+            pending?.();
+            transaction.oncomplete();
+          } catch (error) {
+            transaction.error = error;
+            transaction.abort();
+          }
+        });
+        return req;
+      }
+      function put(value: unknown, parts: string[]) {
+        if (mode !== 'readwrite') throw new Error();
+        disk.put(parts);
+        const copy = structuredClone(value);
+        pending = () => rows.set(JSON.stringify(parts), copy);
+      }
+      function remove(parts: string[]) {
+        if (mode !== 'readwrite') throw new Error();
+        pending = () => rows.delete(JSON.stringify(parts));
+      }
+      return use({ transaction, openCursor, put, delete: remove });
+    });
+    tail = run.catch(() => {});
+    return run;
+  });
+});
+afterEach(() => vi.useRealTimers());
+
+it('recovers ordered gestures and exact private drafts from a separate account and project key', async () => {
+  expect(await hasWork('ada', 'sea', signal)).toBe(false);
+  expect(await readWork(base, signal)).toEqual({ work: { edits: [], drafts: {} }, project: base.project });
+  const generation = await writeWork(base, work, undefined, signal);
+  expect(disk.open).toHaveBeenCalledWith('story-offline-work', 'work');
+  expect(disk.put).toHaveBeenCalledWith(['ada', 'sea']);
+  expect(await hasWork('ada', 'sea', signal)).toBe(true);
+  expect(await hasWork('ada', 'lake', signal)).toBe(false);
+  expect(await readWork({ ...base, accountId: 'bea' }, signal)).toEqual({
+    work: { edits: [], drafts: {} }, project: base.project,
+  });
+  expect(await readWork(base, signal)).toEqual({ generation, work, project: {
+    ...base.project, clips: [{ ...clip, start: 7, offset: 2, duration: 2 }],
+  } });
+  expect(clip.start).toBe(3);
+  expect(JSON.stringify(rows.get(key))).not.toContain('Original');
+});
+
+it('only one tab advances the same generation and no old tab can overwrite it', async () => {
+  const generation = await writeWork(base, work, undefined, signal);
+  const changed = { ...work, drafts: { music: [music] } };
+  const first = writeWork(base, changed, generation, signal);
+  const stale = writeWork(base, work, generation, signal);
+  const next = await first;
+  expect(next).not.toBe(generation);
+  await expect(stale).rejects.toThrow(/another window/i);
+  await expect(writeWork(base, work, undefined, signal)).rejects.toThrow(OfflineWorkError);
+  expect(await readWork(base, signal)).toMatchObject({ generation: next, work: changed });
+  rows.clear();
+  await expect(writeWork(base, work, next, signal)).rejects.toThrow(OfflineWorkError);
+  expect(rows.size).toBe(0);
+});
+
+it('binds saved work to the exact verified download and protects even malformed rows', async () => {
+  const generation = await writeWork(base, work, undefined, signal);
+  const saved = rows.get(key) as object;
+  for (const row of [undefined, null, {}, { ...saved, format: 2 }, { ...saved, extra: true }, { ...saved, accountId: 'bea' },
+    { ...saved, projectId: 'bay' }, { ...saved, revision: 5 }, { ...saved, etag: 'wrong' },
+    { ...saved, integrity: 'c'.repeat(64) }, { ...saved, generation: 'x' }]) {
+    rows.set(key, row);
+    expect(await hasWork('ada', 'sea', signal)).toBe(true);
+    await expect(readWork(base, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(writeWork(base, work, generation, signal)).rejects.toThrow(OfflineWorkError);
+    expect(rows.get(key)).toBe(row);
+  }
+});
+
+it('rejects invalid gesture chains, duplicate identities and unknown or damaged draft targets', async () => {
+  const generation = await writeWork(base, work, undefined, signal);
+  const row = rows.get(key) as object;
+  const bad = [
+    { ...work, unexpected: true }, { ...work, edits: new Array(2) },
+    { ...work, edits: [move, { ...move, before: 6, after: 7 }] },
+    ...[{ editId: 'x' }, { projectId: 'bay' }, { baseRevision: 4 }, { clipId: 'other' },
+      { extra: 1 }, { before: 4 }, { after: 3 }, { after: -1 }, { after: Infinity }, { kind: 'label' },
+      { kind: 'trimStart', before: 1, after: 6 }, { kind: 'trimEnd', before: 5, after: .09 },
+      { kind: 'trimEnd', before: 5, after: 7.1 }].map(item => ({ ...work, edits: [{ ...move, ...item }] })),
+    { ...work, drafts: { sound: [] } }, { ...work, drafts: new Map() },
+    { ...work, edits: [{ ...move, kind: 'timing', before: { start: 3, offset: 1, duration: 5 },
+      after: { start: 4, offset: 2, duration: 1, audioId: 'private' } }] }, { ...work, drafts: { music: [music, { ...music, requestId: newId() }] } },
+    { ...work, drafts: { voice: [voice], music: [{ ...music, requestId: voice.requestId }] } },
+    ...[{ id: 'other' }, { revision: 1 }, { id: null }, { requestId: 'x' }, { extra: 1 },
+      { value: { text: '\uD800', settings } }, { value: { text: 'x'.repeat(10001), settings } },
+      { value: { text: '', settings: { ...settings, seconds: 601 } } },
+      { value: { text: '', settings: { ...settings, extra: true } } },
+    ].map(item => ({ ...work, drafts: { voice: [{ ...voice, ...item }] } })),
+  ];
+  for (const altered of bad) {
+    rows.set(key, { ...row, work: altered });
+    await expect(readWork(base, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(writeWork(base, work, generation, signal)).rejects.toThrow(OfflineWorkError);
+    rows.set(key, row);
+    await expect(writeWork(base, altered as OfflineWork, generation, signal)).rejects.toThrow(OfflineWorkError);
+    expect(rows.get(key)).toBe(row);
+  }
+});
+
+it('waits for commit, snapshots at submission and keeps the old row on quota failure', async () => {
+  const pending = gate();
+  const staged = gate();
+  beforeCommit = () => { staged.resolve(); return pending.promise; };
+  const incoming = structuredClone(work);
+  const complete = vi.fn((id: string) => id);
+  const saving = writeWork(base, incoming, undefined, signal).then(complete);
+  incoming.drafts.music![0].value.text = 'Later';
+  await staged.promise;
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(complete).not.toHaveBeenCalled();
+  pending.resolve();
+  const generation = await saving;
+  beforeCommit = async () => { throw new DOMException('private details', 'QuotaExceededError'); };
+  await expect(writeWork(base, { edits: [move], drafts: {} }, generation, signal)).rejects.toThrow(/free space/i);
+  beforeCommit = async () => {};
+  expect(await readWork(base, signal)).toMatchObject({ work, generation });
+});
+
+it('aborts an uncommitted write when the user leaves', async () => {
+  const controller = new AbortController();
+  beforeCommit = async () => controller.abort();
+  await expect(writeWork(base, work, undefined, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  await tail;
+  expect(disk.put).toHaveBeenCalledOnce();
+  expect(rows.size).toBe(0);
+});
+
+it('a blocked open expires and a delayed callback cannot write after retry', async () => {
+  vi.useFakeTimers();
+  const blocked = gate();
+  opening = () => blocked.promise;
+  const first = writeWork(base, work, undefined, signal);
+  const failure = expect(first).rejects.toThrow(/storage is unavailable/i);
+  await vi.advanceTimersByTimeAsync(31000);
+  await failure;
+  disk.open.mockClear();
+  opening = async () => {};
+  blocked.resolve();
+  await tail;
+  expect(disk.put).not.toHaveBeenCalled();
+  expect(await hasWork('ada', 'sea', signal)).toBe(false);
+  expect(disk.open).toHaveBeenCalledOnce();
+});
+
+it('keeps separate existing draft targets and controls, even after an empty write', async () => {
+  const clean = await writeWork(base, { edits: [], drafts: {} }, undefined, signal);
+  expect(await hasWork('ada', 'sea', signal)).toBe(true);
+  const fresh = submission({ text: '', settings }, { id: null, revision: 0 });
+  const pending: OfflineWork = {
+    edits: [
+      { ...move, kind: 'gain', before: 1, after: 0 },
+      { ...move, editId: newId(), kind: 'fadeIn', before: 0, after: .25 },
+      { ...move, editId: newId(), kind: 'fadeOut', before: 0, after: .5 },
+      { ...move, editId: newId(), kind: 'timing', before: { start: 3, offset: 1, duration: 5 },
+        after: { start: 4, offset: 2, duration: 1 } },
+    ],
+    drafts: { voice: [voice, fresh], music: [music], sfx: [{ ...fresh, requestId: newId() }] },
+  };
+  const generation = await writeWork(base, pending, clean, signal);
+  const restored = await readWork(base, signal);
+  expect(restored.generation).toBe(generation);
+  expect(restored.work).toEqual(pending);
+  expect(restored.project.clips).toEqual([{ ...clip, start: 4, offset: 2, duration: 1, gain: 0, fadeIn: .25, fadeOut: .5 }]);
+});
+
+it('never surfaces invalid local contents through a failed write', async () => {
+  const uncloneable = { ...work, details: function privateDraft() {} };
+  await expect(writeWork(base, uncloneable, undefined, signal)).rejects.toThrow(OfflineWorkError);
+  expect(disk.put).not.toHaveBeenCalled();
+});
+
+it('rejects a late read after sign out and exposes only a storage instruction on open failure', async () => {
+  await writeWork(base, work, undefined, signal);
+  const controller = new AbortController();
+  beforeCommit = async () => controller.abort();
+  await expect(readWork(base, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  opening = async () => { throw new Error('private details'); };
+  await expect(hasWork('ada', 'sea', signal)).rejects.toThrow('Browser storage is unavailable. Allow storage and try again.');
+});
+
+it('acknowledges only this account and project, after the removal commits', async () => {
+  const generation = await writeWork(base, work, undefined, signal);
+  const other = { ...base, accountId: 'bea' };
+  const theirs = await writeWork(other, work, undefined, signal);
+  const staged = gate();
+  const commit = gate();
+  beforeCommit = () => { staged.resolve(); return commit.promise; };
+  const done = vi.fn();
+  const removing = acknowledgeWork(base, generation, signal).then(done);
+  await staged.promise;
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(rows.has(key)).toBe(true);
+  expect(done).not.toHaveBeenCalled();
+  commit.resolve();
+  await removing;
+  expect(await hasWork('ada', 'sea', signal)).toBe(false);
+  expect(await readWork(other, signal)).toMatchObject({ generation: theirs, work });
+  await expect(acknowledgeWork(base, generation, signal)).rejects.toThrow(OfflineWorkError);
+});
+
+it('preserves local work if the package or stored submissions no longer match', async () => {
+  const generation = await writeWork(base, work, undefined, signal);
+  const saved = rows.get(key) as object;
+  await expect(acknowledgeWork({ ...base, etag: '"other"' }, generation, signal)).rejects.toThrow(OfflineWorkError);
+  expect(rows.get(key)).toBe(saved);
+  for (const row of [{ ...saved, integrity: 'c'.repeat(64) }, { ...saved, accountId: 'bea' },
+    { ...saved, work: { ...work, drafts: { voice: [{ ...voice, revision: 1 }] } } }]) {
+    rows.set(key, row);
+    await expect(acknowledgeWork(base, generation, signal)).rejects.toThrow(OfflineWorkError);
+    expect(rows.get(key)).toBe(row);
+  }
+});
+
+it('serializes a replacement and its prior acknowledgment in either order', async () => {
+  const generation = await writeWork(base, work, undefined, signal);
+  const next = { ...work, drafts: { voice: [voice] } };
+  const replacement = writeWork(base, next, generation, signal);
+  const stale = acknowledgeWork(base, generation, signal);
+  const updated = await replacement;
+  await expect(stale).rejects.toThrow(OfflineWorkError);
+  expect(await readWork(base, signal)).toMatchObject({ generation: updated, work: next });
+
+  const confirmed = acknowledgeWork(base, updated, signal);
+  const late = writeWork(base, work, updated, signal);
+  await confirmed;
+  await expect(late).rejects.toThrow(OfflineWorkError);
+  expect(rows.has(key)).toBe(false);
+});
+
+it('keeps the same generation after abort during open, abort before commit and failed removal', async () => {
+  const generation = await writeWork(base, work, undefined, signal);
+  const saved = rows.get(key);
+  const queued = new AbortController();
+  const blocked = gate();
+  opening = () => blocked.promise;
+  const waiting = acknowledgeWork(base, generation, queued.signal);
+  queued.abort();
+  blocked.resolve();
+  await expect(waiting).rejects.toBe(queued.signal.reason);
+  await tail;
+  expect(rows.get(key)).toBe(saved);
+
+  const active = new AbortController();
+  beforeCommit = async () => active.abort();
+  await expect(acknowledgeWork(base, generation, active.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  await tail;
+  expect(rows.get(key)).toBe(saved);
+  beforeCommit = async () => { throw new Error('private details'); };
+  await expect(acknowledgeWork(base, generation, signal)).rejects.toThrow(OfflineWorkError);
+  expect(rows.get(key)).toBe(saved);
+  beforeCommit = async () => {};
+  await acknowledgeWork(base, generation, signal);
+  expect(rows.has(key)).toBe(false);
+});
+
+it('reopens storage on Refresh after the shorter sync deadline cancels a blocked first open', async () => {
+  vi.resetModules();
+  const { hasWork } = await import('./offlineWork');
+  vi.useFakeTimers();
+  // createStore caches a single pending database promise across calls.
+  disk.open.mockImplementationOnce(() => () => new Promise(() => {}));
+  async function inspect() {
+    const visit = new AbortController();
+    setTimeout(() => visit.abort(), 2500);
+    const result = hasWork('ada', 'sea', visit.signal).catch(() => 'unavailable');
+    await vi.advanceTimersByTimeAsync(2500);
+    return result;
+  }
+  expect(await inspect()).toBe('unavailable');
+  expect(await inspect()).toBe(false);
+});
+
+const positions: WorkBase = { ...base,
+  project: { ...base.project, clips: [clip, { ...clip, id: 'echo' }] },
+};
+const echo = { ...move, editId: newId(), clipId: 'echo', after: 2 };
+const level = { ...move, editId: newId(), kind: 'gain', before: 1, after: .5 } as const;
+const last = { ...move, editId: newId(), before: 6, after: 9 };
+const queue: OfflineWork = { ...work, edits: [move, echo, level, last] };
+const choice: MoveDecision = {
+  editId: move.editId, clipId: 'line', mine: 9, saved: 12, revision: 5,
+  etag: '"5-' + 'c'.repeat(64) + '"', use: 'saved', requestId: newId(),
+};
+const second: MoveDecision = {
+  ...choice, clipId: 'echo', editId: echo.editId, mine: 2, use: 'mine', requestId: newId(),
+};
+const newer: MoveDecision = {
+  ...choice, saved: 7, revision: 6, etag: '"6-' + 'd'.repeat(64) + '"', use: 'mine', requestId: newId(),
+};
+
+const recovery: RecoveryPackage = {
+  format: 1, accountId: base.accountId, projectId: base.ref.id, role: base.ref.role, checkedAt: 100,
+  revision: base.ref.revision, etag: base.etag, integrity: base.ref.integrity, drafts: base.drafts,
+  document: documentFor(positions.project),
+  audio: [{ audioId: 'a', bytes: 384044, duration: 8, sha256: 'c'.repeat(64), type: 'audio/wav' }],
+};
+const recoverable = { ...positions, recovery };
+
+it('commits the recovery metadata with the exact queue and keeps it across edits and choices', async () => {
+  const incoming = structuredClone(recovery);
+  const saving = writeWork({ ...positions, recovery: incoming }, queue, undefined, signal);
+  incoming.drafts.voice[0].text = 'Later';
+  incoming.audio[0].type = 'changed';
+  const first = await saving;
+  expect(disk.put).toHaveBeenCalledOnce();
+  expect(rows.get(key)).toEqual({ format: 3, accountId: 'ada', projectId: 'sea', generation: first,
+    integrity: base.ref.integrity, revision: 3, etag: base.etag, work: queue, recovery });
+  expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
+  expect(await readRecovery('bea', 'sea', signal)).toBeUndefined();
+  expect(await readRecovery('ada', 'lake', signal)).toBeUndefined();
+  const changed = await writeWork(positions, queue, first, signal);
+  expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
+  const chosen = await decideMove(positions, changed, choice, signal);
+  expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
+  const last = await decideMove(recoverable, chosen, newer, signal);
+  expect(rows.get(key)).toMatchObject({ format: 3, generation: last, recovery });
+  expect(await readWork(positions, signal)).toMatchObject({ generation: last, work: queue, decisions: [newer] });
+  await expect(acknowledgeWork(positions, chosen, signal)).rejects.toThrow(OfflineWorkError);
+  expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
+  await acknowledgeWork(positions, last, signal);
+  expect(await readRecovery('ada', 'sea', signal)).toBeUndefined();
+});
+
+it('keeps legacy formats readable and adds recovery only on an authorized next write', async () => {
+  const first = await writeWork(positions, queue, undefined, signal);
+  expect(rows.get(key)).toMatchObject({ format: 1 });
+  expect(await readRecovery('ada', 'sea', signal)).toBeUndefined();
+  const original = rows.get(key);
+  await expect(writeWork(recoverable, queue, newId(), signal)).rejects.toThrow(OfflineWorkError);
+  expect(rows.get(key)).toBe(original);
+  beforeCommit = async () => { throw new DOMException('full', 'QuotaExceededError'); };
+  await expect(writeWork(recoverable, queue, first, signal)).rejects.toThrow(/free space/i);
+  expect(rows.get(key)).toBe(original);
+  beforeCommit = async () => {};
+  await writeWork(recoverable, queue, first, signal);
+  expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
+  rows.set(key, original);
+  const chosen = await decideMove(positions, first, choice, signal);
+  expect(rows.get(key)).toMatchObject({ format: 2 });
+  expect(await readRecovery('ada', 'sea', signal)).toBeUndefined();
+  const last = await decideMove(recoverable, chosen, second, signal);
+  expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
+  expect(await readWork(positions, signal)).toMatchObject({ generation: last, decisions: [choice, second] });
+});
+
+it('refuses media and a recovery base from another download before recording any work', async () => {
+  const lake = { projectId: 'lake', document: documentFor({ ...positions.project, id: 'lake' }) };
+  for (const patch of [{ accountId: 'bea' }, lake, { revision: 4, etag: '"4-' + 'a'.repeat(64) + '"' }, { role: 'owner' },
+    { etag: '"3-' + 'c'.repeat(64) + '"' }, { integrity: 'd'.repeat(64) },
+    { audio: [{ ...recovery.audio[0], blob: new Blob(['private']) }] }]) {
+    const invalid = { ...recovery, ...patch } as RecoveryPackage;
+    await expect(writeWork({ ...positions, recovery: invalid }, queue, undefined, signal)).rejects.toThrow(OfflineWorkError);
+  }
+  expect(disk.put).not.toHaveBeenCalled();
+});
+
+it('withholds damaged or unbound recovery rows and preserves them on failed reads and writes', async () => {
+  const generation = await writeWork(recoverable, queue, undefined, signal);
+  const saved = rows.get(key) as object;
+  for (const patch of [{ format: 4 }, { format: 1 }, { recovery: undefined }, { extra: true },
+    { accountId: 'bea' }, { projectId: 'lake' }, { generation: 'x' }, { revision: 5 },
+    { integrity: 'c'.repeat(64) }, { etag: '"3-' + 'c'.repeat(64) + '"' }, { decisions: [] },
+    { recovery: { ...recovery, accountId: 'bea' } }, { recovery: { ...recovery, audio: [] } }]) {
+    const damaged = { ...saved, ...patch };
+    rows.set(key, damaged);
+    await expect(readRecovery('ada', 'sea', signal)).rejects.toThrow(OfflineWorkError);
+    await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(writeWork(recoverable, queue, generation, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(decideMove(recoverable, generation, choice, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(acknowledgeWork(positions, generation, signal)).rejects.toThrow(OfflineWorkError);
+    expect(rows.get(key)).toBe(damaged);
+  }
+});
+
+it('persists one choice per clip and refreshes only the disputed edit without rewriting the queue', async () => {
+  const original = await writeWork(positions, queue, undefined, signal);
+  const { project, decisions } = await readWork(positions, signal);
+  expect(decisions).toBeUndefined();
+  const incoming = { ...choice };
+  const recording = decideMove(positions, original, incoming, signal);
+  incoming.use = 'mine';
+  const first = await recording;
+  expect(first).not.toBe(original);
+  expect(await readWork(positions, signal)).toEqual({ work: queue, project, generation: first, decisions: [choice] });
+  const both = await decideMove(positions, first, second, signal);
+  const replaced = await decideMove(positions, both, newer, signal);
+  expect(new Set([original, first, both, replaced]).size).toBe(4);
+  expect(await readWork(positions, signal)).toEqual({ work: queue, project, generation: replaced, decisions: [newer, second] });
+  await expect(writeWork(positions, queue, replaced, signal)).rejects.toThrow(OfflineWorkError);
+  await expect(acknowledgeWork(positions, both, signal)).rejects.toThrow(OfflineWorkError);
+  await acknowledgeWork(positions, replaced, signal);
+  expect(await hasWork('ada', 'sea', signal)).toBe(false);
+});
+
+it('rejects invalid comparisons and malformed stored decisions on every read or write', async () => {
+  const original = await writeWork(positions, queue, undefined, signal);
+  const initial = rows.get(key);
+  const patches = [{ editId: level.editId }, { editId: newId() }, { editId: echo.editId }, { clipId: 'echo' },
+    { mine: 6 }, { saved: 9 }, { saved: Infinity }, { saved: -1 }, { saved: '12' },
+    { revision: 3, etag: base.etag }, { revision: 5.5 }, { revision: 6 },
+    { etag: '"05-' + 'c'.repeat(64) + '"' }, { etag: 'bad' }, { use: 'both' }, { requestId: 'x' },
+    { requestId: echo.editId }, { requestId: voice.requestId }, { extra: true }];
+  for (const patch of patches) {
+    await expect(decideMove(positions, original, { ...choice, ...patch } as MoveDecision, signal)).rejects.toThrow(OfflineWorkError);
+    expect(rows.get(key)).toBe(initial);
+  }
+  const committed = await decideMove(positions, original, choice, signal);
+  const row = rows.get(key) as object;
+  for (const decisions of [undefined, [], new Array(1), [choice, newer], [choice, { ...second, requestId: choice.requestId }],
+    ...patches.map(patch => [{ ...choice, ...patch }])]) {
+    const broken = { ...row, decisions };
+    rows.set(key, broken);
+    await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(decideMove(positions, committed, newer, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(acknowledgeWork(positions, committed, signal)).rejects.toThrow(OfflineWorkError);
+    expect(rows.get(key)).toBe(broken);
+  }
+});
+
+it('protects a decision against stale clicks, mismatched downloads and a racing tab', async () => {
+  const start = await writeWork(positions, queue, undefined, signal);
+  await expect(decideMove({ ...positions, accountId: 'bea' }, start, choice, signal)).rejects.toThrow(OfflineWorkError);
+  await expect(decideMove({ ...positions, etag: 'other' }, start, choice, signal)).rejects.toThrow(OfflineWorkError);
+  const first = decideMove(positions, start, choice, signal);
+  const racing = decideMove(positions, start, second, signal);
+  const generation = await first;
+  await expect(racing).rejects.toThrow(OfflineWorkError);
+  for (const invalid of [{ ...choice, requestId: newId() }, { ...choice, revision: 4,
+    etag: '"4-' + 'f'.repeat(64) + '"', requestId: newId() }, { ...newer, requestId: choice.requestId },
+    { ...newer, editId: last.editId }, { ...second, requestId: choice.requestId }]) {
+    await expect(decideMove(positions, generation, invalid, signal)).rejects.toThrow(OfflineWorkError);
+  }
+  expect(await readWork(positions, signal)).toMatchObject({ work: queue, generation, decisions: [choice] });
+});
+
+it('keeps prior alternatives until the new choice commits, including abort and quota failures', async () => {
+  const generation = await writeWork(positions, queue, undefined, signal);
+  const first = await decideMove(positions, generation, choice, signal);
+  const original = rows.get(key);
+  const leave = new AbortController();
+  beforeCommit = async () => leave.abort();
+  await expect(decideMove(positions, first, newer, leave.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  await tail;
+  expect(rows.get(key)).toBe(original);
+  beforeCommit = async () => { throw new DOMException('private details', 'QuotaExceededError'); };
+  await expect(decideMove(positions, first, newer, signal)).rejects.toThrow(/free space/i);
+  expect(rows.get(key)).toBe(original);
+  beforeCommit = async () => {};
+  const updated = await decideMove(positions, first, newer, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ work: queue, generation: updated, decisions: [newer] });
+});

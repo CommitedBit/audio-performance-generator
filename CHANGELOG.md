@@ -8,7 +8,223 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 
 ## [Unreleased]
 
+### Added
+- Administrators can reapply later deletions, revoked access and withdrawn
+  mixes to a separate recovery copy. Old clients stay blocked and the
+  report shows how much work could be missing.
+- Administrators can restore an encrypted backup into a fresh private
+  directory for isolated review. Incomplete or inconsistent snapshots
+  fail verification. Restored access stays suspended.
+- Administrators can manually create an encrypted backup on separate
+  storage and check the last attempt and last successful copy. Backups
+  capture one catalog revision and its files while editing continues.
+- Owners can permanently delete a project from Trash after confirming
+  its name. Independent copies keep playing. Late generation results
+  and reconnecting devices cannot bring the project back.
+- Owners can archive a project while sharing continues, move it to
+  recoverable Trash to suspend access, and restore it to Owned. Trash
+  keeps recordings, named versions, private drafts and approved playback.
+  Voice sample owners can still withdraw their consent during suspension.
+- Owners can restore a past performance as a new online edit. The
+  intervening work stays in history. Existing permissions, private
+  drafts and the approved Listener mix stay unchanged.
+- Owners can name and play saved versions in the online editor. Automatic
+  versions expire 30 days after replacement. Named performances remain
+  available until the Owner removes their names. Expiry keeps recordings
+  used by other versions or copies and never changes the Listener mix.
+- Owners and individually authorized Editors can withdraw a Listener mix
+  even during a replacement preview. A failed replacement keeps the old
+  recording available. A stale tab cannot withdraw a newer approval.
+- Listeners can play the approved mix online from Shared projects.
+  The player checks the audio and current access. Private previews,
+  separate recordings and later edits stay out of playback.
+- Owners and individually authorized Editors can preview a saved
+  version and approve the exact audio for Listeners. The editor shows
+  which version is approved even as the timeline changes. Requires
+  catalog version seventeen.
+- Owners and individually authorized Editors can request a private
+  stereo WAV of a saved revision from the gateway. Edits made during
+  rendering stay out of that mix. A missing source stops the entire
+  request and identifies the recording to repair.
+- Editors can finish syncing changes online after losing offline access.
+  A downgrade holds edits and private drafts on the device. A delayed
+  Projects response in another tab can no longer reopen a withdrawn
+  download after signing out and back in.
+- Projects lets you compare offline and saved positions when two people
+  move the same clip. Reopen the comparison later or retry a saved
+  decision after a lost reply. Other queued edits keep their original IDs.
+  A fresh read also checks recordings if WebKit briefly reports a missing
+  file just after sync.
+- Reopening Projects online syncs compatible offline timeline edits and
+  private drafts separately. A live move and an offline end trim can
+  both survive. Refresh retries unconfirmed changes with the same IDs.
+- Editors, including guests, see the end of their seven days of offline
+  access and a warning in the final 24 hours. Projects renews permission
+  for verified downloads without replacing saved edits or private drafts.
+- Offline projects remember moves, trims, gain, fades and private draft
+  text in this browser after a restart. Wait for **Saved on this device**
+  before closing. Reconnect in the same browser to sync.
+- Owners and individually authorized Editors, including guests, can
+  download a saved project, full recordings and their own drafts to
+  this browser. Projects checks the stored files before showing a
+  verified download and offers a retry after an incomplete transfer.
+  Use **Open offline** to play a verified story after restarting the
+  browser without a connection. Missing recordings are identified
+  before playback. Reconnect and retry the download to restore them.
+- On servers with accounts, the packaged editor can reopen to an empty
+  timeline without a connection. Projects shows when setup succeeds and
+  lets you retry.
+- When Editors add takes together, both appear in commit order at the
+  end of each track. Existing overlaps stay where the Editors put them.
+- Editors can trim opposite ends of a line together when both cuts fit.
+  If the handles cross, two cuts disagree on the same edge, or a move
+  overlaps a left trim, compare both timings before choosing one.
+- When two Editors move one clip to different positions, the Editor
+  whose move arrives second can keep the saved start or use their own.
+  The choice preserves independent changes such as a gain adjustment.
+- Two Editors can move a clip and shorten its end at the same time.
+  Both changes survive in either order. Independent edits on separate
+  clips can also save together, including clips on the same track.
+- Owners and Editors can see who else has the timeline open and preview
+  a move or trim as it happens. Escape cancels a drag. A closed tab's
+  preview expires without changing the saved clip.
+- Owners, Editors and Viewers now see committed timeline changes while
+  a saved project is open. A dropped connection resumes from the last
+  confirmed version. Private drafts stay with their authors.
+- Saved projects on catalog 16 commit each move, trim, gain or fade once.
+  Retry can recover a lost confirmation across a server restart without
+  applying the change twice. A trim at the minimum length no longer
+  creates a spurious shorter edit through rounding.
+- The saved project editor tracks moves, trims, gain and fades separately
+  while a save is pending. Retrying a save preserves each edit's identity.
+  Concurrent changes still require review.
+- Owners and Editors can choose approved voices for private dialogue.
+  Local Chatterbox checks the specific reference before synthesis, even
+  after a queue wait. Revoking approval leaves previous recordings playable.
+  Cloned voices no longer carry over to the next built-in line.
+- Owners and Editors can add their own completed take to its original
+  timeline once, even after a lost response or simultaneous clicks on
+  two devices. The clip shares the recording and original prompt. Track
+  names sit above the clips in saved projects. Requires catalog 14.
+- Owners and Editors can return to their own completed takes on another
+  device. Open the original project to preview a recording without changing
+  the timeline or the current draft.
+- Owners and Editors can generate a private take from a saved draft.
+  Leaving the editor keeps accepted work running. Use Cancel generation
+  to stop a queued take. Running work reports that it cannot be stopped.
+  The personal editor also separates leaving from explicit cancellation.
+- Project speech, music and effects requests now keep private job history
+  across restarts. Clients can supply a request UUID to retry a lost
+  response without generating the same take twice.
+- Owners and individually authorized full-account Editors can make a
+  private project copy. It keeps the saved timeline and full recordings
+  after access to the original ends. Sharing and drafts stay behind.
+- Owners and Editors can resume private dialogue, music and sound effect
+  drafts on another device. Concurrent edits keep both versions. Retry
+  preserves newer typing and reopening a draft starts no generation.
+- Owners and Editors can adjust clip gain and fades. The editor saves
+  completed moves, trims and level changes automatically. Failed saves
+  stay visible. Retry checks for a lost reply before writing again.
+  Cancelled drags leave the timeline unchanged.
+- Signed-in users can find owned, shared and downloaded stories in
+  Projects, search and sort them, and open the current timeline. Full
+  accounts can create private stories. Owners can rename them. Viewers
+  have playback controls only. The download installer is pending.
+- The account gateway keeps earlier story revisions and their recording
+  references on every full save and saved track rename. Removing a clip
+  ends access through that timeline when its last use ends. Other stories
+  and earlier revisions keep the recording. Upgrade the catalog to nine
+  before editing saved stories.
+- The account gateway can create, reopen and update a complete story.
+  Track order, trims, gain and fades survive restart. Saves verify recording
+  access and duration and reject stale revisions.
+- An offline import command previews a private copy of legacy recordings
+  and voice samples and registers it to one full account. Reviewing and
+  applying the same inventory twice preserves the original IDs and
+  creates no shares or duplicate entries.
+- In account mode the gateway and model services restrict recordings,
+  voice libraries, job lists and cancellation to the signed-in account
+  and current project permissions. The editor uses the session instead
+  of asking for a service key. All services require catalog v6.
+- Project Owners can grant each Editor mix approval, offline access and,
+  for full accounts, independent copying. Sample owners can approve a
+  cloned voice for one Editor and story. Each permission can be revoked
+  separately. Removing or demoting an Editor ends all grants on that story.
+- Project Owners can change roles and remove members. Owners and Editors
+  can rename shared tracks, Viewers can read them and Listeners only see
+  the approved mix status. Removing access also cancels older invitations
+  for the same login and story.
+- Administrators can invite full accounts. Full accounts can create private
+  project records and invite guests to individual stories. Each invitation
+  works once, and existing accounts can join multiple projects.
+- Optional gateway accounts with installer-only first administrator setup,
+  sign-in, account switching, sign-out and expiring browser sessions.
+  Account changes close unsaved timelines and prompts across the browser's
+  open tabs. Late generation results cannot repopulate a closed timeline.
+- An opt-in SQLite catalog gives accounts, devices, projects and media
+  stable IDs. Rolling back the schema preserves its records and leaves
+  existing audio and voice files untouched.
+
 ### Fixed
+- Generation now rejects incomplete WAVs, silent or undecodable MP3s and
+  MP3s with missing declared frames before saving a take or marking it ready.
+- Refreshing Projects cancels older download checks in the same tab.
+  An earlier Editor grant can no longer put a withdrawn story back in
+  the offline list.
+- Projects can restore missing recordings while keeping unsynced edits
+  and private drafts. New edits retain a copy of the original project
+  details so they can sync even if the browser loses the download.
+  Refresh after a lost reply to confirm the same changes once.
+- Playing overlapping clips now counts each source ending once and
+  applies its starting gain before the first sample. This prevents
+  early stops in Chromium and a loud sample at a muted or faded trim.
+- A role change now stops playback and hides the open story even during
+  a drag or a stalled save. The server checks access again before
+  returning verified project recordings and delayed private job results.
+  Downloaded also checks the current role and offline grant on refresh.
+- Retry save can catch up after other Editors change the story while
+  a reply is missing. A repeated live snapshot leaves playback alone.
+- A second queued edit now checks changes made in another tab on the
+  same account, even when that tab restored the earlier value.
+- Private generation shows how many of your earlier requests are still
+  queued and updates when they start or are cancelled. A worker keeps
+  its generation slot until its provider thread exits.
+- After a model service restarts, project jobs that lost their worker
+  now report an interruption. Completed private recordings remain
+  available. A restart never resubmits the request. Requires catalog 15.
+- A saved story keeps its clip positions when a recording is missing or
+  damaged. Play identifies the affected clips and waits for a complete
+  set of recordings. Restore the original file and press Play again.
+- Gateways mounted under an ASGI prefix now handle invitations, projects
+  and voice permissions after sign-in. Mounted gateway and model service
+  health probes work when a service key is configured.
+- Switching accounts, signing out or detecting session expiry stops playback
+  and clears the previous account's editor, decoded audio and voice lists.
+  Returning tabs check the current session before showing private content.
+- Cancelling queued speech now returns the cancelled job and its finish time
+  to the waiting speech request instead of interrupting that request.
+- Reject generated WAVs with a different constant level in each channel.
+  A stereo clip can still carry sound on just one side.
+- Cancel interrupted timeline moves and trims without changing the clip.
+  A second pointer can no longer finish another pointer’s edit.
+- Stop cancels outstanding playback requests. Play can retry a stalled
+  clip immediately, and a late load cannot restart or replace the audio.
+- Smoke runs keep completed cases when a later step fails. An unavailable
+  final model inventory fails the run, and log collection errors leave the
+  original failure visible.
+- Smoke checks reject malformed, truncated and constant WAV output. They
+  measure every channel and compare duration and signal levels before rounding.
+- Let longer clips finish when a shorter overlapping clip sends more
+  than one end event.
+- Playback now uses the server's copy of a clip even when the browser
+  denies access to IndexedDB before a cache write can start.
+- Playback errors identify the clip, track and start time when audio
+  cannot load. A missing server file now includes instructions to retry.
+- Leaving the editor stops a pending audio download. A late download,
+  cache write or decode can no longer add a clip after you return.
+- A trimmed clip could start with one sample at full volume, even when
+  muted. Playback now starts at the clip's intended level, including
+  silence at the start of a fade-in.
 - Generation rejects nonfinite numbers and invalid provider controls with HTTP
   422 before queueing work, including out-of-range and fractional step counts.
 

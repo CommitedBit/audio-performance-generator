@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import { accountSignal, onAccountChange } from '../api/accountScope';
 import { type Capability, type ModelsResponse, type ProviderInfo, fetchModels } from '../api/client';
 
 interface ModelsState {
@@ -6,6 +7,8 @@ interface ModelsState {
   loading: boolean;
   error: string | null;
   refresh: () => void;
+  account: AbortSignal;
+  expired: boolean;
 }
 
 /**
@@ -15,6 +18,10 @@ interface ModelsState {
  * driven by this, so swapping a model server changes the UI with no code edit.
  */
 export function useModels(): ModelsState {
+  // The catalogue and the choices made from it belong to this visit.
+  // Old event handlers must see the abort even before React replaces them.
+  const [account] = useState(accountSignal);
+  const expired = useSyncExternalStore(onAccountChange, () => account.aborted);
   const [models, setModels] = useState<ModelsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -22,28 +29,32 @@ export function useModels(): ModelsState {
 
   useEffect(() => {
     const ac = new AbortController();
-    fetchModels(ac.signal)
+    const signal = AbortSignal.any([ac.signal, account]);
+    if (signal.aborted) return;
+    fetchModels(signal)
       .then(res => {
+        if (signal.aborted) return;
         setModels(res);
         setError(null);
       })
       .catch((err: unknown) => {
-        if (ac.signal.aborted) return;
+        if (signal.aborted) return;
         setError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        if (!ac.signal.aborted) setLoading(false);
+        if (!signal.aborted) setLoading(false);
       });
     return () => ac.abort();
-  }, [nonce]);
+  }, [nonce, account]);
 
   // Loading starts true for the first fetch; a refresh raises it here, in the
   // event, rather than in the effect, where setState costs an extra render.
   const refresh = useCallback(() => {
+    if (account.aborted) return;
     setLoading(true);
     setNonce(n => n + 1);
-  }, []);
-  return { models, loading, error, refresh };
+  }, [account]);
+  return { models, loading, error, refresh, account, expired };
 }
 
 /** Providers that can actually serve this capability right now. */

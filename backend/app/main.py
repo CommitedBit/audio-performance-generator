@@ -15,28 +15,26 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import logging
 import math
+import sqlite3
+import time
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import __version__, storage
+from . import __version__, catalog, generation_records, media_access, roles, session_api, storage, story_audio
 from . import health as health_status
-from .auth import api_key_middleware
 from .config import get_settings
 from .gpu_lock import gpu_slot
 from .jobs import Job, JobQueue, JobStatus
-from .providers.base import (
-    Capability,
-    GenerateRequest,
-    ParamSpec,
-    SilentOutputError,
-    check_audio_sane,
-    mp3_duration,
-    wav_duration,
-)
+from .providers.base import Capability, GenerateRequest, ParamSpec
 from .registry import get_registry
 from .rng import rng_scope
 from .schemas import GenerateBody, HealthResponse, SpeechBody
@@ -56,6 +54,7 @@ SPEECH_INLINE_WAIT = 180.0
 
 # Floor on the idle sweep's interval. A module constant so tests can shorten it.
 SWEEP_MIN_INTERVAL = 30.0
+RECOVERY_INTERVAL = 10.0
 
 # job.progress at each phase of a generation. These mark WHERE a job is, not
 # how much of the model's work is done -- that would need hooks into each model
@@ -65,17 +64,38 @@ PROGRESS = {"loading": 0.1, "generating": 0.2, "saving": 0.9}
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
+    path = session_api.configured_catalog()
+    pending: set[str] = set()
+    if isinstance(path, Path):
+        interrupted = await asyncio.to_thread(generation_records.recover, path, pending=pending)
+        log.info("interrupted project jobs on restart=%d", interrupted)
     reg = get_registry()
     log.info("device=%s providers=%d available=%d",
              settings.device, len(reg.all()), sum(p.available() for p in reg.all()))
     health_status.log_problems([health_status.summary(p) for p in reg.all()], log)
-    sweeper = asyncio.create_task(_sweep_idle_models())
+    tasks = [asyncio.create_task(_sweep_idle_models())]
+    if pending and isinstance(path, Path):
+        tasks.append(asyncio.create_task(_follow_restart(path, pending)))
     try:
         yield
     finally:
-        sweeper.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await sweeper
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _follow_restart(path: Path, pending: set[str]) -> None:
+    # A replacement can boot while the old process is still draining. Only
+    # revisit jobs observed at startup. A slow live model has no time limit.
+    while pending:
+        await asyncio.sleep(RECOVERY_INTERVAL)
+        try:
+            count = await asyncio.to_thread(generation_records.recover, path, pending=pending)
+        except (OSError, sqlite3.Error, catalog.CatalogError):
+            log.warning("project recovery unavailable, will retry")
+        else:
+            if count:
+                log.info("interrupted project jobs after restart=%d", count)
 
 
 async def _sweep_idle_models() -> None:
@@ -98,7 +118,13 @@ app = FastAPI(
     version=__version__,
     lifespan=lifespan,
 )
-app.middleware("http")(api_key_middleware)
+
+
+@app.middleware("http")
+async def media_auth(request, call_next):
+    return await media_access.middleware(request, call_next, upstream=True)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -149,18 +175,29 @@ def health():
 def list_models():
     """Everything the UI needs to render its controls without hardcoding."""
     reg = get_registry()
-    return {
+    return media_access.public_models({
         "device": settings.device,
         "providers": [p.info() for p in reg.all()],
         "defaults": {
             cap.value: (reg.default_for(cap).id if reg.default_for(cap) else None)
             for cap in Capability
         },
-    }
+    })
 
 
-def _run_generation(provider, req: GenerateRequest, kind: str):
+def _authorize(actor: media_access.Actor, provider, req: GenerateRequest) -> media_access.VoiceBinding | None:
+    return media_access.authorize_generation(
+        actor, req.voice_id, provider.id,
+        local_speech=req.capability is Capability.VOICE and not provider.remote,
+    )
+
+
+def _run_generation(
+    provider, req: GenerateRequest, kind: str, voice: media_access.VoiceBinding | None, digest: str | None,
+):
     """Build the thread-side callable the job queue will execute."""
+    submitted_prompt = req.prompt
+
     def _work(job: Job) -> dict:
         # A cross-service GPU slot, taken BEFORE the model loads because loading
         # allocates VRAM too. A no-op unless GPU_LOCK_FILE is set (the split
@@ -180,29 +217,30 @@ def _run_generation(provider, req: GenerateRequest, kind: str):
                 if not provider.remote and not provider.loaded:
                     job.message, job.progress = f"loading {provider.id}", PROGRESS["loading"]
                     provider.load()
-                job.message, job.progress = f"generating with {provider.id}", PROGRESS["generating"]
-                result = provider.generate(req)
+                # Queueing, model loading and copying the checked reference
+                # can all outlast the grant. Recheck only after those waits.
+                try:
+                    sample = (storage.verified_voice_reference(voice.source_id, digest)
+                              if voice else contextlib.nullcontext())
+                    with sample:
+                        current = _authorize(job._actor, provider, req) if job._actor else None
+                        if current != voice:
+                            raise PermissionError
+                        job.message, job.progress = f"generating with {provider.id}", PROGRESS["generating"]
+                        result = provider.generate(replace(req, voice_id=voice.source_id) if voice else req)
+                except Exception:
+                    if not voice:
+                        raise
+                    # Sample paths and decoding errors must stay out of the queue log.
+                    raise RuntimeError("Voice generation failed") from None
         job.message, job.progress = "saving", PROGRESS["saving"]
 
-        # Fail loudly on silent/degenerate output rather than storing a clip of
-        # nothing and reporting success. Only meaningful for WAV; the cloud
-        # providers return mp3 and are skipped.
-        # The duration is MEASURED from the file being stored, not taken from
-        # the provider: the frontend trusts this value to size the clip, and a
-        # provider computing it along the wrong axis produced a ~0 s clip for a
-        # full-length stereo file. mp3 is measured too -- ElevenLabs reported
-        # 0 s for speech and the requested length for sfx.
-        duration = result.duration
-        if result.mime == "audio/wav":
-            check_audio_sane(result.audio)
-            duration = wav_duration(result.audio)
-        elif result.mime == "audio/mpeg":
-            try:
-                duration = mp3_duration(result.audio)
-            except ValueError as exc:
-                # No frames is no audio -- e.g. an error page served as mp3.
-                raise SilentOutputError(f"mp3 from {result.provider_id} contains no audio frames") from exc
+        # A completion receipt can outlive the queue and be returned on
+        # retry. Validate the exact bytes before creating either record.
+        duration = story_audio.generated_duration(result)
 
+        if job._actor is not None:
+            media_access.check_output_scope(job._actor)
         audio_id = storage.save_audio(
             result.audio,
             suffix=".mp3" if result.mime == "audio/mpeg" else ".wav",
@@ -215,15 +253,21 @@ def _run_generation(provider, req: GenerateRequest, kind: str):
                 "mime": result.mime,
             },
         )
-        return {
-            "audio_id": audio_id,
-            "meta": {
-                "duration": duration,
-                "sample_rate": result.sample_rate,
-                "mime": result.mime,
-                "provider": result.provider_id,
-            },
+        meta = {
+            "duration": duration,
+            "sample_rate": result.sample_rate,
+            "mime": result.mime,
+            "provider": result.provider_id,
         }
+        if job._request_id is not None:
+            # The private take and its receipt must become visible together.
+            at = time.time()
+            if not generation_records.finish(job, audio_id, meta, at, prompt=submitted_prompt):
+                raise catalog.CatalogError("Generation record changed")
+            job.finished_at = at
+        elif job._actor is not None:
+            media_access.record_audio(job._actor, audio_id)
+        return {"audio_id": audio_id, "meta": meta}
     return _work
 
 
@@ -294,9 +338,71 @@ def _validate_params(provider, seconds: float | None, params: dict) -> float | N
 
 
 def _job_payload(job: Job) -> dict:
+    if job._record_failed:
+        raise HTTPException(503, "Job receipt unavailable")
     payload = job.public()
     payload["audio_url"] = f"/v1/audio/{job.audio_id}" if job.audio_id else None
     return payload
+
+
+def _live(record: Job) -> Job:
+    # Progress and queue position exist only on the process doing the work.
+    # Never reinsert history into the live queue or its health counters.
+    if record.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+        job = queue.get(record.id)
+        if (job and job._actor == record._actor and job._service == record._service
+                and job._request_id == record._request_id):
+            return job
+    return record
+
+
+async def _reserve(
+    actor: media_access.Actor, provider, req: GenerateRequest, kind: str, work: Callable[[Job], dict],
+) -> Job:
+    service, key = media_access.job_scope()
+    if key is None:
+        raise HTTPException(400, "Missing project request ID")
+    # Hash the resolved inputs, including aliases and duration normalization.
+    # Polling versus waiting inline must not change the requested recording.
+    try:
+        data = json.dumps([req.prompt, req.voice_id, req.seconds, req.seed, req.params],
+                          sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    except ValueError:
+        raise HTTPException(422, "Invalid project generation parameters") from None
+    try:
+        job, new = await asyncio.to_thread(
+            generation_records.claim, actor, key, service, kind, provider.id, hashlib.sha256(data).digest(),
+        )
+    except roles.ConflictError:
+        raise HTTPException(409, "Request ID already used for another generation") from None
+    if not new:
+        return _live(job)
+    try:
+        return queue.submit(kind, work, remote=provider.remote, actor=actor, reserved=job)
+    except Exception:
+        await asyncio.to_thread(generation_records.fail, job, time.time())
+        raise HTTPException(503, "Job submission failed") from None
+
+
+async def _submit(provider, req: GenerateRequest, kind: str) -> Job:
+    actor = media_access.current()
+    voice = await asyncio.to_thread(_authorize, actor, provider, req) if actor else None
+    try:
+        # Hash outside the catalog transaction. The original token, not the
+        # resolved storage ID, still identifies a retried generation.
+        digest = await asyncio.to_thread(storage.voice_reference_digest, voice.source_id) if voice else None
+    except (OSError, ValueError):
+        raise PermissionError from None
+    work = _run_generation(provider, req, req.capability.value, voice, digest)
+    if actor and actor.project_id is not None:
+        # Losing the HTTP waiter between the SQLite commit and submit
+        # must not strand an accepted request without a worker.
+        return await asyncio.shield(_reserve(actor, provider, req, kind, work))
+    return queue.submit(kind, work, meta={"provider": provider.id}, remote=provider.remote, actor=actor)
+
+
+def _has_clone_token(body: GenerateBody) -> bool:
+    return any((value or "").startswith("clone:") for value in (body.voice, body.voice_id))
 
 
 @app.post("/v1/audio/speech")
@@ -305,27 +411,43 @@ async def generate_speech(body: SpeechBody, wait: bool = Query(True)):
     if not prompt or not prompt.strip():
         raise HTTPException(422, "prompt/input is empty")
 
+    actor = media_access.current()
+    if actor and actor.project_id is not None:
+        try:
+            voice_id = body.project_voice()
+        except ValueError:
+            raise HTTPException(403, "Access denied") from None
+    else:
+        if _has_clone_token(body):
+            raise HTTPException(403, "Access denied")
+        voice_id = body.resolved_voice()
+
     provider = _resolve(Capability.VOICE, body.provider)
     params = dict(body.params)
     seconds = _validate_params(provider, body.seconds, params)
     req = GenerateRequest(
         prompt=prompt,
         capability=Capability.VOICE,
-        voice_id=body.resolved_voice(),
+        voice_id=voice_id,
         seconds=seconds,
         seed=body.seed,
         params=params,
     )
-    job = queue.submit("speech", _run_generation(provider, req, "voice"),
-                       meta={"provider": provider.id}, remote=provider.remote)
+    job = await _submit(provider, req, "speech")
     if wait:
         await queue.wait_for(job, timeout=SPEECH_INLINE_WAIT)
+        if job._actor is not None:
+            # Like a poll, an inline reply needs current project access. A
+            # completed take no longer needs permission to synthesize a line.
+            await asyncio.to_thread(media_access.authorize_generation, job._actor, None, provider.id)
         if job.status is JobStatus.ERROR:
             raise HTTPException(500, job.error or "generation failed")
     return JSONResponse(_job_payload(job), status_code=200 if job.audio_id else 202)
 
 
 async def _enqueue(capability: Capability, body: GenerateBody, kind: str):
+    if _has_clone_token(body) or (body.voice and body.voice != "default" and media_access.current()):
+        raise HTTPException(403, "Access denied")
     provider = _resolve(capability, body.provider)
     params = dict(body.params)
     seconds = _validate_params(provider, body.seconds, params)
@@ -337,8 +459,7 @@ async def _enqueue(capability: Capability, body: GenerateBody, kind: str):
         seed=body.seed,
         params=params,
     )
-    job = queue.submit(kind, _run_generation(provider, req, kind), meta={"provider": provider.id},
-                       remote=provider.remote)
+    job = await _submit(provider, req, kind)
     return JSONResponse(_job_payload(job), status_code=202)
 
 
@@ -356,26 +477,39 @@ async def generate_sfx(body: GenerateBody):
 def list_jobs(limit: int = Query(50, ge=1, le=200)):
     # Same shape as GET /v1/jobs/{id}, including audio_url, so a listed job
     # can be recovered without a second request.
+    actor = media_access.current()
+    if actor and actor.project_id:
+        records = generation_records.recent(actor, media_access.job_scope()[0], limit)
+        return {"jobs": [_job_payload(_live(record)) for record in records]}
     return {"jobs": [
         {**j, "audio_url": f"/v1/audio/{j['audio_id']}" if j.get("audio_id") else None}
-        for j in queue.list(limit)
+        for j in queue.list(limit, actor=actor)
     ]}
+
+
+def _requesters_job(job_id: str) -> Job:
+    actor = media_access.current()
+    if actor and actor.project_id:
+        record = generation_records.get(actor, media_access.job_scope()[0], job_id)
+        if record is not None:
+            return _live(record)
+    else:
+        job = queue.get(job_id)
+        if job is not None and job._actor == actor:
+            return job
+    raise HTTPException(404, "unknown job")
 
 
 @app.get("/v1/jobs/{job_id}")
 def get_job(job_id: str):
-    job = queue.get(job_id)
-    if job is None:
-        raise HTTPException(404, "unknown job")
-    return _job_payload(job)
+    return _job_payload(_requesters_job(job_id))
 
 
 @app.delete("/v1/jobs/{job_id}")
-def cancel_job(job_id: str):
-    job = queue.get(job_id)
-    if job is None:
-        raise HTTPException(404, "unknown job")
-    cancelled = queue.cancel(job_id)
+async def cancel_job(job_id: str):
+    # Task.cancel() must run on the queue's event loop, not a FastAPI worker.
+    job = await asyncio.to_thread(_requesters_job, job_id)
+    cancelled = await queue.cancel_reserved(job_id) if job._request_id else queue.cancel(job_id)
     if not cancelled:
         # Be honest: work already inside torch cannot be interrupted.
         raise HTTPException(409, f"job is {job.status.value} and can no longer be cancelled")
@@ -429,7 +563,7 @@ async def add_voice(file: UploadFile = File(...), name: str = Form("")):
     suffix = "." + (file.filename or "ref.wav").rsplit(".", 1)[-1].lower()
     if suffix not in {".wav", ".mp3", ".flac", ".ogg", ".m4a"}:
         raise HTTPException(415, f"unsupported audio type: {suffix}")
-    return storage.save_voice_reference(data, name or (file.filename or "Reference"), suffix=suffix)
+    return await media_access.save_voice(data, name or (file.filename or "Reference"), suffix)
 
 
 @app.delete("/v1/voices/{voice_id}")
