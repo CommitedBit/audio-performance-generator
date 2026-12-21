@@ -2,7 +2,7 @@ import type { LoadAudio } from '../engine/AudioEngine';
 import { ClipAudioError, OfflineFileError } from '../engine/ClipAudioError';
 import type { Clip, Project } from '../types/timeline';
 import { timeline } from './library';
-import { RecordingIntegrityError, sealPackage, verifyPackage } from './packageIntegrity';
+import { RecordingIntegrityError, recoveryPackage, sealPackage, verifyPackage } from './packageIntegrity';
 import { packageState } from './packageStore';
 import { permissionTime } from './offlineRenewal';
 
@@ -118,5 +118,5 @@ export async function openOffline(accountId: string, ref: OfflineRef, signal: Ab
   checkTime(saved.role, checkedAt);
   const project = timeline(saved.document, expected.id);
   const load = loader(accountId, expected, signal, project, checkedAt) satisfies LoadAudio;
-  return { project, load, checkedAt, etag: saved.etag, drafts: saved.drafts };
+  return { project, load, checkedAt, etag: saved.etag, drafts: saved.drafts, recovery: recoveryPackage(saved) };
 }

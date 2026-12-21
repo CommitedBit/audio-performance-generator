@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { Package } from './downloads';
-import { sealPackage, verifyPackage } from './packageIntegrity';
+import { normalizeRecovery, recoveryPackage, sealPackage, verifyPackage, verifyRecovery } from './packageIntegrity';
 
 const signal = new AbortController().signal;
 const hash = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
@@ -36,6 +36,38 @@ it('seals normalized metadata once and reads each distinct full source once on v
   await expect(read(reordered)).resolves.toEqual(value);
   reads.forEach(read => expect(read).toHaveBeenCalledTimes(1));
 });
+
+it('keeps the original seal with the work but never copies a recording into recovery metadata', async () => {
+  const source = await sealPackage(sample(), signal);
+  const copy = recoveryPackage(source);
+  expect(copy.audio).toEqual(source.audio.map(({ blob, ...fields }) => ({ ...fields, type: blob.type })));
+  expect(copy.integrity).toBe('b472e792964acae0bc7ab31deeda8975343270341bfb3cd645009d1767cd52be');
+  expect(await verifyRecovery(structuredClone(copy), 'ada', 'sea', signal)).toEqual(copy);
+  await expect(read(copy)).rejects.toThrow();
+  expect(() => normalizeRecovery({ ...copy, integrity: 'unknown' })).toThrow();
+  await expect(verifyRecovery(source, 'ada', 'sea', signal)).rejects.toThrow();
+  expect(() => normalizeRecovery({ ...copy, audio: [source.audio[0], copy.audio[1]] })).toThrow();
+  await expect(verifyRecovery(copy, 'other', 'sea', signal)).rejects.toThrow();
+  await expect(verifyRecovery(copy, 'ada', 'another', signal)).rejects.toThrow();
+  await expect(verifyRecovery(copy, 'ada', 'sea', AbortSignal.abort())).rejects.toThrow();
+});
+
+it.each(['mime','hash','take','clip','grant','draft','extra','type','version','length','missing'])(
+  'refuses modified recovery metadata (%s)', async fault => {
+    const copy = recoveryPackage(await sealPackage(sample(), signal));
+    if (fault === 'mime') copy.audio[0].type = 'audio/mpeg';
+    if (fault === 'type') copy.audio[0].type = 'text/plain';
+    if (fault === 'hash') copy.audio[0].sha256 = 'f'.repeat(64);
+    if (fault === 'take') copy.audio[0].audioId = 'unknown';
+    if (fault === 'clip') copy.document.project.clips[0].start += 1;
+    if (fault === 'grant') copy.checkedAt++;
+    if (fault === 'draft') copy.drafts.voice[0].text = 'another';
+    if (fault === 'version') Object.assign(copy, { format: 9 });
+    if (fault === 'extra') Object.assign(copy.audio[0], { blob: blob() });
+    if (fault === 'length') copy.audio[0].bytes--;
+    if (fault === 'missing') copy.audio.pop();
+    await expect(verifyRecovery(copy, 'ada', 'sea', signal)).rejects.toThrow();
+  });
 
 it('verifies an empty title-only project for its owner', async () => {
   const source = sample();

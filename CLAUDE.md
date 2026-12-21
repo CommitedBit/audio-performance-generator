@@ -94,6 +94,16 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   this move uses the new base. Keep the previous receipt chain for
   unrelated edits. Block further offline editing while a choice awaits
   confirmation. Older clients reject that work record (format 2).
+- Work format 3 saves the original sealed metadata alongside edits
+  and optional choices. Keep formats 1 and 2 readable. Verify the
+  original seal before trusting a recovery copy. It contains no audio
+  and cannot grant offline access. An older queue with no surviving
+  base must stay intact. Do not infer its base from a newer story.
+- Repair missing bytes only under a fresh download grant. Match the
+  original sources against the current manifest and check the grant
+  again after transfer. Detach retained files before replacing the
+  same IndexedDB key on WebKit. Verify the original seal and all bytes
+  from disk before upload. Preserve the original work IDs on retry.
 - After all receipts, mark the stale package incomplete before clearing
   that exact work generation. An interrupted retry can recognize its
   own marker. Refresh the package only from an authorized manifest,

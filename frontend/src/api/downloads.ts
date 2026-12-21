@@ -1,5 +1,7 @@
 import { newId } from '../lib/id';
-import { RecordingIntegrityError, sealPackage, verifyPackage } from './packageIntegrity';
+import {
+  RecordingIntegrityError, sealPackage, verifyPackage, verifyRecording, type RecoveryPackage, type SealedPackage,
+} from './packageIntegrity';
 import { packageState } from './packageStore';
 import { holdDownload } from './downloadLock';
 import { hasWork } from './offlineWork';
@@ -134,13 +136,73 @@ async function save(value: Package, token: string, signal: AbortSignal) {
     if (state.attempt?.token !== token || state.attempt.candidate?.integrity !== candidate.integrity) {
       throw new DownloadError(interrupted);
     }
-    return { publish: verified };
+    // The readback proves the staged contents. Publish the matching
+    // in-memory files so removing the temporary row cannot unlink them.
+    return { publish: candidate };
   });
 }
 
 function eligible(item: LibraryProject) {
   return /^[A-Za-z0-9_-]{1,64}$/.test(item.id) &&
     (item.role === 'owner' || (item.role === 'editor' && item.canDownload === true));
+}
+
+function requireSameManifest(first: Manifest, last: Manifest) {
+  if (last.etag !== first.etag || last.checkedAt < first.checkedAt ||
+      JSON.stringify(first.document) !== JSON.stringify(last.document) ||
+      JSON.stringify(first.audio) !== JSON.stringify(last.audio)) throw new DownloadError(changed, false);
+}
+
+// WebKit may unlink files when a package or its staging row is
+// replaced. Detach the checked bytes before writing either key.
+async function detached(file: Package['audio'][number], signal: AbortSignal) {
+  return new Blob([await verifyRecording(file, signal)], { type: file.blob.type });
+}
+
+// Repair only the old, sealed base. Adopting the new document here would
+// reinterpret pending edits against a timeline their author never saw.
+export async function repairDownload(
+  item: LibraryProject, accountId: string, original: SealedPackage | RecoveryPackage, signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  if (!eligible(item) || !offlineCheck(item, accountId) || typeof currentSession !== 'object' ||
+      currentSession.id !== accountId || original.accountId !== accountId || original.projectId !== item.id ||
+      original.role !== item.role || original.format !== 1 || item.revision === null ||
+      original.revision > item.revision || !/^[a-f0-9]{64}$/.test(original.integrity)) {
+    throw new DownloadError(denied, false);
+  }
+  const project = timeline(original.document, item.id);
+  // Original manifests list each take once, in first-clip order, even
+  // when a recording has multiple trims or the server has since reordered it.
+  const required = new Set(project.clips.map(c => c.audioId!));
+  const files = new Map(original.audio.map(file => [file.audioId, file] as const));
+  if (files.size !== original.audio.length || original.audio.some(file => !required.has(file.audioId))) {
+    throw new DownloadError(invalid);
+  }
+  const first = await manifest(item, accountId, signal);
+  const available = new Map(first.audio.map(source => [source.audioId, source]));
+  const audio: Package['audio'] = [];
+  for (const id of required) {
+    signal.throwIfAborted();
+    const source = available.get(id);
+    const file = files.get(id);
+    if (!source || (file && (file.sha256 !== source.sha256 || file.bytes !== source.bytes ||
+        file.duration !== source.duration))) throw new DownloadError(changed, false);
+    if (file && 'blob' in file && file.blob instanceof Blob && file.blob.size === source.bytes &&
+        ['audio/wav', 'audio/mpeg'].includes(file.blob.type.split(';')[0])) {
+      try {
+        audio.push({ ...source, blob: await detached(file, signal) });
+        continue;
+      } catch {
+        signal.throwIfAborted();
+      }
+    }
+    audio.push(await recording(source, item.id, first, signal));
+  }
+  const restored = await verifyPackage({ ...original, audio }, accountId, item.id, signal);
+  requireSameManifest(first, await manifest(item, accountId, signal));
+  if (!offlineCheck(item, accountId)) throw new DownloadError(denied, false);
+  return restored;
 }
 
 // Sync changed the timeline or private drafts. Reuse only full recordings
@@ -155,13 +217,34 @@ export async function refreshSyncedDownload(
   }
   const latest = await manifest(item, original.accountId, signal, revision);
   const files = new Map(original.audio.map(file => [file.audioId, file]));
-  const audio = latest.audio.map(source => {
+  const audio: Package['audio'] = [];
+  for (const source of latest.audio) {
     const file = files.get(source.audioId);
     if (!file || file.bytes !== source.bytes || file.sha256 !== source.sha256 ||
         file.duration !== source.duration) throw new DownloadError(changed, false);
-    return { ...source, blob: file.blob };
-  });
+    audio.push({ ...source, blob: await detached(file, signal) });
+  }
   await save({ ...latest, audio, format: 1, projectId: item.id }, token, signal);
+}
+
+export async function readPublished(
+  current: SealedPackage | undefined, accountId: string, projectId: string, signal: AbortSignal,
+  purpose: 'inspection' | 'repair' = 'inspection',
+) {
+  return verifyPackage(current, accountId, projectId, signal).catch(async error => {
+    // WebKit can expose a newly published row before its Blob files
+    // open. Retry once from disk and verify every byte of the same seal.
+    // Immediate repair readback can also return the wrong bytes at the
+    // right length. Never use those bytes, even when a later read succeeds.
+    if (!(error instanceof RecordingIntegrityError)) return null;
+    if (purpose !== 'repair' && (!(error.cause instanceof DOMException) || error.cause.name !== 'NotFoundError')) return null;
+    signal.throwIfAborted();
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    signal.throwIfAborted();
+    const retry = await packageState(accountId, projectId, signal).catch(() => null);
+    if (!retry?.current || retry.attempt || retry.current.integrity !== current?.integrity) return null;
+    return verifyPackage(retry.current, accountId, projectId, signal).catch(() => null);
+  });
 }
 
 // Verified Editor downloads also carry their next permission deadline.
@@ -191,18 +274,7 @@ export async function inspectDownloads(items: LibraryProject[], cancel: AbortSig
     if (!state.attempt && state.current === undefined) continue;
     results.set(item.id, 'incomplete');
     if (state.attempt) continue;
-    const saved = await verifyPackage(state.current, accountId, item.id, signal).catch(async error => {
-      // WebKit can expose a newly published row before its Blob files
-      // open. Retry once from disk and verify every byte of the same seal.
-      if (!(error instanceof RecordingIntegrityError) || !(error.cause instanceof DOMException) ||
-          error.cause.name !== 'NotFoundError') return null;
-      signal.throwIfAborted();
-      await new Promise(resolve => setTimeout(resolve, 1500));
-      signal.throwIfAborted();
-      const retry = await packageState(accountId, item.id, signal).catch(() => null);
-      if (!retry?.current || retry.attempt || retry.current.integrity !== state.current?.integrity) return null;
-      return verifyPackage(retry.current, accountId, item.id, signal).catch(() => null);
-    });
+    const saved = await readPublished(state.current, accountId, item.id, signal);
     if (!saved || saved.role !== item.role || saved.revision !== item.revision ||
         saved.document.project.name !== item.title) continue;
     editor ??= await prepareEditor();
@@ -272,9 +344,7 @@ export async function downloadProject(item: LibraryProject, cancel: AbortSignal)
     // Even an empty project needs a fresh grant. Drafts can change without
     // a timeline revision, so take them from the last authorized response.
     const last = await manifest(item, accountId, signal);
-    if (last.etag !== first.etag || last.checkedAt < first.checkedAt ||
-        JSON.stringify(first.document) !== JSON.stringify(last.document) ||
-        JSON.stringify(first.audio) !== JSON.stringify(last.audio)) throw new DownloadError(changed, false);
+    requireSameManifest(first, last);
     staging = true;
     await save({ ...last, format: 1, projectId: item.id, audio }, token, signal);
     signal.throwIfAborted();

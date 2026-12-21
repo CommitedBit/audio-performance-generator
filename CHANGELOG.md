@@ -129,6 +129,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   existing audio and voice files untouched.
 
 ### Fixed
+- Projects can restore missing recordings while keeping unsynced edits
+  and private drafts. New edits retain a copy of the original project
+  details so they can sync even if the browser loses the download.
+  Refresh after a lost reply to confirm the same changes once.
 - Playing overlapping clips now counts each source ending once and
   applies its starting gain before the first sample. This prevents
   early stops in Chromium and a loud sample at a muted or faded trim.

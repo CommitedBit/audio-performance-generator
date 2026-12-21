@@ -137,9 +137,9 @@ export default function OfflineProjects({ retry, local }: { retry: () => void; l
         throw new OfflineFileError('This project is active in another window. Close it and try again.');
       }
       if (!current()) return;
-      const { project, load, drafts, etag } = await openOffline(accountId, entry, signal);
+      const { project, load, drafts, etag, recovery } = await openOffline(accountId, entry, signal);
       if (!current()) return;
-      const base = { accountId, ref: entry, project, drafts, etag };
+      const base = { accountId, ref: entry, project, drafts, etag, recovery };
       const restored = await readWork(base, signal);
       if (!current()) return;
       if (restored.decisions?.length) {

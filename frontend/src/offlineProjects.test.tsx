@@ -21,7 +21,7 @@ const entry = { id: 'a', title: 'Empty Harbor', revision: 2, role: 'owner', chec
 const valid = vi.fn();
 const files = { accountId: 'user', current: valid, projects: [entry] };
 const settings = { model: 'soft', voice: 'calm', seconds: null };
-const story = { drafts: { voice: [{ id: 'one', revision: 4, text: 'Original', settings },
+const story = { recovery: { integrity: 'seal' }, drafts: { voice: [{ id: 'one', revision: 4, text: 'Original', settings },
   { id: 'two', revision: 1, text: 'Alternate', settings }], music: [], sfx: [] }, etag: 'tag',
   project: { id: 'a', name: entry.title, tracks: [{ id: 't', type: 'voice', name: 'Narrator' }],
   clips: [{ id: 'c', label: 'The waves', trackId: 't', audioId: 's', projectId: 'a', blobId: 's',
@@ -203,7 +203,7 @@ it('serializes timeline and draft changes across delayed saves and guards the la
     .mockImplementationOnce(() => new Promise(resolve => { second = () => resolve('g2'); }));
   await act(async () => { store.getState().moveClip('c', 1); });
   expect(write).toHaveBeenCalledTimes(1);
-  const base = { accountId: 'user', ref: entry, project: story.project, drafts: story.drafts, etag: story.etag };
+  const base = { accountId: 'user', ref: entry, project: story.project, drafts: story.drafts, etag: story.etag, recovery: story.recovery };
   expect(restore).toHaveBeenCalledWith(base, open.mock.calls[0][2]);
   expect(write.mock.calls[0][0]).toEqual(base);
   expect(write.mock.calls[0][2]).toBeUndefined();

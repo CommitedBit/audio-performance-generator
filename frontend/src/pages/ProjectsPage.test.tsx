@@ -214,6 +214,15 @@ it('rechecks a competing position online after the download grant ends and hides
   expect(copyProject).not.toHaveBeenCalled();
 });
 
+it.each(['repair', 'missing'] as const)('keeps unresolved work protected during %s', async state => {
+  vi.mocked(syncOffline).mockResolvedValueOnce(new Map([[harbor.id, { state, timeline: false, drafts: false }]]));
+  await mount([harbor]);
+  expect(host.textContent).toContain('Changes kept on this device.');
+  expect(host.textContent).toContain(state === 'repair' ? 'Refresh to retry repair.' : 'Keep this browser’s data.');
+  expect(button('Rename Harbor')?.disabled).toBe(true);
+  expect(button('Download project Harbor')).toBeUndefined();
+});
+
 it.each(['pending', 'busy', 'unavailable', 'synced', 'refresh'] as const)(
   'uses the latest role to hide %s details when a second list downgrades the Editor', async state => {
     const changed = { ...editor, role: 'viewer' as const };

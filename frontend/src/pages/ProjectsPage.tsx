@@ -114,6 +114,8 @@ function SyncNotice({ result, onlineOnly }: { result?: SyncResult; onlineOnly: b
   const advice = {
     busy: 'Close other editors for this project and refresh to sync.',
     pending: 'Offline changes kept. Refresh to retry sync.',
+    repair: 'Could not restore the recordings. Changes kept on this device. Refresh to retry repair.',
+    missing: 'The original download is missing or incompatible. Changes kept on this device. Keep this browser’s data.',
     conflict: result.choice ? '' : 'Timeline conflict. Your changes are still on this device.',
     held: 'Editing access ended. Changes are kept on this device until you can edit again.',
     refresh: onlineOnly ? '' : 'Download again to update the offline copy.',

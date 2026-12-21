@@ -316,7 +316,15 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     Repeat with each choice. Check unrelated queued edits, a second
     live change and a private draft. Interrupt the reply, then Refresh
     and verify the chosen move commits at most once. Other conflicts
-    and repair with pending edits need separate coverage.
+    still need a resolution workflow.
+  - On a disposable profile, remove one recording from an older
+    download with pending edits. Change a different clip online.
+    Upgrade and open Projects. Check that only the lost recording is
+    fetched. Interrupt its transfer, then drop the final edit reply.
+    Refresh, verify a single commit per edit and restart offline.
+    Repeat after removing the whole package with work saved by the
+    current editor. Keep the work store intact throughout. Older rows
+    without the original project details must stay protected.
   - Revoke just the offline grant. Reopen Projects and verify both
     changes sync once without a new download. Repeat after downgrade,
     removal and signing in as someone else. The original work must
