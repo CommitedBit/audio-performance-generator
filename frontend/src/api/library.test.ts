@@ -748,3 +748,14 @@ it.each(['revision', 'role', 'prior', 'extra', 'wrong', 'start', 'length', 'gain
     expect(store.getState().server?.placement?.phase).not.toBe('done');
     expect(store.getState().server?.revision).toBe(1);
   });
+
+it('clears discarded identities on a fresh open with the same project and clip IDs', async () => {
+  send.mockResolvedValueOnce(response()).mockResolvedValueOnce(response());
+  await openProject(row, signal());
+  store.getState().moveClip('c', 17);
+  const [old] = store.getState().pendingEdits;
+  await openProject(row, signal());
+  expect(store.getState().pendingEdits).toEqual([]);
+  store.getState().moveClip('c', 17);
+  expect(store.getState().pendingEdits[0].editId).not.toBe(old.editId);
+});

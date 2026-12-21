@@ -480,3 +480,49 @@ it('never places a delayed reply in a reopened story', async () => {
   expect(host.textContent).not.toContain('Added to timeline.');
   expect(request).toHaveBeenCalledOnce();
 });
+
+it('keeps the pointerdown revision and no move when a save completes mid-trim', async () => {
+  select('editor');
+  await act(async () => root.render(<App />));
+  const first = suspend();
+  act(() => store.getState().moveClip('c', 14));
+  const pointer = (type: string, x: number, target: EventTarget = document) =>
+    act(() => { target.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1, isPrimary: true, clientX: x })); });
+  const handle = host.querySelector('.right-handle')!;
+  pointer('pointerdown', 100, handle);
+  pointer('pointermove', 75);
+  expect(store.getState().pendingEdits).toMatchObject([{ kind: 'move', before: 0, after: 14, baseRevision: 1 }]);
+  await act(async () => first(saved(0, 2)));
+  expect(store.getState().pendingEdits).toEqual([]);
+  const second = suspend();
+  pointer('pointerup', 50);
+  expect(store.getState().pendingEdits).toMatchObject([{ kind: 'trimEnd', before: 1, after: 0.5, baseRevision: 1 }]);
+  expect(write(1).project.clips[0]).toMatchObject({ start: 14, offset: 0, duration: 0.5 });
+  expect(JSON.stringify(write(1))).not.toMatch(/editId|pendingEdits|baseRevision/);
+  await act(async () => second(saved(1, 3)));
+  expect(store.getState().pendingEdits).toEqual([]);
+});
+
+it('retains only later identities after confirming a lost reply and drains them unchanged', async () => {
+  select('editor');
+  await act(async () => root.render(<App />));
+  const first = suspend();
+  act(() => store.getState().moveClip('c', 1));
+  const [move] = store.getState().pendingEdits;
+  act(() => store.getState().updateClip('c', { gain: 0.75 }));
+  const gain = store.getState().pendingEdits[1];
+  await act(async () => first(new Response(null, { status: 504 })));
+  expect(store.getState().pendingEdits).toEqual([move, gain]);
+  const probe = suspend();
+  act(() => button('Retry save').click());
+  act(() => store.getState().moveClip('c', 5));
+  const later = store.getState().pendingEdits[2];
+  const second = suspend();
+  await act(async () => probe(saved(0, 2)));
+  expect(store.getState().pendingEdits).toEqual([gain, later]);
+  expect(store.getState().pendingEdits[0]).toBe(gain);
+  expect(new Set([move.editId, gain.editId, later.editId]).size).toBe(3);
+  expect(write(2).project.clips[0]).toMatchObject({ start: 5, gain: 0.75 });
+  await act(async () => second(saved(2, 3)));
+  expect(store.getState().pendingEdits).toEqual([]);
+});

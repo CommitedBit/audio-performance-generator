@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { newId } from '../lib/id';
 import type { Take } from '../api/privateTakes';
 import type { Project, Clip, TrackType } from '../types/timeline';
+import { describeEdits, type TimelineEdit } from './timelineEdits';
 
 /** What a new clip knows of where its audio came from. */
 export type ClipSource = Pick<Clip, 'audioId' | 'label'>;
@@ -19,6 +20,7 @@ export function timelineLocked(server: ProjectState['server']) {
 
 export interface ProjectState {
   project: Project;
+  pendingEdits: readonly TimelineEdit[];
   // Keep the last acknowledged object, so a late save cannot mark a newer edit clean.
   server?: {
     accountId: string;
@@ -36,11 +38,12 @@ export interface ProjectState {
   addClip: (trackId: string, blobId: string, duration: number, source?: ClipSource) => void;
   moveClip: (clipId: string, start: number) => void;
   /** update an existing clip with a partial set of fields */
-  updateClip: (id: string, partial: Partial<Clip>) => void;
+  updateClip: (id: string, partial: Partial<Clip>, baseRevision?: number) => void;
   setPlaying: (playing: boolean) => void;
 }
 
 const useProjectStore = create<ProjectState>((set, get) => ({
+  pendingEdits: [],
   project: {
     id: 'project1',
     name: 'New Project',
@@ -82,14 +85,19 @@ const useProjectStore = create<ProjectState>((set, get) => ({
       };
     }),
   moveClip: (id, start) => get().updateClip(id, { start }),
-  updateClip: (id, partial) =>
+  updateClip: (id, partial, baseRevision) =>
     set(state => {
       const { project, server } = state;
       const clip = project.clips.find(c => c.id === id);
       // A clamped trim or a drag back to its origin must not create a revision.
       if (timelineLocked(server) || !clip ||
         Object.entries(partial).every(([key, value]) => clip[key as keyof Clip] === value)) return state;
-      return { project: { ...project, clips: project.clips.map(c => c === clip ? { ...c, ...partial } : c) } };
+      const next = { ...clip, ...partial };
+      const edits = server ? describeEdits(project.id, baseRevision ?? server.revision, clip, next) : [];
+      return {
+        project: { ...project, clips: project.clips.map(c => c === clip ? next : c) },
+        pendingEdits: edits.length ? [...state.pendingEdits, ...edits] : state.pendingEdits,
+      };
     }),
   setPlaying: playing => set({ playing }),
 }));

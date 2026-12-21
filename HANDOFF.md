@@ -238,6 +238,16 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     mostly means storing the document.
   - **Undo/redo.**
 - **Foundation gaps outside the plan:**
+  - The saved editor now identifies individual clip changes. A move from
+    10 to 14 seconds and an end trim from 6 to 5 seconds carry separate
+    IDs and values even on one clip. Saves still use a whole document
+    and its ETag. The standalone decoder checks shape only. Before using
+    edits for writes, check the authenticated account's current access,
+    resolve the base and clip, and validate the resulting timeline.
+    Bind each ID to its account, project and exact intent so a retry
+    can return the same receipt and a different edit cannot reuse it.
+    Commit the receipt and revision together. Live collaboration and
+    recovery after closing a tab remain open.
   - The queue lives in memory. Project requests and completed takes survive
     in catalog 13 and later. Catalog 15 marks unfinished work as interrupted
     on model-service restart when the original worker no longer holds its

@@ -58,7 +58,13 @@ function ClipField({ project, clip, field, label }: FieldProps) {
     // Keep partial numbers in the input. A new project can reuse a clip ID,
     // while a save acknowledgement alone must leave typing untouched.
     input.value = String(value);
+    // Keep the first keystroke's revision even if a prior save finishes
+    // while the user is typing. A cancelled or unchanged edit ends it too.
+    let started: number | undefined;
+    const begin = () => { started ??= useProjectStore.getState().server?.revision; };
     const commit = () => {
+      const revision = started;
+      started = undefined;
       const state = useProjectStore.getState();
       if (state.project !== project || !state.server || state.server.role === 'viewer' ||
           selected(project, state.selectedClipId) !== clip) return;
@@ -70,13 +76,15 @@ function ClipField({ project, clip, field, label }: FieldProps) {
         setInvalid(true);
         return;
       }
-      if (next !== value) state.updateClip(clip.id, { [field]: next });
+      if (next !== value) state.updateClip(clip.id, { [field]: next }, revision);
     };
     // React's onChange also fires on every keystroke. Native change covers
     // the number stepper, which can finish a change without losing focus.
+    input.addEventListener('input', begin);
     input.addEventListener('change', commit);
     input.addEventListener('blur', commit);
     return () => {
+      input.removeEventListener('input', begin);
       input.removeEventListener('change', commit);
       input.removeEventListener('blur', commit);
     };

@@ -185,7 +185,7 @@ export async function openProject(item: LibraryProject, signal: AbortSignal): Pr
     current.server.accountId !== previous.server.accountId || current.server.role !== previous.server.role ||
     current.server.revision <= previous.server.revision)) return false;
   pausePlayback();
-  store.setState({ project, server, playing: false, selectedClipId: undefined });
+  store.setState({ project, server, pendingEdits: [], playing: false, selectedClipId: undefined });
   return true;
 }
 
@@ -291,8 +291,13 @@ export async function copyProject(item: LibraryProject, name: string, signal: Ab
 
 type Retry = { sent: Timeline; onSubmit?: (sent: Timeline) => void };
 
+// Each submitted snapshot covers a prefix of the edits. Retry already
+// retains that snapshot while its outcome is unknown. Don't keep older
+// projects alive or change the saved document format to track the boundary.
+const submittedThrough = new WeakMap<Timeline, string>();
+
 export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<void> {
-  const { project, server } = store.getState();
+  const { project, server, pendingEdits } = store.getState();
   if (!server || server.accountId !== account().id || server.role === 'viewer' || project.id !== server.id ||
     (retry && retry.sent.id !== server.id)) {
     throw new Error('You need editing access to save.');
@@ -303,6 +308,16 @@ export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<v
     signal.throwIfAborted();
     return store.getState().server === server;
   }
+  const acknowledge = (clean: Timeline, next: ReturnType<typeof version>) => {
+    const last = submittedThrough.get(clean);
+    store.setState(state => {
+      const count = state.pendingEdits.findIndex(edit => edit.editId === last) + 1;
+      return {
+        server: { ...server, ...next, clean },
+        pendingEdits: count ? state.pendingEdits.slice(count) : state.pendingEdits,
+      };
+    });
+  };
   const path = `projects/${server.id}` as const;
   if (retry) {
     // A lost reply may hide a successful write. Only an explicit retry
@@ -313,7 +328,7 @@ export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<v
     if (remote.role !== server.role) changed();
     const body = JSON.stringify(documentFor(timeline(data, server.id)));
     if (remote.revision === server.revision + 1 && body === JSON.stringify(documentFor(retry.sent))) {
-      store.setState({ server: { ...server, ...remote, clean: retry.sent } });
+      acknowledge(retry.sent, remote);
       return;
     }
     if (remote.etag !== server.etag || body !== JSON.stringify(documentFor(server.clean))) changed();
@@ -321,11 +336,13 @@ export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<v
     if (!active()) return;
   }
   const sent = documentFor(project);
+  const last = pendingEdits.at(-1);
+  if (last) submittedThrough.set(project, last.editId);
   const { response, data } = await request(path, 'PUT', signal, sent, server.etag);
   const next = version(response);
   if (JSON.stringify(documentFor(timeline(data, project.id))) !== JSON.stringify(sent)) invalid();
   if (next.role !== server.role || next.revision !== server.revision + 1) invalid();
-  if (active()) store.setState({ server: { ...server, ...next, clean: project } });
+  if (active()) acknowledge(project, next);
 }
 
 export async function placeTake(
