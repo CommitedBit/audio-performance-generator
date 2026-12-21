@@ -238,8 +238,11 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     mostly means storing the document.
   - **Undo/redo.**
 - **Foundation gaps outside the plan:**
-  - The queue lives in memory. Project requests and results survive a
-    restart in catalog version 13. Interrupted work still needs recovery.
+  - The queue lives in memory. Project requests and completed takes survive
+    in catalog 13 and later. Catalog 15 marks unfinished work as interrupted
+    on model-service restart when the original worker no longer holds its
+    lock. The picker and timeline never submit a replacement automatically.
+    A crash before the completion transaction may leave unregistered bytes.
     Personal and service-key jobs lose their history on restart.
   - A saved story can now generate a private take. Leaving ends observation.
     Explicit cancellation can stop queued work. The requester can reopen

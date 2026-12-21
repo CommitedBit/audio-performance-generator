@@ -15,6 +15,7 @@ type Watch = {
 // view cannot reconstruct authority from an ID after a change of account.
 const watches = new WeakMap<ProjectJob, Watch>();
 const unconfirmed = 'Could not confirm the take’s status.';
+const interrupted = 'Generation interrupted by a service restart.';
 class Unavailable extends Error {}
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -41,7 +42,7 @@ function receipt(data: unknown, watch: Watch): ProjectJob {
     : data.message === 'waiting for the GPU (another service is generating)' ? 'waiting for the GPU' : '';
   const base = {
     id, kind: watch.kind, request_id: watch.requestId, progress, queue_position, message,
-    error: status === 'error' ? 'Generation failed.' : null,
+    error: status === 'error' ? (data.error === interrupted ? interrupted : 'Generation failed.') : null,
   };
   const { provider, duration, sample_rate, mime } = meta;
   if (status !== 'done') {

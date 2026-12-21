@@ -19,15 +19,17 @@ import hashlib
 import json
 import logging
 import math
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import __version__, catalog, generation_records, media_access, roles, storage
+from . import __version__, catalog, generation_records, media_access, roles, session_api, storage
 from . import health as health_status
 from .config import get_settings
 from .gpu_lock import gpu_slot
@@ -59,6 +61,7 @@ SPEECH_INLINE_WAIT = 180.0
 
 # Floor on the idle sweep's interval. A module constant so tests can shorten it.
 SWEEP_MIN_INTERVAL = 30.0
+RECOVERY_INTERVAL = 10.0
 
 # job.progress at each phase of a generation. These mark WHERE a job is, not
 # how much of the model's work is done -- that would need hooks into each model
@@ -68,17 +71,38 @@ PROGRESS = {"loading": 0.1, "generating": 0.2, "saving": 0.9}
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
+    path = session_api.configured_catalog()
+    pending: set[str] = set()
+    if isinstance(path, Path):
+        interrupted = await asyncio.to_thread(generation_records.recover, path, pending=pending)
+        log.info("interrupted project jobs on restart=%d", interrupted)
     reg = get_registry()
     log.info("device=%s providers=%d available=%d",
              settings.device, len(reg.all()), sum(p.available() for p in reg.all()))
     health_status.log_problems([health_status.summary(p) for p in reg.all()], log)
-    sweeper = asyncio.create_task(_sweep_idle_models())
+    tasks = [asyncio.create_task(_sweep_idle_models())]
+    if pending and isinstance(path, Path):
+        tasks.append(asyncio.create_task(_follow_restart(path, pending)))
     try:
         yield
     finally:
-        sweeper.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await sweeper
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _follow_restart(path: Path, pending: set[str]) -> None:
+    # A replacement can boot while the old process is still draining. Only
+    # revisit jobs observed at startup. A slow live model has no time limit.
+    while pending:
+        await asyncio.sleep(RECOVERY_INTERVAL)
+        try:
+            count = await asyncio.to_thread(generation_records.recover, path, pending=pending)
+        except (OSError, sqlite3.Error, catalog.CatalogError):
+            log.warning("project recovery unavailable, will retry")
+        else:
+            if count:
+                log.info("interrupted project jobs after restart=%d", count)
 
 
 async def _sweep_idle_models() -> None:
