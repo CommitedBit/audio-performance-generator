@@ -340,7 +340,7 @@ See [.env.example](.env.example).
 | `GET` | `/health` | Liveness, always `200`: per-capability `ok`/`cloud`/`stub`/`down`, upstreams, required providers. No API key |
 | `GET` | `/health/ready` | `200` only when every `REQUIRED_PROVIDERS` entry can generate, else `503` with the reasons. No API key. Never use it as a container healthcheck |
 | `GET` | `/v1/models` | Providers, licences, voices, params, defaults |
-| `POST` | `/v1/audio/speech` | TTS; waits inline, returns the finished clip |
+| `POST` | `/v1/audio/speech` | TTS waits inline by default. Both editors use `?wait=false` for a job ID |
 | `POST` | `/v1/audio/music` | Enqueues; returns `202` and a job id |
 | `POST` | `/v1/audio/sfx` | Enqueues; returns `202` and a job id |
 | `GET` | `/v1/jobs/{id}` | Job status; `DELETE` cancels one still queued |
@@ -356,6 +356,10 @@ directly.
 speech request is waiting for that job, it receives `202` with the same
 terminal `cancelled` status, a finish time and no audio. Stop polling there.
 Running or finished jobs return `409` on cancellation.
+
+Navigating away stops polling without sending
+`DELETE`. The personal editor offers **Cancel** after a job ID arrives.
+This also stops automatic placement, even if generation is already running.
 
 ## Developing against the remote box
 
@@ -788,6 +792,32 @@ pending writes active. Closing a project with unsaved changes asks before
 discarding them. Unsynced text lives in memory and can be lost on reload,
 session expiry or sign-out. Offline storage is pending.
 
+#### Generating a private take
+
+With a saved, nonempty draft, select **Generate private take**. The editor
+shows the local model and, when available, a built-in voice. Leave the
+preferences blank to use the displayed defaults or enter the exact model
+and voice names or IDs. Unsupported choices block generation. This control
+uses local models only. Project generation requires catalog 13.
+
+Keep writing, change draft types or leave the editor. Once accepted, the
+take continues privately in the original project. Completion leaves the
+timeline and newer text alone. The editor can show the current result
+while you stay here. Returning to completed takes and placing a clip are
+still pending. To inspect earlier jobs, use the scoped API below.
+
+Choose **Cancel generation** to stop a queued take. The editor sends one
+cancellation and checks the job if the server says it is too late. A
+running take finishes normally. An unconfirmed submission or cancellation
+may also finish. Check the original project’s jobs before starting another
+take. Each new press of Generate starts a separate request.
+
+This editor update needs no new migration. Reverting the frontend restores
+the previous navigation behavior, which may cancel personal work on exit.
+The catalog retains accepted project requests.
+
+#### Draft API
+
 The signed-in author is the only account that can read or edit that
 author's drafts, and must still have editing rights. Draft saves leave the
 shared timeline, history and project activity unchanged. The gateway
@@ -1010,7 +1040,7 @@ older catalog blocks private media access.
   the uploader's library. Provider discovery omits clone and remote voice
   lists. The service checks local sample use against ownership or an
   individual project grant before synthesis. Keep this rehearsal local
-  until the voice picker and project generation are connected.
+  until the project voice picker and queued grant checks are connected.
 
 ### Retrying project generation through the API
 

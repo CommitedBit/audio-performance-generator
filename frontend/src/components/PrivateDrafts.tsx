@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import useDrafts, { type DraftKind } from '../store/useDrafts';
+import projects from '../store/useProjectStore';
+import PrivateGeneration from './PrivateGeneration';
 import './PrivateDrafts.css';
 
 const kinds = [
@@ -21,6 +23,7 @@ const messages = {
 export default function PrivateDrafts() {
   const [kind, setKind] = useState<DraftKind>('voice');
   const draft = useDrafts(kind);
+  const server = projects(s => s.server);
   const editable = ['empty', 'saved', 'saving', 'save-error'].includes(draft.status);
   const others = draft.pendingKinds.filter(item => item.kind !== kind);
   const failed = others.some(item => item.failed);
@@ -49,6 +52,9 @@ export default function PrivateDrafts() {
       )}
       {/* Even reopening the same story must drop a half-typed duration. */}
       <DraftEditor key={editable ? kind : 'unavailable'} kind={kind} draft={draft} editable={editable} />
+      {server && server.role !== 'viewer' && draft.status !== 'denied' &&
+        <PrivateGeneration project={server.id} author={server.accountId}
+          draft={draft} kind={kind} label={kinds.find(([id]) => id === kind)![1]} />}
     </section>
   );
 }

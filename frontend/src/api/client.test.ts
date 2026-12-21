@@ -423,71 +423,41 @@ describe('waitForJob', () => {
     expect((result.error as DOMException).name).toBe('AbortError');
   });
 
-  describe('cancelOnAbort', () => {
-    it('cancels the server job when aborted between polls', async () => {
-      const calls = mockFetch(() => json(job('queued')));
+  describe('leaving a job', () => {
+    it.each([false, true])('detaches without deletion during polling (in flight %s)', async active => {
+      const calls = mockFetch(() => active ? hang() : json(job('queued')));
       const ac = new AbortController();
-      const result = outcome(waitForJob(job('queued'), undefined, ac.signal, { cancelOnAbort: true }));
-      await vi.advanceTimersByTimeAsync(600); // one poll done, now sleeping
-
-      ac.abort();
-      // No timer advance: an abort cuts the backoff short.
-      await vi.advanceTimersByTimeAsync(0);
-      expect((result.error as DOMException | undefined)?.name).toBe('AbortError');
-      expect(cancels(calls)).toHaveLength(1);
-      expect(cancels(calls)[0].url).toBe(JOB_URL);
-    });
-
-    it('cancels the server job when aborted mid-poll', async () => {
-      const calls = mockFetch((_url, init) => (init.method === 'DELETE' ? json(job('cancelled')) : hang()));
-      const ac = new AbortController();
-      const result = outcome(waitForJob(job('queued'), undefined, ac.signal, { cancelOnAbort: true }));
-      await vi.advanceTimersByTimeAsync(600); // the first poll is in flight
+      const result = outcome(waitForJob(job('queued'), undefined, ac.signal));
+      await vi.advanceTimersByTimeAsync(600);
       expect(polls(calls)).toHaveLength(1);
-
       ac.abort();
       await vi.advanceTimersByTimeAsync(0);
-      expect((result.error as DOMException | undefined)?.name).toBe('AbortError');
-      expect(cancels(calls)).toHaveLength(1);
-    });
-
-    // A job already inside torch answers 409. Vitest fails the run on an
-    // unhandled rejection, so these also prove the cancel's failure is caught.
-    it('does not surface a 409 from the cancel', async () => {
-      const calls = mockFetch((_url, init) =>
-        init.method === 'DELETE'
-          ? json({ detail: 'job is running and can no longer be cancelled' }, 409)
-          : json(job('running'))
-      );
-      const ac = new AbortController();
-      const result = outcome(waitForJob(job('running'), undefined, ac.signal, { cancelOnAbort: true }));
-      await vi.advanceTimersByTimeAsync(600);
-      ac.abort();
-      await vi.advanceTimersByTimeAsync(0);
-      expect((result.error as DOMException | undefined)?.name).toBe('AbortError');
-      expect(cancels(calls)).toHaveLength(1);
-    });
-
-    it('does not surface an unreachable server on cancel', async () => {
-      const calls = mockFetch((_url, init) => (init.method === 'DELETE' ? offline() : json(job('running'))));
-      const ac = new AbortController();
-      const result = outcome(waitForJob(job('running'), undefined, ac.signal, { cancelOnAbort: true }));
-      await vi.advanceTimersByTimeAsync(600);
-      ac.abort();
-      await vi.advanceTimersByTimeAsync(0);
-      expect((result.error as DOMException | undefined)?.name).toBe('AbortError');
-      expect(cancels(calls)).toHaveLength(1);
-    });
-
-    it('is off by default: aborting only stops watching', async () => {
-      const calls = mockFetch(() => json(job('running')));
-      const ac = new AbortController();
-      const result = outcome(waitForJob(job('running'), undefined, ac.signal));
-      await vi.advanceTimersByTimeAsync(600);
-      ac.abort();
-      await vi.advanceTimersByTimeAsync(5000);
-      expect(result.settled).toBe(true);
+      expect(result.error).toBe(ac.signal.reason);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(polls(calls)).toHaveLength(1);
       expect(cancels(calls)).toHaveLength(0);
+    });
+
+    it.each([409, 0])('surfaces explicit cancellation failures (%i)', async status => {
+      const calls = mockFetch(() => status ? json({ detail: 'running' }, 409) : offline());
+      await expect(cancelJob('music:j1')).rejects.toMatchObject({ status });
+      expect(cancels(calls)).toHaveLength(1);
+      expect(calls[0].url).toBe(JOB_URL);
+    });
+
+    it('discards a completed poll that resolves after leaving', async () => {
+      const ac = new AbortController();
+      const update = vi.fn();
+      const fetch = vi.fn(async () => {
+        ac.abort();
+        return json(job('done'));
+      });
+      vi.stubGlobal('fetch', fetch);
+      const result = outcome(waitForJob(job('running'), update, ac.signal));
+      await vi.advanceTimersByTimeAsync(600);
+      expect(result.error).toBe(ac.signal.reason);
+      expect(update).not.toHaveBeenCalled();
+      expect(fetch).toHaveBeenCalledOnce();
     });
   });
 });
@@ -502,7 +472,21 @@ describe('generateAudio', () => {
   const AUDIO_URL = '/api/v1/audio/abc';
   const audio = () => new Response(new Blob(['RIFF']));
 
-  it('fetches spoken audio straight away, without polling', async () => {
+  it('requests a cancellable speech job without blocking on an inline reply', async () => {
+    const calls = mockFetch(() => json(job('queued', { id: 'voice:j2', kind: 'speech' })));
+    const ac = new AbortController();
+    const update = vi.fn();
+    const result = outcome(generateAudio('voice', { prompt: 'hello' }, ac.signal, update));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls[0].url).toBe('/api/v1/audio/speech?wait=false');
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ id: 'voice:j2', status: 'queued' }));
+    ac.abort();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(result.error).toBe(ac.signal.reason);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('fetches already completed speech straight away, without polling', async () => {
     const calls = mockFetch(url =>
       url === AUDIO_URL ? audio() : json(job('done', { id: 'voice:j2', kind: 'voice', audio_url: '/v1/audio/abc' }))
     );
@@ -514,7 +498,7 @@ describe('generateAudio', () => {
     expect(done.status).toBe('done');
     expect(await blob.text()).toBe('RIFF');
     expect(seen).toEqual(['done']);
-    expect(calls.map(c => `${c.method} ${c.url}`)).toEqual(['POST /api/v1/audio/speech', `GET ${AUDIO_URL}`]);
+    expect(calls.map(c => `${c.method} ${c.url}`)).toEqual(['POST /api/v1/audio/speech?wait=false', `GET ${AUDIO_URL}`]);
   });
 
   it('waits for a queued job, then fetches what it produced', async () => {
@@ -542,9 +526,7 @@ describe('generateAudio', () => {
     ]);
   });
 
-  // Voice holds the POST until the audio is made, so for voice that one
-  // request is the whole wait. An abort that did not reach it let the
-  // generation finish anyway, and the panel saved a clip after the user left.
+  // The gateway may accept work even when the response has not arrived.
   it('stops when the caller aborts before the server has answered', async () => {
     const calls = mockFetch(url =>
       url === AUDIO_URL
@@ -561,7 +543,7 @@ describe('generateAudio', () => {
     ac.abort();
     await vi.advanceTimersByTimeAsync(5000); // past when the server would have answered
     expect((result.error as DOMException | undefined)?.name).toBe('AbortError');
-    expect(calls.map(c => `${c.method} ${c.url}`)).toEqual(['POST /api/v1/audio/speech']);
+    expect(calls.map(c => `${c.method} ${c.url}`)).toEqual(['POST /api/v1/audio/speech?wait=false']);
   });
 
   it('aborts a stalled audio download without cancelling the finished job', async () => {
@@ -635,14 +617,26 @@ describe('generateAudio', () => {
     expect(request).toHaveBeenCalledOnce();
   });
 
-  // Without the cancel, the queued job still took its turn on the GPU for
-  // audio nobody would collect. GenerationPanel.test.tsx checks the panel's
-  // unmount gets here.
-  it('cancels the server job when the caller aborts while it waits', async () => {
+  it('discards a submission receipt that resolves after leaving', async () => {
+    const ac = new AbortController();
+    const update = vi.fn();
+    const fetch = vi.fn(async () => {
+      ac.abort();
+      return json(job('queued'));
+    });
+    vi.stubGlobal('fetch', fetch);
+    const result = outcome(generateAudio('music', { prompt: 'rain' }, ac.signal, update));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result.error).toBe(ac.signal.reason);
+    expect(update).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it.each(['queued', 'running'] as const)('leaves the %s server job alone on navigation', async status => {
     const calls = mockFetch((_url, init) => {
-      if (init.method === 'POST') return json(job('queued', { queue_position: 2 }));
+      if (init.method === 'POST') return json(job(status, { queue_position: 2 }));
       if (init.method === 'DELETE') return json(job('cancelled'));
-      return json(job('queued', { queue_position: 1 }));
+      return json(job(status, { queue_position: 1 }));
     });
     const ac = new AbortController();
     const result = outcome(generateAudio('music', { prompt: 'rain' }, ac.signal));
@@ -652,6 +646,6 @@ describe('generateAudio', () => {
     ac.abort();
     await vi.advanceTimersByTimeAsync(0);
     expect((result.error as DOMException | undefined)?.name).toBe('AbortError');
-    expect(cancels(calls)).toHaveLength(1);
+    expect(cancels(calls)).toHaveLength(0);
   });
 });

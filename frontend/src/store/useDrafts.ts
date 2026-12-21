@@ -172,7 +172,7 @@ export default function useDrafts(kind: DraftKind) {
   });
   const visible = slot && status !== 'denied' && status !== 'loading' && status !== 'load-error' ? slot : blank;
   return {
-    status, pendingKinds, value: visible.value, selectedId: visible.base.id, variants: visible.variants,
+    signal, status, pendingKinds, value: visible.value, selectedId: visible.base.id, variants: visible.variants,
     update, select, retry, refresh: () => void load(kind, signal),
   };
 }

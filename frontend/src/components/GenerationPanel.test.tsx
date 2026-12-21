@@ -6,6 +6,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { set } from 'idb-keyval';
+import { resetAccountScope } from '../api/accountScope';
 import * as api from '../api/client';
 import type { JobInfo, ModelsResponse } from '../api/client';
 import useProjectStore from '../store/useProjectStore';
@@ -59,8 +60,11 @@ function json(body: unknown): Response {
   return new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
 }
 
-/** A server whose music job stays queued; records each request as "METHOD url". */
-function queuedServer(): string[] {
+/** A server whose music job stays pending; records each request as "METHOD url". */
+function queuedServer(
+  status: 'queued' | 'running' = 'queued',
+  cancel: () => Response | Promise<Response> = () => json({ ...QUEUED, status: 'cancelled' }),
+): string[] {
   const calls: string[] = [];
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
     // A real fetch never sends a request whose signal has already aborted.
@@ -68,8 +72,8 @@ function queuedServer(): string[] {
     const call = `${init.method ?? 'GET'} ${String(input)}`;
     calls.push(call);
     if (call === 'GET /api/v1/models') return json(MODELS);
-    if (init.method === 'DELETE') return json({ ...QUEUED, status: 'cancelled' });
-    return json(QUEUED); // the POST, and every poll
+    if (init.method === 'DELETE') return cancel();
+    return json({ ...QUEUED, status }); // the POST, and every poll
   });
   return calls;
 }
@@ -109,7 +113,7 @@ function typeInto(field: HTMLTextAreaElement, value: string) {
 }
 
 /** Render the panel, wait for its model list, and ask for music. */
-async function generateMusic(prompt: string) {
+async function generateMusic(prompt: string, twice = false) {
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
   await act(async () => root.render(<GenerationPanel />));
@@ -117,7 +121,11 @@ async function generateMusic(prompt: string) {
 
   await act(async () => byText<HTMLButtonElement>(host, 'button', 'Music').click());
   await act(async () => typeInto(host.querySelector('textarea')!, prompt));
-  await act(async () => byText<HTMLButtonElement>(host, 'button', 'Generate Music').click());
+  const generate = byText<HTMLButtonElement>(host, 'button', 'Generate Music');
+  await act(async () => {
+    generate.click();
+    if (twice) generate.click();
+  });
   return { host, root };
 }
 
@@ -126,15 +134,14 @@ const initialStore = useProjectStore.getState();
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.mocked(set).mockReset();
   document.body.innerHTML = '';
   useProjectStore.setState(initialStore, true);
 });
 
 describe('GenerationPanel', () => {
-  // Leaving the editor mid-generation used to stop the polling only, and the
-  // queued job still took its turn on the GPU for audio nobody would collect.
-  it('cancels the server job when it unmounts mid-generation', async () => {
+  it('detaches from a queued job on unmount without cancelling it', async () => {
     vi.useFakeTimers();
     const calls = queuedServer();
     const { host, root } = await generateMusic('rain on a tin roof');
@@ -142,11 +149,98 @@ describe('GenerationPanel', () => {
     expect(calls).toContain('POST /api/v1/audio/music');
     expect(host.textContent).toContain('queued behind 1');
 
+    expect(calls.at(-1)).toBe(`GET ${JOB_URL}`);
+    const before = [...calls];
     act(() => root.unmount());
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(calls.filter(c => c.startsWith('DELETE '))).toEqual([`DELETE ${JOB_URL}`]);
-    // And it stopped watching: no poll after the unmount.
-    expect(calls.at(-1)).toBe(`DELETE ${JOB_URL}`);
+    expect(calls).toEqual(before);
+  });
+
+  it.each([
+    ['queued', 'confirmed', 'Queued generation cancelled.'],
+    ['queued', 'running', 'Cannot cancel. Generation is already running or finished.'],
+    ['running', 'conflict', 'Cannot cancel. Generation is already running or finished.'],
+    ['queued', 'unavailable', 'Cancellation unconfirmed. Generation may continue.'],
+    ['queued', 'mismatch', 'Cancellation unconfirmed. Generation may continue.'],
+  ] as const)('sends one explicit DELETE for %s work and reports %s', async (state, outcome, message) => {
+    vi.useFakeTimers();
+    const calls = queuedServer(state, () => {
+      if (outcome === 'running') return json({ ...QUEUED, status: 'running' });
+      if (outcome === 'conflict') return new Response('private detail', { status: 409 });
+      if (outcome === 'unavailable') throw new Error('private detail');
+      return json({ ...QUEUED, id: outcome === 'mismatch' ? 'other' : QUEUED.id, status: 'cancelled' });
+    });
+    const { host, root } = await generateMusic('my prompt');
+    await act(() => vi.advanceTimersByTimeAsync(600));
+    const button = byText<HTMLButtonElement>(host, 'button', 'Cancel');
+    await act(async () => { button.click(); button.click(); });
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(calls.filter(c => c.endsWith(JOB_URL))).toEqual([`GET ${JOB_URL}`, `DELETE ${JOB_URL}`]);
+    expect(host.querySelector('[role="status"]')?.textContent).toBe(message);
+    expect(host.textContent).not.toContain('private detail');
+    expect(host.querySelector('textarea')!.value).toBe('my prompt');
+    expect(byText<HTMLButtonElement>(host, 'button', 'Generate Music').disabled).toBe(false);
+    expect(useProjectStore.getState().project.clips).toEqual([]);
+    act(() => root.unmount());
+  });
+
+  it('keeps one cancellable request through a repeated Generate click', async () => {
+    vi.useFakeTimers();
+    const calls = queuedServer();
+    const { host, root } = await generateMusic('one request', true);
+    await act(async () => byText<HTMLButtonElement>(host, 'button', 'Cancel').click());
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    act(() => root.unmount());
+    expect(calls.filter(c => c.startsWith('POST '))).toEqual(['POST /api/v1/audio/music']);
+    expect(calls.filter(c => c.endsWith(JOB_URL))).toEqual([`DELETE ${JOB_URL}`]);
+  });
+
+  it.each(['account', 'reopened project'])('ignores a stale Cancel click on a changed %s', async change => {
+    vi.useFakeTimers();
+    const calls = queuedServer();
+    const { host, root } = await generateMusic('my prompt');
+    const button = byText<HTMLButtonElement>(host, 'button', 'Cancel');
+    act(() => {
+      if (change === 'account') resetAccountScope();
+      else useProjectStore.setState(({ project }) => ({ project: { ...project, tracks: [...project.tracks] } }));
+      button.click();
+    });
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(calls.filter(c => c.endsWith(JOB_URL))).toEqual([]);
+    expect(host.textContent).not.toContain('cancelled');
+    act(() => root.unmount());
+  });
+
+  it('ignores late generation and DELETE replies after Cancel and a fresh submission', async () => {
+    vi.useFakeTimers();
+    let release!: (r: Response) => void;
+    const calls = queuedServer('queued', () => new Promise(resolve => { release = resolve; }));
+    let finish!: () => void;
+    const generate = vi.spyOn(api, 'generateAudio').mockImplementationOnce((_kind, _opts, _signal, update) => {
+      update?.(QUEUED);
+      return new Promise(resolve => {
+        finish = () => resolve({ job: { ...QUEUED, status: 'done', audio_id: 'old', meta: { duration: 3 } }, blob: new Blob() });
+      });
+    });
+    const { host, root } = await generateMusic('first');
+    await act(async () => byText<HTMLButtonElement>(host, 'button', 'Cancel').click());
+    expect(generate.mock.calls[0][2]?.aborted).toBe(true);
+    expect(calls.filter(c => c.endsWith(JOB_URL))).toEqual([`DELETE ${JOB_URL}`]);
+    await act(async () => typeInto(host.querySelector('textarea')!, 'fresh'));
+    await act(async () => byText<HTMLButtonElement>(host, 'button', 'Generate Music').click());
+    await act(async () => {
+      finish();
+      release(json({ ...QUEUED, status: 'cancelled' }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(set).not.toHaveBeenCalled();
+    expect(useProjectStore.getState().project.clips).toEqual([]);
+    expect(host.textContent).toContain('queued behind 1');
+    expect(host.textContent).not.toContain('cancelled');
+    expect(host.querySelector('textarea')!.value).toBe('fresh');
+    expect(host.querySelector('textarea')!.disabled).toBe(true);
+    act(() => root.unmount());
+    expect(generate.mock.calls[1][2]?.aborted).toBe(true);
   });
 
   // A finished job can still be in flight when the editor is left. Its
@@ -214,7 +308,7 @@ describe('GenerationPanel', () => {
     })));
     await act(() => vi.advanceTimersByTimeAsync(1000));
 
-    expect(calls.filter(c => c.endsWith(JOB_URL))).toEqual([`DELETE ${JOB_URL}`]);
+    expect(calls.filter(c => c.endsWith(JOB_URL))).toEqual([]);
     expect(host.textContent).not.toContain('queued');
     expect(host.querySelector('textarea')!.disabled).toBe(false);
     act(() => root.unmount());

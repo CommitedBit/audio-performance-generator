@@ -31,6 +31,10 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
 - `frontend/src`: `api/client.ts` (API, polling, cancel), `store/` (zustand
   project), `components/Timeline.tsx`, `engine/` (playback scheduling),
   `lib/trim.ts`.
+- `frontend/src/api/projectJobs.ts` watches a single account's project
+  request. Abort retires the watcher. Only the explicit cancel action can
+  send DELETE. An uncertain POST or DELETE must never trigger an automatic
+  repeat. Keep late results away from the timeline and private drafts.
 
 ## Invariants: don't break these, and know why they exist
 

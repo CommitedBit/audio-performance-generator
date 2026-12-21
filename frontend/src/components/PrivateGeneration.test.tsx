@@ -1,0 +1,224 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { requestSession } from '../api/accounts';
+import { resetAccountScope } from '../api/accountScope';
+import projects from '../store/useProjectStore';
+import PrivateDrafts from './PrivateDrafts';
+
+const start = vi.fn();
+const cancel = vi.fn();
+vi.mock('../api/projectJobs', () => ({
+  startTake: (...args: unknown[]) => start(...args),
+  cancelTake: (...args: unknown[]) => cancel(...args),
+}));
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const account = { id: 'guest', kind: 'guest', name: 'Editor', admin: false };
+const queued = { status: 'queued', id: 'models:one' };
+const running = { ...queued, status: 'running' };
+const done = { ...queued, status: 'done', audio_id: 'wave' };
+let settings: { model: string; voice: string; seconds: number | null };
+let text: string;
+let host: HTMLElement;
+let root: ReturnType<typeof createRoot>;
+let resolve: (job: typeof queued) => void;
+const generate = 'Generate private take';
+const stop = 'Cancel generation';
+const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label);
+const click = (label: string) => act(async () => button(label)!.click());
+const mount = () => act(async () => root.render(<PrivateDrafts />));
+const active = () => start.mock.calls[0][4] as AbortSignal;
+const update = (job: typeof queued) => act(() => { start.mock.calls[0][5](job); });
+
+function open(role: 'editor' | 'viewer' | 'owner' = 'editor') {
+  const project = { ...projects.getInitialState().project, id: 'story', tracks: [] };
+  projects.setState({ project, server: { id: 'story', accountId: 'guest', role, clean: project, revision: 2, etag: 'e' } });
+}
+
+beforeEach(async () => {
+  host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+  settings = { model: '', voice: '', seconds: null };
+  text = '  Rain  ';
+  start.mockReset().mockImplementation(() => new Promise(res => { resolve = res; }));
+  cancel.mockReset();
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.endsWith('/session')) return Response.json(account);
+    if (url.endsWith('/models')) {
+      const audio = { id: 'local', name: 'Studio', capability: 'voice', available: true, remote: false,
+        voices: [{ id: 'standard', name: 'Alto', cloned: false }, { id: 'copy', name: 'Clone', cloned: true }],
+        params: [] };
+      return Response.json({
+        providers: [
+          { ...audio, id: 'cloud', remote: true }, { ...audio, id: 'down', available: false }, audio,
+          { ...audio, id: 'sound', capability: 'sfx', params: [{ name: 'seconds', minimum: 1, maximum: 30 }] },
+          { ...audio, id: 'song', capability: 'music' },
+        ],
+        defaults: { voice: 'cloud', sfx: 'sound', music: 'song' },
+      });
+    }
+    if (url.includes('/drafts/')) return Response.json({ drafts: [{ id: 'one', revision: 1, text, settings }] });
+    throw new Error('Unexpected fetch');
+  }));
+  await requestSession('POST');
+  open();
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  projects.setState(projects.getInitialState(), true);
+  resetAccountScope();
+  vi.unstubAllGlobals();
+});
+
+it('generates once from the saved draft using a local model and cancels a queued job only once', async () => {
+  settings = { model: 'Studio', voice: 'Alto', seconds: null };
+  await mount();
+  expect(start).not.toHaveBeenCalled();
+  await act(async () => { button(generate)!.click(); button(generate)!.click(); });
+  expect(start).toHaveBeenCalledTimes(1);
+  expect(start).toHaveBeenCalledWith('story', 'guest', 'voice', {
+    prompt: text, provider: 'local', voiceId: 'standard',
+  }, active(), expect.any(Function));
+  expect(button(stop)?.disabled ?? true).toBe(true);
+  update(queued);
+  expect(host.textContent).toContain('Queued');
+  cancel.mockResolvedValue('cancelled');
+  await act(async () => { button(stop)!.click(); button(stop)!.click(); });
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(cancel).toHaveBeenCalledWith('story', 'guest', queued, active());
+  expect(active().aborted).toBe(true);
+  expect(host.textContent).toContain('Queued generation cancelled.');
+  expect(button(generate)?.disabled).toBe(false);
+  await act(async () => resolve(done));
+  expect(host.textContent).not.toContain('Private take ready');
+});
+
+it('keeps following running work and preserves newer text without adding a clip', async () => {
+  await mount();
+  await click(generate);
+  expect(start.mock.calls[0][3].provider).toBe('local');
+  update(running);
+  cancel.mockResolvedValue('running');
+  await click(stop);
+  update(running);
+  expect(host.textContent).toContain('Already running. This take cannot be stopped.');
+  expect(button(stop)?.disabled ?? true).toBe(true);
+  expect(active().aborted).toBe(false);
+  const field = host.querySelector('textarea')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'New draft');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => resolve(done));
+  expect(host.textContent).toContain('Private take ready.');
+  expect(field.value).toBe('New draft');
+  expect(button(generate)?.disabled).toBe(true);
+  expect(projects.getState().project.clips).toEqual([]);
+});
+
+it('keeps the same active generation when the writer changes draft type', async () => {
+  settings.seconds = 3;
+  open('owner');
+  await mount();
+  await click('Sound effects');
+  await click(generate);
+  expect(start.mock.calls[0].slice(0, 4)).toEqual(['story', 'guest', 'sfx', {
+    prompt: text, provider: 'sound', seconds: 3,
+  }]);
+  update(queued);
+  await click('Dialogue');
+  expect(active().aborted).toBe(false);
+  expect(host.textContent).toContain('Sound effects');
+  expect(button(stop)?.disabled).toBe(false);
+  await act(async () => resolve(done));
+  expect(start).toHaveBeenCalledOnce();
+});
+
+it.each(['leave', 'reopen', 'sign out', 'viewer'])('detaches on %s without cancelling or showing stale results', async action => {
+  await mount();
+  await click('Music');
+  await click(generate);
+  update(queued);
+  await act(async () => {
+    if (action === 'leave') root.render(null);
+    if (action === 'reopen') open();
+    if (action === 'sign out') resetAccountScope();
+    if (action === 'viewer') open('viewer');
+  });
+  expect(active().aborted).toBe(true);
+  if (action === 'leave') await mount();
+  update(running);
+  await act(async () => resolve(done));
+  expect(cancel).not.toHaveBeenCalled();
+  expect(start).toHaveBeenCalledOnce();
+  expect(host.textContent).not.toMatch(/Private take ready|Queued|Generating/);
+  expect(projects.getState().project.clips).toEqual([]);
+});
+
+it('reports a lost cancellation response without cancelling twice or showing private details', async () => {
+  await mount();
+  await click(generate);
+  update(queued);
+  cancel.mockRejectedValue(new Error('private prompt'));
+  await click(stop);
+  update(running);
+  expect(button(stop)?.disabled ?? true).toBe(true);
+  expect(host.textContent).toContain('Cancellation unconfirmed');
+  expect(host.textContent).not.toContain('private prompt');
+  await act(async () => resolve(done));
+  expect(host.textContent).toContain('Private take ready.');
+});
+
+it.each(['cancelled', 'running'])('cannot overwrite a new attempt with a late %s reply', async status => {
+  let reply!: (status: string) => void;
+  cancel.mockReturnValue(new Promise(res => { reply = res; }));
+  await mount();
+  await click(generate);
+  update(queued);
+  await click(stop);
+  await act(async () => resolve(done));
+  expect(host.textContent).toContain('Private take ready.');
+  await click(generate);
+  act(() => start.mock.calls[1][5](running));
+  await act(async () => reply(status));
+  expect(host.textContent).toContain('Generating');
+  expect(host.textContent).not.toContain('Queued generation cancelled.');
+});
+
+it.each([
+  ['cloud', '', null, 'Dialogue'], ['down', '', null, 'Dialogue'], ['unknown', '', null, 'Dialogue'],
+  ['', 'Clone', null, 'Dialogue'], ['', 'unknown', null, 'Dialogue'], ['', '', 50, 'Sound effects'],
+  ['', '', 4, 'Music'],
+] as const)('blocks an unsupported preference %s %s %s %s', async (model, voice, seconds, kind) => {
+  settings = { model, voice, seconds };
+  await mount();
+  await click(kind);
+  expect(button(generate)?.disabled).toBe(true);
+  expect(start).not.toHaveBeenCalled();
+});
+
+it.each(['cancelled', 'error'])('reports a terminal %s from polling, even during cancellation', async status => {
+  await mount();
+  await click(generate);
+  update(queued);
+  cancel.mockReturnValue(new Promise(() => {}));
+  await click(stop);
+  await act(async () => resolve({ ...queued, status }));
+  expect(host.textContent).toContain(status === 'cancelled' ? 'Queued generation cancelled.' : 'Generation failed.');
+  expect(host.textContent).not.toContain('Private take ready.');
+  expect(button(generate)?.disabled).toBe(false);
+});
+
+it('shows an uncertain outcome without silently retrying after a lost response', async () => {
+  start.mockRejectedValue(new Error('private path'));
+  await mount();
+  await click(generate);
+  expect(start).toHaveBeenCalledOnce();
+  expect(host.textContent).toContain('Generation unconfirmed');
+  expect(host.textContent).not.toContain('private path');
+  expect(cancel).not.toHaveBeenCalled();
+});

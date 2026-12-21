@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners and Editors can generate a private take from a saved draft.
+  Leaving the editor keeps accepted work running. Use Cancel generation
+  to stop a queued take. Running work reports that it cannot be stopped.
+  The personal editor also separates leaving from explicit cancellation.
 - Project speech, music and effects requests now keep private job history
   across restarts. Clients can supply a request UUID to retry a lost
   response without generating the same take twice.

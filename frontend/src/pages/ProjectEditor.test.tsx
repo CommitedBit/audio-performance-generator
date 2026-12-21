@@ -17,17 +17,23 @@ const project = { ...store.getInitialState().project, id: 'river', name: 'River'
 const host = document.createElement('div');
 let root: ReturnType<typeof createRoot>;
 const request = vi.fn<typeof fetch>();
+const discover = vi.fn(() => Promise.resolve(Response.json({ providers: [], defaults: {} })));
 beforeEach(async () => {
   window.history.replaceState(null, '', '/');
   store.setState(store.getInitialState(), true);
   document.body.appendChild(host);
   root = createRoot(host);
-  // The timeline cases count only shared project traffic. A private read
-  // must not consume a response reserved for the next timeline save.
+  // Draft and model reads must not consume a response reserved for the
+  // next timeline save. All mutations still go through the shared spy.
   request.mockReset().mockResolvedValueOnce(Response.json(actor));
-  vi.stubGlobal('fetch', (path: string, options?: RequestInit) =>
-    path.startsWith('/api/v1/projects/river/drafts/') && options?.method === 'GET'
-      ? Promise.resolve(Response.json({ drafts: [] })) : request(path, options));
+  discover.mockClear();
+  vi.stubGlobal('fetch', (path: string, options?: RequestInit) => {
+    if (path === '/api/v1/models' && (options?.method ?? 'GET') === 'GET') return discover();
+    if (path.startsWith('/api/v1/projects/river/drafts/') && options?.method === 'GET') {
+      return Promise.resolve(Response.json({ drafts: [] }));
+    }
+    return request(path, options);
+  });
   await requestSession('GET');
   request.mockClear();
 });
@@ -74,6 +80,8 @@ it('places Projects in the account navigation and leaves Viewer playback read-on
   expect(host.querySelector('h1')?.textContent).toBe('River');
   expect(host.querySelector('textarea, .left-handle, .right-handle, [aria-label="Clip settings"]')).toBeNull();
   expect(host.textContent).toMatch(/Viewer/);
+  expect(discover).not.toHaveBeenCalled();
+  expect(button('Generate private take')).toBeUndefined();
   expect(host.textContent).not.toContain('Save changes');
   expect(host.querySelector('.clip')?.textContent).toBe('Wave');
   expect(host.textContent).toContain('Play');
@@ -115,6 +123,8 @@ it('keeps project words and clips intact when an earlier personal generation fin
 it('warns on close and leaving the page for a private change alone', async () => {
   select('owner');
   await act(async () => root.render(<App />));
+  expect(discover).toHaveBeenCalledOnce();
+  expect(button('Generate private take').disabled).toBe(true);
   const input = host.querySelector('textarea');
   expect(input).not.toBeNull();
   act(() => {

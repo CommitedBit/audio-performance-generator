@@ -80,7 +80,7 @@ it('never polls or cancels the previous requester’s job with the replacement c
   const { waitForJob } = await import('./client');
   vi.useFakeTimers();
   const job = { id: 'old', status: 'queued' } as import('./client').JobInfo;
-  const result = waitForJob(job, undefined, undefined, { cancelOnAbort: true }).catch((e: Error) => e.name);
+  const result = waitForJob(job).catch((e: Error) => e.name);
   request.mockResolvedValueOnce(Response.json(bob));
   await identity.requestSession('POST', '{}');
   request.mockResolvedValue(Response.json({ ...job, status: 'done' }));

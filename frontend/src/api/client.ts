@@ -207,9 +207,9 @@ function generateBody(opts: GenerateOptions): string {
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
-/** Voice generation is quick, so the server holds the request until it is done. */
+/** Even a short line can spend minutes queued behind a cold model load. */
 export function generateSpeech(opts: GenerateOptions, signal?: AbortSignal): Promise<JobInfo> {
-  return request<JobInfo>('/v1/audio/speech', {
+  return request<JobInfo>('/v1/audio/speech?wait=false', {
     method: 'POST',
     headers: JSON_HEADERS,
     body: generateBody(opts),
@@ -254,19 +254,6 @@ export function cancelJob(id: string): Promise<JobInfo> {
   return request<JobInfo>(`/v1/jobs/${id}`, { method: 'DELETE' });
 }
 
-/**
- * Cancel a job nobody is waiting for any more, best effort.
- *
- * A 409 means it is already running (work inside torch cannot be interrupted)
- * and a network error means there is no server to tell. The caller has moved
- * on either way and has nowhere to show either, so neither is an error.
- */
-function abandonJob(id: string): void {
-  void cancelJob(id).catch(() => {
-    /* 409 or unreachable: nothing more to do, and nowhere to report it */
-  });
-}
-
 const TERMINAL: JobStatus[] = ['done', 'error', 'cancelled'];
 
 // Music generation runs for minutes, so polling backs off from 500ms to 3s
@@ -297,12 +284,12 @@ function isTransient(err: unknown): boolean {
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(new DOMException('aborted', 'AbortError'));
+      reject(signal.reason);
       return;
     }
     const onAbort = () => {
       clearTimeout(timer);
-      reject(new DOMException('aborted', 'AbortError'));
+      reject(signal!.reason);
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
@@ -310,14 +297,6 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
-}
-
-export interface WaitOptions {
-  /**
-   * Cancel the server job when `signal` aborts. For callers whose abort means
-   * the result is no longer wanted, not merely that one view stopped watching.
-   */
-  cancelOnAbort?: boolean;
 }
 
 /**
@@ -330,8 +309,7 @@ export interface WaitOptions {
 export async function waitForJob(
   job: JobInfo,
   onUpdate?: (job: JobInfo) => void,
-  signal?: AbortSignal,
-  { cancelOnAbort = false }: WaitOptions = {}
+  signal?: AbortSignal
 ): Promise<JobInfo> {
   const scope = accountSignal();
   if (currentSession !== 'disabled') signal = signal ? AbortSignal.any([signal, scope]) : scope;
@@ -339,28 +317,21 @@ export async function waitForJob(
   let delay = POLL_FIRST_MS;
   let failingSince: number | null = null;
 
-  try {
-    while (!TERMINAL.includes(current.status)) {
-      await sleep(delay, signal);
-      try {
-        current = await getJob(current.id, signal);
-      } catch (err) {
-        if (!isTransient(err)) throw err;
-        failingSince ??= Date.now();
-        if (Date.now() - failingSince >= OUTAGE_LIMIT_MS) throw err;
-        delay = Math.min(delay * 2, RETRY_MAX_MS);
-        continue;
-      }
-      failingSince = null;
-      delay = Math.min(delay * 1.4, POLL_MAX_MS);
-      onUpdate?.(current);
+  while (!TERMINAL.includes(current.status)) {
+    await sleep(delay, signal);
+    try {
+      current = await getJob(current.id, signal);
+    } catch (err) {
+      if (!isTransient(err)) throw err;
+      failingSince ??= Date.now();
+      if (Date.now() - failingSince >= OUTAGE_LIMIT_MS) throw err;
+      delay = Math.min(delay * 2, RETRY_MAX_MS);
+      continue;
     }
-  } catch (err) {
-    // Stopping the poll alone leaves a queued job to take its turn on the GPU
-    // and produce audio nobody collects.
-    // The replacement account must never send a DELETE for the old job.
-    if (!scope.aborted && cancelOnAbort && isAbortError(err)) abandonJob(current.id);
-    throw err;
+    signal?.throwIfAborted();
+    failingSince = null;
+    delay = Math.min(delay * 1.4, POLL_MAX_MS);
+    onUpdate?.(current);
   }
 
   if (current.status === 'error') {
@@ -402,11 +373,8 @@ export function fetchAudioById(audioId: string, signal?: AbortSignal): Promise<B
 /**
  * One clip's audio, start to finish: submit, wait for the job, fetch the file.
  *
- * Aborting `signal` means the caller no longer wants the result (the panel
- * unmounted), so a job still waiting on the server is cancelled rather than
- * left to take its turn on the GPU. The sequence lives here, not in the
- * component, so its abort and cancel cases are tested without a DOM; the
- * panel's own test only checks that unmounting gets here.
+ * Leaving stops observation and any download. Only an explicit Cancel
+ * action can delete a queued job, even while the POST is in flight.
  */
 export async function generateAudio(
   capability: Capability,
@@ -417,10 +385,11 @@ export async function generateAudio(
   const scope = accountSignal();
   let job = await generate(capability, opts, signal);
   scope.throwIfAborted();
+  signal?.throwIfAborted();
   onUpdate?.(job);
-  // Voice returns finished work; music and sfx come back queued.
+  // A worker can finish before the first response arrives.
   if (job.status !== 'done') {
-    job = await waitForJob(job, onUpdate, signal, { cancelOnAbort: true });
+    job = await waitForJob(job, onUpdate, signal);
   }
   scope.throwIfAborted();
   signal?.throwIfAborted();

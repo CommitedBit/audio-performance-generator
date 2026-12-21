@@ -6,7 +6,7 @@ export type Session = 'disabled' | 'signed out' | {
 export type Project = { id: string; title: string; role: 'owner' | 'editor' | 'viewer' | 'listener' };
 type ProjectPath = `projects/${string}/${'access' | 'tracks' | 'members' | 'permissions'}`;
 type Method = 'GET' | 'POST' | 'DELETE';
-type LibraryPath = 'projects?view=library' | `projects/${string}` | `audio/${string}`;
+type LibraryPath = 'projects?view=library' | `projects/${string}` | `audio/${string}` | 'jobs' | `jobs/${string}`;
 
 // The production entry point waits for the session probe before mounting.
 // Once a session endpoint responds, never fall back to a key on this page.
@@ -25,7 +25,7 @@ export function expireAccount() {
 export async function accountRequest(
   path: 'session' | 'projects' | 'voice-permissions' | ProjectPath | 'invitations' | 'invitations/accept' | LibraryPath,
   method: Method | 'PUT', body?: string, signal?: AbortSignal, accountId?: string,
-  options?: { ifMatch?: string; projectId?: string },
+  options?: { ifMatch?: string; projectId?: string; requestId?: string },
 ) {
   // A legacy editor can target another host and attach the shared key.
   // Passwords and the browser-managed session must stay on this origin.
@@ -36,6 +36,7 @@ export async function accountRequest(
   if (accountId) headers.set('X-Story-Account', accountId);
   if (options?.ifMatch) headers.set('If-Match', options.ifMatch);
   if (options?.projectId) headers.set('X-Story-Project', options.projectId);
+  if (options?.requestId) headers.set('X-Story-Request', options.requestId);
   const scope = accountSignal();
   const signals = signal ? [signal, deadline] : [deadline];
   if (path !== 'session') signals.push(scope);
