@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import sqlite3
 
-from . import roles
+from . import records, roles
 
 _PROJECT = ("approveMix", "offline", "copy")
 _DENIED = "permission unavailable"
@@ -31,7 +31,9 @@ def change(
     db: sqlite3.Connection, actor_id: str, project_id: str, *,
     account_id: str, permission: str, enabled: bool, voice_id: str | None = None,
 ) -> None:
-    _check_ids(actor_id, project_id, account_id)
+    _check_ids(actor_id, account_id)
+    if not records.valid_project_id(project_id):
+        raise ValueError("invalid project id")
     _check_permission(permission, voice_id)
     if type(enabled) is not bool:
         raise ValueError("enabled must be a boolean")
@@ -69,7 +71,9 @@ def change(
 
 def effective(db: sqlite3.Connection, actor_id: str, project_id: str) -> dict:
     """Recheck ownership at use time and expose only authorized catalog identifiers."""
-    _check_ids(actor_id, project_id)
+    _check_ids(actor_id)
+    if not records.valid_project_id(project_id):
+        raise ValueError("invalid project id")
     role = roles.require(db, actor_id, project_id, "editTimeline")
     if role == "owner":
         allowed = _PROJECT

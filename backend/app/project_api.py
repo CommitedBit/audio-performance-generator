@@ -9,7 +9,17 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from starlette.routing import get_route_path
 
-from . import catalog, invitations, permission_api, project_access, records, roles, sessions
+from . import (
+    catalog,
+    invitations,
+    permission_api,
+    project_access,
+    records,
+    roles,
+    sessions,
+    story_documents,
+    story_format,
+)
 from .session_api import COOKIE, NO_STORE, configuration, error, json_fields
 
 router = APIRouter()
@@ -44,7 +54,8 @@ def _issue(db: sqlite3.Connection, actor: str, fields: dict[str, str]) -> str:
 
 
 def _command(
-    path: Path, route: str, project_id: str | None, fields: dict[str, str] | None, token: str | None, expected: list[str],
+    path: Path, route: str, project_id: str | None, fields: dict | None, token: str | None, expected: list[str],
+    match: list[str],
 ) -> Response:
     with catalog.connect(path) as db:
         # A v2 catalog can still serve sessions, but must not accept new
@@ -69,6 +80,19 @@ def _command(
         if not identity or (expected and expected != [identity["id"]]):
             return error(401, "Sign in required")
         actor = identity["id"]
+        if route == _STORY or (route == PROJECTS and fields is not None and fields.keys() != {"title"}):
+            if version < 8:
+                raise catalog.CatalogError("Story storage unavailable")
+            if fields is None:
+                raw, tag = story_documents.open_story(db, actor, project_id)
+            else:
+                if project_id is not None and not match:
+                    return error(428, "Open the project before saving.")
+                raw, tag = story_documents.save(
+                    db, actor, fields, project_id, match[0] if len(match) == 1 else None,
+                )
+            return Response(raw, status_code=201 if project_id is None else 200,
+                            media_type="application/json", headers={**NO_STORE, "ETag": tag})
         if route in ("permissions", VOICE_PERMISSIONS):
             if version < 5:
                 raise catalog.CatalogError("Individual permissions unavailable")
@@ -85,7 +109,9 @@ def _command(
         if route == PROJECTS:
             if fields is None:
                 return JSONResponse({"projects": _projects(db, actor)}, headers=NO_STORE)
-            title = fields.get("title", "").strip()
+            if not isinstance(fields.get("title"), str):
+                raise ValueError("invalid title")
+            title = fields["title"].strip()
             if fields.keys() != {"title"} or len(title) > 160 or "\x00" in title:
                 raise ValueError("invalid title")
             project_id = records.create_project(db, actor, title)
@@ -95,6 +121,12 @@ def _command(
         if route == ACCEPT and fields is not None and fields.keys() == {"code"}:
             return JSONResponse(invitations.redeem(db, fields["code"], actor_id=actor), headers=NO_STORE)
         raise ValueError("invalid request")
+
+
+@router.get(_STORY)
+@router.put(_STORY)
+async def project_document(request: Request, project_id: str) -> Response:
+    return await _serve(request, _STORY, project_id)
 
 
 @router.get(_STORY + "/permissions")
@@ -121,20 +153,36 @@ async def project_command(request: Request) -> Response:
     return await _serve(request, get_route_path(request.scope), None)
 
 
+async def _document_body(request: Request) -> dict | Response:
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+        return error(415, "Expected a JSON object")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > story_format.MAX_BYTES:
+            return error(413, "Project too large")
+        body.extend(chunk)
+    # Parse before reserving the SQLite writer. Invitations and credentials
+    # keep their smaller, string-only payload limit.
+    return await run_in_threadpool(story_format.loads, bytes(body))
+
+
 async def _serve(request: Request, route: str, project_id: str | None) -> Response:
     path = configuration(request)
     if isinstance(path, Response):
         return path
-    fields = None
-    if request.method == "POST":
-        fields = await json_fields(request)
-        if isinstance(fields, Response):
-            return fields
     try:
+        fields = None
+        if request.method in ("POST", "PUT"):
+            reader = _document_body if route in (PROJECTS, _STORY) else json_fields
+            fields = await reader(request)
+            if isinstance(fields, Response):
+                return fields
         return await run_in_threadpool(
             _command, path, route, project_id, fields, request.cookies.get(COOKIE),
-            request.headers.getlist("x-story-account"),
+            request.headers.getlist("x-story-account"), request.headers.getlist("if-match"),
         )
+    except story_documents.StaleRevision:
+        return error(412, "Project changed. Reopen before saving.")
     except roles.ConflictError:
         return error(409, "Project changed. Refresh before trying again.")
     except (PermissionError, sqlite3.IntegrityError):

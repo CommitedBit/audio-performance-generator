@@ -132,29 +132,32 @@ it.each(['viewer', 'listener'])('offers no project permissions to a %s', async r
   expect(button('Project permissions')).toBeUndefined();
 });
 
-it('lets a sample owner outside every project grant and revoke only the specified reference', async () => {
-  await open();
-  expect(request).toHaveBeenCalledTimes(2);
-  reply({ voices: [voice] });
-  await click('Voice permissions');
-  const field = host.querySelector<HTMLInputElement>('input[aria-label="Editor reference for Narrator"]')!;
-  field.value = 'invalid';
-  await click('Grant voice Narrator');
-  expect(writes(voicePath)).toHaveLength(0);
-  field.value = reference;
-  reply({ voices: [{ ...voice, grants: [grant] }] });
-  await click('Grant voice Narrator');
-  reply({ voices: [voice] });
-  await click('Revoke voice Narrator for ' + reference);
-  expect(writes(voicePath)).toEqual(['true', 'false'].map(enabled => ({
-    ...grant, voiceId: voice.id, enabled,
-  })));
-  expect(host.textContent).not.toContain(reference);
-  expect(host.querySelector('audio,a[download]')).toBeNull();
-  expect(location.search).toBe('');
-  expect(Object.values(localStorage)).toEqual(['shared-key']);
-  checkRequests(voicePath);
-});
+it.each([project.id, 'ad4505c9-c24a-45f1-9fbf-610fddbaa747'])(
+  'lets a sample owner grant and revoke only the specified reference for %s', async projectId => {
+    const grant = { projectId, accountId: account.id };
+    const reference = projectId + '.' + account.id;
+    await open();
+    expect(request).toHaveBeenCalledTimes(2);
+    reply({ voices: [voice] });
+    await click('Voice permissions');
+    const field = host.querySelector<HTMLInputElement>('input[aria-label="Editor reference for Narrator"]')!;
+    field.value = 'invalid';
+    await click('Grant voice Narrator');
+    expect(writes(voicePath)).toHaveLength(0);
+    field.value = reference;
+    reply({ voices: [{ ...voice, grants: [grant] }] });
+    await click('Grant voice Narrator');
+    reply({ voices: [voice] });
+    await click('Revoke voice Narrator for ' + reference);
+    expect(writes(voicePath)).toEqual(['true', 'false'].map(enabled => ({
+      ...grant, voiceId: voice.id, enabled,
+    })));
+    expect(host.textContent).not.toContain(reference);
+    expect(host.querySelector('audio,a[download]')).toBeNull();
+    expect(location.search).toBe('');
+    expect(Object.values(localStorage)).toEqual(['shared-key']);
+    checkRequests(voicePath);
+  });
 
 it('discards previous grants and never replays an unconfirmed write', async () => {
   await open('owner');

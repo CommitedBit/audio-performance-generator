@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- The account gateway can create, reopen and update a complete story.
+  Track order, trims, gain and fades survive restart. Saves verify recording
+  access and duration and reject stale revisions. The editor still needs
+  to connect its timeline to the new endpoints.
 - An offline import command previews a private copy of legacy recordings
   and voice samples and registers it to one full account. Reviewing and
   applying the same inventory twice preserves the original IDs and

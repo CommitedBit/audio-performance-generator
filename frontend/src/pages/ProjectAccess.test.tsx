@@ -203,3 +203,15 @@ it('ignores a late write denial for the project that was closed', async () => {
   expect(panel().textContent).toContain('No approved mix yet.');
   expect(request.mock.calls.at(-1)?.[0]).toBe('/api/v1/projects/p2/access');
 });
+
+it('keeps revocation available to the Owner when the story cannot be opened', async () => {
+  const unavailable = { ...owner, tracks: undefined, timelineUnavailable: true };
+  await open(unavailable);
+  expect(panel().textContent).toContain('Timeline unavailable');
+  expect(panel().textContent).not.toContain('Track names');
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  reply({ ...unavailable, members: [] });
+  await click('Remove ben');
+  expect(post()).toHaveLength(1);
+  expect(panel().textContent).not.toContain('ben');
+});

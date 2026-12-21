@@ -33,11 +33,19 @@ def create_device(db: sqlite3.Connection, account_id: str) -> str:
     return device_id
 
 
-def create_project(db: sqlite3.Connection, owner_id: str, title: str) -> str:
+def valid_project_id(value: str) -> bool:
+    # Unlike account and media IDs, these also come from versioned documents.
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) is not None
+
+
+def create_project(db: sqlite3.Connection, owner_id: str, title: str, *, project_id: str | None = None) -> str:
     _check_account_id(owner_id)
     _check_name(title)
     # A guest can edit a shared story but cannot start a separate one.
-    project_id = uuid4().hex
+    if project_id is None:
+        project_id = uuid4().hex
+    elif not valid_project_id(project_id):
+        raise ValueError("invalid project id")
     result = db.execute(
         "INSERT INTO projects (id, owner_id, title) "
         "SELECT ?, id, ? FROM accounts WHERE id = ? AND kind = 'full'",
