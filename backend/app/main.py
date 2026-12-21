@@ -375,7 +375,8 @@ def get_job(job_id: str):
 
 
 @app.delete("/v1/jobs/{job_id}")
-def cancel_job(job_id: str):
+async def cancel_job(job_id: str):
+    # Task.cancel() must run on the queue's event loop, not a FastAPI worker.
     job = queue.get(job_id)
     if job is None:
         raise HTTPException(404, "unknown job")
