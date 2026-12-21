@@ -3,7 +3,7 @@ import { accountRequest, currentSession } from './accounts';
 import { holdDownload } from './downloadLock';
 import { refreshSyncedDownload } from './downloads';
 import { requestDrafts } from './drafts';
-import { offlineCheck, timeline, version, type LibraryProject } from './library';
+import { editCheck, offlineCheck, timeline, version, type LibraryProject } from './library';
 import { OfflineConflict, syncEdits } from './offlineEdits';
 import { acknowledgeWork, decideMove, hasWork, readWork, type MoveDecision, type WorkBase } from './offlineWork';
 import { newId } from '../lib/id';
@@ -17,7 +17,7 @@ export type Selection = OfflineChoice & { use: MoveDecision['use'] };
 
 export type SyncResult = {
   choice?: OfflineChoice;
-  state: 'busy' | 'pending' | 'conflict' | 'synced' | 'refresh' | 'unavailable';
+  state: 'busy' | 'pending' | 'held' | 'conflict' | 'synced' | 'refresh' | 'unavailable';
   timeline: boolean; drafts: boolean;
 };
 
@@ -64,6 +64,7 @@ async function syncOne(
   const { work, generation, decisions } = await readWork(base, signal);
   check(generation && (!attempt || attempt.token === 'sync/' + generation));
   const checked = await checkAccess(item, accountId, signal);
+  check(editCheck(item, accountId));
   for (const decision of decisions ?? []) {
     // A saved-position decision can skip the move entirely. Its snapshot
     // must still be reachable before retiring any work after a restart.
@@ -134,6 +135,12 @@ async function syncOne(
     return { attempt: { token } };
   });
   await acknowledgeWork(base, active, signal);
+  // Losing the offline grant leaves the Editor free to finish online.
+  // Retain the marker so the stale download cannot be opened or renewed.
+  if (!offlineCheck(item, accountId)) {
+    result.state = 'synced';
+    return;
+  }
   result.state = 'refresh';
   await refreshSyncedDownload(item, saved, Math.max(checked.revision, latest), token, signal);
   result.state = 'synced';
@@ -151,7 +158,6 @@ export async function syncOffline(
   for (const item of rows) {
     visit.throwIfAborted();
     if (click && (click.accountId !== accountId || click.projectId !== item.id)) continue;
-    if (item.role !== 'owner' && (item.role !== 'editor' || !item.canDownload)) continue;
     if (access.aborted || typeof currentSession !== 'object' || currentSession.id !== accountId) break;
     const status: SyncResult = { state: 'pending', timeline: false, drafts: false };
     const lock = new AbortController();
@@ -161,7 +167,11 @@ export async function syncOffline(
       // so a storage outage cannot strand the online library.
       if (!await hasWork(accountId, item.id, AbortSignal.any([signal, AbortSignal.timeout(2500)]))) continue;
       results.set(item.id, status);
-      check(offlineCheck(item, accountId));
+      if (item.role !== 'owner' && item.role !== 'editor') {
+        status.state = 'held';
+        continue;
+      }
+      check(editCheck(item, accountId));
       if (blocked(item.id) || await holdDownload(accountId, item.id, 'exclusive', signal) !== 'held') {
         status.state = 'busy';
         continue;

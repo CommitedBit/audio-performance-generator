@@ -98,6 +98,17 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   that exact work generation. An interrupted retry can recognize its
   own marker. Refresh the package only from an authorized manifest,
   matching the current recordings and verifying the staged copy.
+- Keep online recovery separate from download renewal. `editCheck`
+  requires a current account-bound library row and `offlineCheck` also
+  requires download permission. Recheck the live role under the file
+  lock before uploading. Without a grant, keep the stale package marked
+  incomplete after acknowledging the work and skip the manifest.
+  Viewer and Listener rows may report retained work without reading
+  any private content. Never redirect a queue to a copy or new login.
+- A fresh library check writes a random token separate from the
+  directory marker. Recheck it when publishing, even if a prior
+  sign-out left no marker to remove. An older response can retire a
+  withdrawn directory. Only a current response may restore it.
 - Date an Editor's seven days from the server permission check. An
   account-bound library response supplies `X-Story-Checked-At` in
   milliseconds and `X-Story-Account`. Require the current session,

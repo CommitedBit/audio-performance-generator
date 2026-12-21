@@ -2,7 +2,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { get, set } from 'idb-keyval';
 import { currentSession, requestSession, accountRequest } from './accounts';
-import { listProjects } from './library';
+import { editCheck, listProjects, offlineCheck } from './library';
+import { inspectionSignal } from './accountScope';
 import { lockDownloads, offlineLibrary, rememberDownloads, watchOfflineAccess } from './offlineLibrary';
 
 vi.mock('idb-keyval', () => ({ createStore: vi.fn(() => vi.fn()), get: vi.fn(), set: vi.fn() }));
@@ -33,6 +34,76 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   localStorage.clear();
+});
+
+it('still retires a withdrawn download when a later check in another tab fails', async () => {
+  const shared = { ...row(), role: 'editor' as const };
+  await rememberDownloads(alice.id, [shared], signal());
+  const open = await offlineLibrary(signal());
+  expect(open?.current()).toBe(true);
+  let finish!: (response: Response) => void;
+  send.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const withdrawal = listProjects(signal());
+  localStorage.setItem('story.offline.check', 'another-tab');
+  window.dispatchEvent(new StorageEvent('storage', { key: 'story.offline.check' }));
+  finish(Response.json({ projects: [] }));
+  await expect(withdrawal).rejects.toThrow();
+  expect(open?.current()).toBe(false);
+  expect(await offlineLibrary(signal())).toBeUndefined();
+});
+
+it('prevents a late inspection from publishing when another tab checks access before any directory exists', async () => {
+  let finish!: (response: Response) => void;
+  send.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const old = listProjects(signal());
+  const key = 'story.offline.check';
+  const token = localStorage.getItem(key);
+  expect(token).toBeTruthy();
+  expect(token).not.toContain(alice.id);
+  localStorage.setItem(key, 'new-check');
+  finish(Response.json({ projects: [] }));
+  await expect(old).rejects.toThrow();
+  await expect(rememberDownloads(alice.id, [row()], signal())).rejects.toThrow();
+  expect(set).not.toHaveBeenCalled();
+  expect(await offlineLibrary(signal())).toBeUndefined();
+});
+
+it('revokes a prior permission check before a delayed storage event arrives', async () => {
+  const editor = { id: file.id, title: file.title, role: 'editor', revision: 1, updatedAt: null, canDownload: true };
+  send.mockResolvedValueOnce(Response.json({ projects: [editor] }, { headers: {
+    'Cache-Control': 'no-store', 'X-Story-Account': alice.id, 'X-Story-Checked-At': '200',
+  } }));
+  const [item] = await listProjects(signal());
+  expect(offlineCheck(item, alice.id)).toBe(200);
+  localStorage.setItem('story.offline.check', 'newer');
+  expect(offlineCheck(item, alice.id)).toBeUndefined();
+  expect(editCheck(item, alice.id)).toBeUndefined();
+});
+
+it('does not publish after a different tab checks the library during a storage write', async () => {
+  send.mockResolvedValueOnce(Response.json({ projects: [] }));
+  await listProjects(signal());
+  vi.mocked(set).mockImplementationOnce(async (_k, state) => {
+    saved = state;
+    localStorage.setItem('story.offline.check', 'new-check');
+  });
+  await expect(rememberDownloads(alice.id, [row()], signal())).rejects.toThrow();
+  expect(await offlineLibrary(signal())).toBeUndefined();
+});
+
+it('keeps the active directory but retires late inspection on an overlapping tab check', async () => {
+  await rememberDownloads(alice.id, [row()], signal());
+  const before = await offlineLibrary(signal());
+  send.mockResolvedValueOnce(Response.json({ projects: [{ id: file.id, title: file.title, role: 'owner',
+    updatedAt: null, revision: 1 }] }));
+  await listProjects(signal());
+  const scope = inspectionSignal();
+  window.dispatchEvent(new StorageEvent('storage', { key: 'story.offline.check' }));
+  expect(scope.aborted).toBe(false);
+  localStorage.setItem('story.offline.check', 'new-check');
+  window.dispatchEvent(new StorageEvent('storage', { key: 'story.offline.check' }));
+  expect(scope.aborted).toBe(true);
+  expect(before?.current()).toBe(true);
 });
 
 it('offers only this account’s inspected copies and leaves identifying data out of shared notifications', async () => {

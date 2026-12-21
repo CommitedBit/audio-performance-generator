@@ -1,5 +1,5 @@
 import { accountRequest, currentSession, type Project } from './accounts';
-import { accountSignal, inspectionSignal, pausePlayback } from './accountScope';
+import { accountSignal, beginLibraryCheck, currentLibraryCheck, inspectionSignal, pausePlayback } from './accountScope';
 import { retireWithdrawn } from './offlineLibrary';
 import { newId } from '../lib/id';
 import { RecordingError } from '../engine/ClipAudioError';
@@ -81,21 +81,30 @@ async function request(
   return { data, response, actor, scope };
 }
 
-// Only a row from a successful, account-bound library response can
-// renew a download. A local reinspection keeps the original check time.
-const confirmations = new WeakMap<LibraryProject, {
+// An Editor may finish uploading after losing download permission.
+// Only a separate grant on the same checked row may extend offline use.
+type Confirmation = {
   accountId: string; projectId: string; revision: number | null; checkedAt: number; scope: AbortSignal;
-  role: LibraryProject['role'];
-}>();
+  role: LibraryProject['role']; canDownload?: boolean; shared: boolean;
+};
+let confirmations = new WeakMap<LibraryProject, Confirmation>();
+
+export function editCheck(item: LibraryProject, accountId: string) {
+  const proof = confirmations.get(item);
+  if (proof && !proof.scope.aborted && proof.accountId === accountId && proof.canDownload === item.canDownload &&
+      proof.role === item.role && proof.projectId === item.id && proof.revision === item.revision &&
+      (!proof.shared || currentLibraryCheck())) return proof.checkedAt;
+}
 
 export function offlineCheck(item: LibraryProject, accountId: string) {
-  const proof = confirmations.get(item);
-  if (proof && !proof.scope.aborted && proof.accountId === accountId &&
-      proof.role === item.role && proof.projectId === item.id && proof.revision === item.revision) return proof.checkedAt;
+  if (item.role === 'owner' || item.canDownload === true) return editCheck(item, accountId);
 }
 
 export async function listProjects(signal: AbortSignal): Promise<LibraryProject[]> {
+  signal.throwIfAborted();
   const access = inspectionSignal();
+  const visit = confirmations = new WeakMap<LibraryProject, Confirmation>();
+  const shared = beginLibraryCheck(newId());
   const { data, response, actor, scope } = await request('projects?view=library', 'GET', signal);
   const headers = response.headers;
   const accountId = headers.get('X-Story-Account');
@@ -108,15 +117,18 @@ export async function listProjects(signal: AbortSignal): Promise<LibraryProject[
   if (accountId === actor.id && /^[1-9]\d{0,15}$/.test(raw) && checkedAt <= Date.now() &&
       headers.get('Cache-Control')?.split(',').some(s => s.trim().toLowerCase() === 'no-store')) {
     for (const item of data.projects) {
-      if (item.role === 'owner' || (item.role === 'editor' && item.canDownload === true)) {
-        confirmations.set(item, { accountId, projectId: item.id, revision: item.revision, role: item.role,
-          checkedAt, scope: lifetime });
+      if (item.role === 'owner' || item.role === 'editor') {
+        visit.set(item, { accountId, projectId: item.id, revision: item.revision, role: item.role,
+          canDownload: item.canDownload, shared, checkedAt, scope: lifetime });
       }
     }
   }
-  await retireWithdrawn(actor.id, data.projects, lifetime);
+  // A newer check may fail. Even a superseded response can tell this
+  // account to retire an existing download, but it cannot restore one.
+  await retireWithdrawn(actor.id, data.projects, scope);
   scope.throwIfAborted();
   signal.throwIfAborted();
+  if (visit !== confirmations || (shared && !currentLibraryCheck())) changed();
   return data.projects;
 }
 

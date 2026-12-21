@@ -315,9 +315,16 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     Projects and check both positions against the latest revision.
     Repeat with each choice. Check unrelated queued edits, a second
     live change and a private draft. Interrupt the reply, then Refresh
-    and verify the chosen move commits at most once. Other conflicts,
-    loss of download permission and repair with pending edits need
-    separate coverage.
+    and verify the chosen move commits at most once. Other conflicts
+    and repair with pending edits need separate coverage.
+  - Revoke just the offline grant. Reopen Projects and verify both
+    changes sync once without a new download. Repeat after downgrade,
+    removal and signing in as someone else. The original work must
+    wait until the same author regains editing. Check private drafts,
+    competing positions and the absence of automatic copies. Hold
+    an earlier library response in a second tab, withdraw access,
+    then release the reply and restart offline. The old story must
+    stay locked, even after signing out and back in before withdrawal.
   - For full and guest Editors, check the displayed deadline, warning
     in the last 24 hours and access one millisecond before seven days.
     Require silence and a hidden timeline and drafts at expiry, including

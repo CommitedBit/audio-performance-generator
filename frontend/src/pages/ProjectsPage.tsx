@@ -98,17 +98,30 @@ function PositionComparison({ choice, busy, select }: {
   );
 }
 
-function SyncNotice({ result }: { result?: SyncResult }) {
+// A second library read can change the role after the sync attempt.
+// Keep the queue's status without exposing details from the earlier role.
+function visibleSync(row: LibraryProject, result?: SyncResult): SyncResult | undefined {
+  if (!result) return;
+  if (row.role === 'viewer' || row.role === 'listener') {
+    if (result.state === 'synced' || result.state === 'refresh' || result.state === 'unavailable') return;
+    return { state: 'held', timeline: false, drafts: false };
+  }
+  return result.state === 'held' ? { state: 'pending', timeline: false, drafts: false } : result;
+}
+
+function SyncNotice({ result, onlineOnly }: { result?: SyncResult; onlineOnly: boolean }) {
   if (!result) return null;
   const advice = {
     busy: 'Close other editors for this project and refresh to sync.',
     pending: 'Offline changes kept. Refresh to retry sync.',
     conflict: result.choice ? '' : 'Timeline conflict. Your changes are still on this device.',
-    refresh: 'Download again to update the offline copy.',
+    held: 'Editing access ended. Changes are kept on this device until you can edit again.',
+    refresh: onlineOnly ? '' : 'Download again to update the offline copy.',
     unavailable: 'Could not check for offline changes. Allow browser storage and refresh.',
     synced: '',
   };
   return <div role="status" className="small">
+    {onlineOnly && result.state !== 'unavailable' && <div>Offline access ended.</div>}
     {result.timeline && <div>Timeline synced to server.</div>}
     {result.drafts && <div>Private drafts synced to server.</div>}
     {advice[result.state] && <div className="warn">{advice[result.state]}</div>}
@@ -196,12 +209,13 @@ function Library({ account }: { account: Account }) {
     if (signal.aborted) return;
     // Even a lost response may have changed the revision or our access.
     // Never re-publish the pre-sync library after an attempted write.
-    if ([...results.values()].some(r => r.state !== 'busy' && r.state !== 'unavailable')) {
+    if ([...results.values()].some(r => r.state !== 'busy' && r.state !== 'unavailable' && r.state !== 'held')) {
       authorization.current = inspectionSignal();
       items = await listProjects(signal);
       if (signal.aborted) return;
     }
-    if (click && results.get(click.projectId)?.choice) {
+    if (click && results.get(click.projectId)?.choice &&
+        items.some(row => row.id === click.projectId && (row.role === 'owner' || row.role === 'editor'))) {
       setNotice('The project changed. Review both positions again.');
     }
     setReports(previous => {
@@ -408,6 +422,8 @@ function Library({ account }: { account: Account }) {
     const newer = row.revision !== null && row.revision > server.revision;
     if (newer) return dirty ? 'Unsaved edits · Newer version on server' : 'Newer version on server';
     if (dirty) return saving ? 'Saving…' : 'Unsaved edits';
+    if (reports?.get(row.id)?.state === 'unavailable') return 'Online edits · Synced to server';
+    if (!canReplace(row)) return 'On server';
     return row.revision === null ? 'Sync unknown' : 'Synced to server';
   }
 
@@ -523,7 +539,9 @@ function Library({ account }: { account: Account }) {
                   const blocked = copyable && pending === row.id;
                   const allowed = eligible(row, stopped);
                   const result = allowed ? downloads?.get(row.id) : undefined;
-                  const report = allowed ? reports?.get(row.id) : undefined;
+                  const onlineOnly = row.role === 'editor' && !allowed && row.id !== stopped;
+                  const report = row.id === stopped && (row.role === 'editor' || row.role === 'owner')
+                    ? undefined : visibleSync(row, reports?.get(row.id));
                   const choice = report?.state === 'conflict' ? report.choice : undefined;
                   const status = result === 'incomplete' && !canReplace(row) ? undefined : statusOf(result);
                   const retry = status === 'incomplete';
@@ -544,7 +562,7 @@ function Library({ account }: { account: Account }) {
                             </>
                           )}
                         </div>
-                        <SyncNotice result={report} />
+                        <SyncNotice result={report} onlineOnly={onlineOnly} />
                         {choice && (choice.accountId === account.id && choice.projectId === row.id &&
                           choice.revision === row.revision
                           ? <PositionComparison choice={choice} busy={busy} select={selectPosition} />

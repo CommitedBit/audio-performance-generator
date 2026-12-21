@@ -5,7 +5,7 @@ import { loadClipAudio } from '../hooks/useIndexedAudio';
 import store from '../store/useProjectStore';
 import {
   copyProject, CopyUnconfirmed, createProject, listProjects, openProject, renameProject, saveProject,
-  choosePosition, placeTake, projectAudio, offlineCheck, parseVersion,
+  choosePosition, placeTake, projectAudio, editCheck, offlineCheck, parseVersion,
 } from './library';
 
 const actor = { id: 'owner', name: 'Rae', kind: 'full', admin: false };
@@ -31,6 +31,66 @@ beforeEach(async () => {
   send.mockClear();
 });
 afterEach(() => vi.unstubAllGlobals());
+
+const freshHeaders = { 'Cache-Control': 'no-store', 'X-Story-Account': actor.id, 'X-Story-Checked-At': '100' };
+
+it.each([undefined, false, true])('keeps edit and download checks separate for an Editor grant of %s', async canDownload => {
+  const project = { ...row, role: 'editor', canDownload };
+  send.mockResolvedValueOnce(Response.json({ projects: [project] }, { headers: freshHeaders }));
+  const [item] = await listProjects(signal());
+  expect(editCheck(item, actor.id)).toBe(100);
+  expect(offlineCheck(item, actor.id)).toBe(canDownload ? 100 : undefined);
+  expect(editCheck({ ...item }, actor.id)).toBeUndefined();
+  expect(editCheck(item, 'other')).toBeUndefined();
+  for (const mutation of [{ canDownload: !canDownload }, { id: 'changed' }, { role: 'owner' }, { revision: 9 }]) {
+    Object.assign(item, mutation);
+    expect(editCheck(item, actor.id)).toBeUndefined();
+    expect(offlineCheck(item, actor.id)).toBeUndefined();
+    Object.assign(item, project);
+  }
+  resetAccountScope();
+  expect(editCheck(item, actor.id)).toBeUndefined();
+});
+
+it.each(['viewer', 'listener', 'missing time', 'missing actor', 'cacheable', 'future'])(
+  'withholds the online edit check for a %s response', async fault => {
+    const headers = new Headers(freshHeaders);
+    if (fault === 'missing time') headers.delete('X-Story-Checked-At');
+    if (fault === 'missing actor') headers.delete('X-Story-Account');
+    if (fault === 'cacheable') headers.delete('Cache-Control');
+    if (fault === 'future') headers.set('X-Story-Checked-At', String(Date.now() + 60000));
+    const project = fault === 'listener' ? { ...row, role: 'listener', revision: null, updatedAt: null } :
+      { ...row, role: fault === 'viewer' ? 'viewer' : 'editor' };
+    send.mockResolvedValueOnce(Response.json({ projects: [project] }, { headers }));
+    const [item] = await listProjects(signal());
+    expect(editCheck(item, actor.id)).toBeUndefined();
+    expect(offlineCheck(item, actor.id)).toBeUndefined();
+  });
+
+it('retires the prior library check before a new list can remove the project', async () => {
+  const project = { ...row, role: 'editor', canDownload: true };
+  send.mockResolvedValueOnce(Response.json({ projects: [project] }, { headers: freshHeaders }));
+  const [item] = await listProjects(signal());
+  expect(offlineCheck(item, actor.id)).toBe(100);
+  send.mockResolvedValueOnce(Response.json({ projects: [] }, { headers: freshHeaders }));
+  const fresh = listProjects(signal());
+  expect(offlineCheck(item, actor.id)).toBeUndefined();
+  expect(await fresh).toEqual([]);
+  expect(editCheck(item, actor.id)).toBeUndefined();
+});
+
+it('never publishes an older grant reply after a newer library check', async () => {
+  const headers = freshHeaders;
+  let finish!: (response: Response) => void;
+  send.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const old = listProjects(signal());
+  send.mockResolvedValueOnce(Response.json({ projects: [{ ...row, role: 'editor' }] }, { headers }));
+  const [item] = await listProjects(signal());
+  finish(Response.json({ projects: [{ ...row, role: 'editor', canDownload: true }] }, { headers }));
+  await expect(old).rejects.toThrow();
+  expect(editCheck(item, actor.id)).toBe(100);
+  expect(offlineCheck(item, actor.id)).toBeUndefined();
+});
 
 it('binds a fresh Owner permission check to the account, row, role and visit for syncing', async () => {
   send.mockResolvedValueOnce(Response.json({ projects: [row] }, { headers: {

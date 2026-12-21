@@ -1,7 +1,8 @@
 import { createStore, get, set } from 'idb-keyval';
 import { newId } from '../lib/id';
 import {
-  accountSignal, inspectionSignal, invalidateInspection, lockDownloads, offlineMarker, onAccountChange,
+  accountSignal, currentLibraryCheck, inspectionSignal, invalidateInspection, libraryCheckKey,
+  lockDownloads, offlineMarker, onAccountChange,
 } from './accountScope';
 import { currentSession } from './accounts';
 import type { OfflineRef } from './offlineFiles';
@@ -88,7 +89,8 @@ export async function retireWithdrawn(accountId: string, rows: LibraryProject[],
 
 export function watchOfflineAccess() {
   const changed = (event: StorageEvent) => {
-    if (!event.key || event.key === offlineMarker) invalidateInspection();
+    if (!event.key || event.key === offlineMarker ||
+        (event.key === libraryCheckKey && !currentLibraryCheck())) invalidateInspection();
   };
   window.addEventListener('storage', changed);
   const remove = onAccountChange(local => {
@@ -116,6 +118,7 @@ export async function rememberDownloads(accountId: string, projects: Entry[], ca
   const signal = AbortSignal.any([cancel, accountSignal(), inspectionSignal()]);
   signal.throwIfAborted();
   if (typeof currentSession !== 'object' || currentSession.id !== accountId) throw new Error('Account changed.');
+  if (!currentLibraryCheck()) throw new Error('Refresh Projects to check access.');
   if (!projects.length) {
     // This list is still authoritative for a subsequent Download click.
     // Other tabs receive the removal and must refresh their older lists.
@@ -134,7 +137,7 @@ export async function rememberDownloads(accountId: string, projects: Entry[], ca
     signal.throwIfAborted();
     // A late transaction cannot unlock storage after sign-out. The next
     // open checks both markers before returning even a project title.
-    if (marker() !== prior) throw new Error('Downloads changed.');
+    if (marker() !== prior || !currentLibraryCheck()) throw new Error('Downloads changed.');
     localStorage.setItem(offlineMarker, next.marker);
   } catch (error) {
     if (!signal.aborted && marker() === prior) lockDownloads();
