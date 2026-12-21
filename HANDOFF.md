@@ -276,8 +276,17 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     Reopen as Viewer to play the shared story, then downgrade to Listener
     and remove access. Check full and range reads, including role changes
     during verification. The library now filters verified receipts by
-    role and current offline permission. Offline installation, renewal
+    role and current offline permission. Project downloads, renewal
     and Listener mixes remain pending.
+  - In a persistent browser profile on a dedicated secure origin, load
+    the production build with accounts. Wait for **Editor available
+    offline** in Projects. Close all windows and stop the test server.
+    Reopen `/`, `/index.html` or `/projects` without a query. Expect an
+    empty timeline with Retry. Restore the server and retry the session.
+    Verify the four public files, a failed install, cache loss, a pending
+    upgrade with an open tab and a server HTTP error. The launch checks
+    covered Chromium and WebKit locally. Check target browsers on physical
+    devices with trusted HTTPS before sign-off.
   - When competing moves reach different starts, the second Editor
     compares the saved start with their latest local one. The comparison
     and private drafts stay separate. The editor rechecks the version on

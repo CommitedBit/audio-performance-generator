@@ -877,6 +877,26 @@ or have the Editor role and the current Owner's offline grant
 installer and offline reopening are pending. Playing
 a recording online never creates such a receipt.
 
+**Reopen the editor without a connection.** Use the packaged app on a
+server with accounts. Open **Projects** online in a browser that allows
+service workers and storage. Use trusted HTTPS or a loopback address on
+this device (`http://localhost` or `http://127.0.0.1`). A plain HTTP
+address on your local network or a certificate warning can prevent setup.
+Wait for **Editor available offline**. If setup fails, check storage and
+connectivity, then choose **Retry offline setup**.
+
+Bookmark `/projects` or `/` without a query string. Reopen that address in
+the same browser profile, with the same scheme, host and port, even after
+closing all windows. The offline editor shows an empty timeline. Reconnect
+and choose **Retry** to check your session again. Projects, recordings,
+drafts and account details stay out of this offline cache. Keep any tab
+with unsaved changes open until it syncs.
+
+The status confirms that the editor files were present at the last check.
+If site storage is cleared or evicted, revisit **Projects** online to
+prepare the editor again. After a server update, close all saved and
+synced tabs for this site and reopen Projects online to check the new build.
+
 The library uses `GET /v1/projects?view=library`. Rows include
 `updatedAt` in Unix milliseconds and `revision` in addition to the
 ordinary summary. Unknown dates and hidden fields are null. Opening

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { currentSession, projectLabels, type Session } from '../api/accounts';
+import EditorAvailability from '../components/EditorAvailability';
 import {
   CopyUnconfirmed, copyProject, createProject, listProjects, openProject, renameProject, type LibraryProject,
 } from '../api/library';
@@ -28,6 +29,7 @@ export default function ProjectsPage({ downloaded }: Downloads) {
         {currentSession === 'disabled'
           ? <p>Server projects require accounts on this server.</p>
           : <p><Link to="/account">Sign in</Link> to see your projects.</p>}
+        {currentSession !== 'disabled' && <EditorAvailability />}
       </section>
     );
   }
@@ -209,6 +211,7 @@ function Library({ account, downloaded }: Downloads & { account: Account }) {
           )}
         </div>
       </header>
+      <EditorAvailability />
       {editing && (
         <form className="panel" onSubmit={submit} key={editing.action === 'create' ? 'new' : editing.action + editing.row.id}>
           {editing.action !== 'create' && <strong id="project-target">

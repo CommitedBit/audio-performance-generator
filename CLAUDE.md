@@ -39,6 +39,13 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
 - `frontend/src`: `api/client.ts` (API, polling, cancel), `store/` (zustand
   project), `components/Timeline.tsx`, `engine/` (playback scheduling),
   `lib/trim.ts`.
+- `frontend/vite.config.ts` pins the built index, icon, script and stylesheet
+  for `frontend/offline/worker.js`. Keep `/story-worker.js` revalidatable.
+  Use a dedicated origin. An added bundle chunk needs an explicit cache
+  decision. Only public build bytes belong here. Keep session checks, API
+  calls and user media on the network. A failed initial check in a controlled
+  tab can show an empty timeline. A failure during editing must still hide
+  private work. Check the active worker before reporting availability.
 - `frontend/src/api/projectJobs.ts` watches a single account's project
   request. Abort retires the watcher. Only the explicit cancel action can
   send DELETE. An uncertain POST or DELETE must never trigger an automatic
