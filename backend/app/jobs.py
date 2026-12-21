@@ -10,7 +10,6 @@ two audio models concurrently -- raise MAX_CONCURRENT_JOBS only if VRAM allows.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import enum
 import logging
 import time
@@ -238,10 +237,12 @@ class JobQueue:
                 job._future.result()
             return job
         if job._future is not None:
-            # A timeout is the normal path for slow work: the caller then gets
-            # the job back to poll instead of holding the connection open.
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(asyncio.shield(job._future), timeout=timeout)
+            # DELETE can cancel the queued task while a speech request waits.
+            # Wait for completion without propagating cancellation between the
+            # two tasks. A timeout leaves the job available for polling.
+            done, _ = await asyncio.wait({job._future}, timeout=timeout)
+            if done and not job._future.cancelled():
+                job._future.result()  # Surface unexpected worker exceptions.
         return job
 
     def get(self, job_id: str) -> Job | None:
@@ -254,6 +255,8 @@ class JobQueue:
         # A job already inside torch cannot be interrupted; cancelling only
         # helps while it is still queued. Say so rather than pretending.
         if job.status is JobStatus.QUEUED and job._future is not None:
+            # A queued task can be cancelled before it enters _run's finally.
+            job.finished_at = time.time()
             job.status = JobStatus.CANCELLED
             job._future.cancel()
             return True
