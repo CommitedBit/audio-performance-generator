@@ -1,0 +1,254 @@
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { currentSession, projectLabels, type Session } from '../api/accounts';
+import { createProject, listProjects, openProject, renameProject, type LibraryProject } from '../api/library';
+import useProjectStore from '../store/useProjectStore';
+import './ProjectsPage.css';
+
+type Account = Exclude<Session, string>;
+type Downloads = { downloaded?: ReadonlySet<string> };
+const tabs = ['Owned', 'Shared', 'Downloaded'] as const;
+type Tab = typeof tabs[number];
+const roles = { owner: 'Owner', editor: 'Editor', viewer: 'Viewer', listener: 'Listener' };
+const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+
+export default function ProjectsPage({ downloaded }: Downloads) {
+  if (typeof currentSession === 'string') {
+    return (
+      <section className="panel projects">
+        <h1>Projects</h1>
+        {currentSession === 'disabled'
+          ? <p>Server projects require accounts on this server.</p>
+          : <p><Link to="/account">Sign in</Link> to see your projects.</p>}
+      </section>
+    );
+  }
+  return <Library key={currentSession.id} account={currentSession} downloaded={downloaded} />;
+}
+
+function edited(row: LibraryProject) {
+  // Listener access to a mix should reveal nothing about work on the draft.
+  return row.role === 'listener' ? null : row.updatedAt;
+}
+
+function Library({ account, downloaded }: Downloads & { account: Account }) {
+  const navigate = useNavigate();
+  const server = useProjectStore(s => s.server);
+  const project = useProjectStore(s => s.project);
+  const [rows, setRows] = useState<LibraryProject[]>();
+  const [tab, setTab] = useState<Tab>(account.kind === 'full' ? 'Owned' : 'Shared');
+  const [search, setSearch] = useState('');
+  const [sort, setSort] = useState('recent');
+  const [editing, setEditing] = useState<'create' | LibraryProject>();
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(true);
+  const scope = useRef<AbortController>(null);
+
+  function failure(reason: unknown) {
+    // A failed read or write can indicate that project access has changed.
+    setRows(undefined);
+    setEditing(undefined);
+    setError(reason instanceof Error ? reason.message : 'Could not check projects. Please refresh.');
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+    scope.current = controller;
+    const { signal } = controller;
+    listProjects(signal)
+      .then(result => { if (!signal.aborted) setRows(result); })
+      .catch(reason => { if (!signal.aborted) failure(reason); })
+      .finally(() => { if (!signal.aborted) setBusy(false); });
+    return () => controller.abort();
+  }, []);
+
+  async function run(action: (signal: AbortSignal) => Promise<void>) {
+    const signal = scope.current?.signal;
+    if (busy || !signal || signal.aborted) return;
+    setBusy(true);
+    setNotice('');
+    setError('');
+    try {
+      await action(signal);
+    } catch (reason) {
+      if (!signal.aborted) failure(reason);
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
+  }
+
+  async function refresh(signal: AbortSignal) {
+    setEditing(undefined);
+    setRows(undefined);
+    const result = await listProjects(signal);
+    if (!signal.aborted) setRows(result);
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editing) return;
+    const title = String(new FormData(event.currentTarget).get('title') ?? '').trim();
+    if (!title || title.includes('\0') || title.length > 160) {
+      setError('Enter a project title of up to 160 characters.');
+      return;
+    }
+    void run(async signal => {
+      if (editing === 'create') {
+        await createProject(title, signal);
+        if (signal.aborted) return;
+        setTab('Owned');
+        setSearch('');
+        setNotice('Private project created.');
+        await refresh(signal);
+      } else {
+        const updated = await renameProject(editing, title, signal);
+        if (signal.aborted) return;
+        setRows(prev => prev?.map(p => p.id === updated.id ? updated : p));
+        setEditing(undefined);
+        setNotice('Project renamed.');
+      }
+    });
+  }
+
+  function edit(next?: typeof editing) {
+    setEditing(next);
+    setError('');
+    setNotice('');
+  }
+
+  function selectTab(next: Tab) {
+    setTab(next);
+    edit();
+  }
+
+  function tabsKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    const index = tabs.indexOf(tab);
+    const next = { ArrowRight: (index + 1) % tabs.length, ArrowLeft: (index + tabs.length - 1) % tabs.length,
+      Home: 0, End: tabs.length - 1 }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    selectTab(tabs[next]);
+    document.getElementById('projects-' + tabs[next])?.focus();
+  }
+
+  function sync(row: LibraryProject) {
+    if (server?.accountId !== account.id || server.id !== row.id) return 'On server';
+    const dirty = server.clean !== project;
+    const newer = row.revision !== null && row.revision > server.revision;
+    if (newer) return dirty ? 'Unsaved edits · Newer version on server' : 'Newer version on server';
+    if (dirty) return 'Unsaved edits';
+    return row.revision === server.revision ? 'Synced to server' : 'Sync unknown';
+  }
+
+  const label = projectLabels(rows ?? []);
+  const query = search.trim().toLocaleLowerCase();
+  const visible = (rows ?? []).filter(row => {
+    if (tab === 'Downloaded') return row.role !== 'listener' && downloaded?.has(row.id);
+    return tab === 'Owned' ? row.role === 'owner' : row.role !== 'owner';
+  }).filter(row => row.title.toLocaleLowerCase().includes(query)).sort((a, b) => {
+    const recent = sort === 'recent' ? (edited(b) ?? -1) - (edited(a) ?? -1) : 0;
+    return recent || a.title.localeCompare(b.title) || a.id.localeCompare(b.id);
+  });
+
+  return (
+    <section className="projects">
+      <header className="projects-header">
+        <div>
+          <h1>Projects</h1>
+          <span className="muted">Signed in as {account.name}</span>
+        </div>
+        <div className="projects-actions">
+          <button disabled={busy} aria-label="Refresh projects" onClick={() => run(refresh)}>Refresh</button>
+          {account.kind === 'full' && rows && (
+            <button className="projects-primary" disabled={busy} onClick={() => edit('create')}>New project</button>
+          )}
+        </div>
+      </header>
+      {editing && (
+        <form className="panel" onSubmit={submit} key={editing === 'create' ? 'new' : 'rename-' + editing.id}>
+          {editing !== 'create' && <strong id="rename-target">Rename {label(editing)}</strong>}
+          <label>
+            {editing === 'create' ? 'Project title' : 'New title'}
+            <input name="title" maxLength={160} required autoFocus disabled={busy}
+              aria-describedby={editing === 'create' ? undefined : 'rename-target'}
+              autoComplete="off" defaultValue={editing === 'create' ? '' : editing.title} />
+          </label>
+          <div className="projects-actions">
+            <button type="submit" className="projects-primary" disabled={busy}>
+              {editing === 'create' ? 'Create project' : 'Save title'}
+            </button>
+            <button type="button" disabled={busy} onClick={() => edit()}>Cancel</button>
+          </div>
+        </form>
+      )}
+      {error && <p className="error" role="alert">{error}</p>}
+      <div role="status">{busy ? 'Checking projects…' : notice}</div>
+      {rows && (
+        <div className="panel projects-library">
+          <div role="tablist" aria-label="Project categories">
+            {tabs.map(name => (
+              <button key={name} role="tab" aria-selected={tab === name} tabIndex={tab === name ? 0 : -1}
+                id={'projects-' + name} aria-controls="projects-results" disabled={busy}
+                onClick={() => selectTab(name)} onKeyDown={tabsKeyDown}>{name}</button>
+            ))}
+          </div>
+          <div role="tabpanel" id="projects-results" aria-labelledby={'projects-' + tab}>
+            <div className="projects-filter">
+              <input type="search" aria-label="Search by title" placeholder="Search by title"
+                value={search} onChange={event => setSearch(event.target.value)} />
+              <select aria-label="Sort projects" value={sort} onChange={event => setSort(event.target.value)}>
+                <option value="recent">Recently edited</option>
+                <option value="title">Title</option>
+              </select>
+            </div>
+            {visible.length === 0 ? (
+              <div className="projects-empty" aria-live="polite">
+                {query ? 'No matching projects' : tab === 'Downloaded' ? 'No downloaded projects'
+                  : tab === 'Shared' ? 'No projects shared with you' : 'No projects of your own'}
+                {tab === 'Downloaded' && !query && (
+                  <p className="muted">Only complete downloads for this account appear here. Opening a project still requires a connection.</p>
+                )}
+              </div>
+            ) : (
+              <ul>
+                {visible.map(row => {
+                  const name = label(row);
+                  const timestamp = edited(row);
+                  return (
+                    <li key={row.id}>
+                      <div>
+                        <h2>{name}</h2>
+                        <div className="projects-meta">
+                          <span className="projects-role">{roles[row.role]}</span>
+                          {row.role === 'listener' ? <span>Approved mix only</span> : (
+                            <>
+                              {timestamp === null ? <span>Edit date unknown</span> : (
+                                <time dateTime={new Date(timestamp).toISOString()}>Edited {date.format(timestamp)}</time>
+                              )}
+                              <span>{sync(row)}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      {row.role !== 'listener' && (
+                        <div className="projects-actions">
+                          {row.role === 'owner' && (
+                            <button disabled={busy} aria-label={'Rename ' + name} onClick={() => edit(row)}>Rename</button>
+                          )}
+                          <button disabled={busy} aria-label={'Open ' + name} onClick={() => run(async signal => {
+                            if (await openProject(row, signal) && !signal.aborted) navigate('/');
+                          })}>Open</button>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

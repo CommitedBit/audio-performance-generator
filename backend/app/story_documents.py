@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import sqlite3
 import time
 
@@ -103,17 +104,18 @@ def rename_track(db: sqlite3.Connection, project: str, fields: dict[str, str]) -
         raise ValueError("invalid track")
     if target["name"] != fields["previousName"]:
         raise roles.ConflictError("track name changed")
+    if target["name"] == name:
+        return
     if saved:
-        _retain(db, project, saved[1])
         target["name"] = name
-        db.execute("UPDATE story_documents SET body=?, revision=revision+1 WHERE project_id=?",
-                   (story_format.encode(saved[0]), project))
+        _rename_snapshot(db, project, *saved)
     else:
         db.execute(
             "INSERT INTO track_names (project_id, track_id, name) VALUES (?, ?, ?) "
             "ON CONFLICT (project_id, track_id) DO UPDATE SET name = excluded.name",
             (project, track_id, name),
         )
+        records.touch_project(db, project)
 
 
 def _snapshot(document: dict, revision: int) -> tuple[bytes, str]:
@@ -133,6 +135,48 @@ def _current(db: sqlite3.Connection, project: str) -> tuple[dict, int]:
     }}, 0
 
 
+def title(value: str) -> str:
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= 160 or "\x00" in value:
+        raise ValueError("invalid title")
+    return value.strip()
+
+
+def _rename_snapshot(db: sqlite3.Connection, project: str, document: dict, revision: int) -> str:
+    # A label change cannot attach a recording. Keep the checked links intact
+    # even if the owner is still repairing a missing file.
+    raw, tag = _snapshot(document, revision + 1 if revision else 0)
+    if revision:
+        _retain(db, project, revision)
+        db.execute("UPDATE story_documents SET body=?, revision=revision+1 WHERE project_id=?", (raw, project))
+    records.touch_project(db, project)
+    return tag
+
+
+def rename_title(
+    db: sqlite3.Connection, actor: str, project: str, fields: dict[str, str], *, match: list[str] | None = None,
+) -> str:
+    if roles.require(db, actor, project, "readTimeline") != "owner":
+        raise PermissionError("Only the owner can rename a project")
+    if fields.keys() != {"title", "previousTitle", "revision"} or not re.fullmatch(
+        r"0|[1-9][0-9]{0,18}", fields["revision"],
+    ):
+        raise ValueError("invalid title change")
+    name = title(fields["title"])
+    document, revision = _current(db, project)
+    data = document["project"]
+    # A title-only project's track labels can change at revision zero. An
+    # open editor must never adopt a fresh ETag for a timeline it hasn't seen.
+    if match and match != [_snapshot(document, revision)[1]]:
+        raise StaleRevision
+    if fields["previousTitle"] != data["name"] or fields["revision"] != str(revision):
+        raise roles.ConflictError("project changed")
+    if data["name"] == name:
+        return _snapshot(document, revision)[1]
+    data["name"] = name
+    db.execute("UPDATE projects SET title=? WHERE id=?", (name, project))
+    return _rename_snapshot(db, project, document, revision)
+
+
 def open_story(db: sqlite3.Connection, actor: str, project: str) -> tuple[bytes, str]:
     roles.require(db, actor, project, "readTimeline")
     return _snapshot(*_current(db, project))
@@ -150,11 +194,13 @@ def save(
         except sqlite3.IntegrityError as exc:
             raise roles.ConflictError("Project already exists") from exc
         revision = 0
+        changed = False  # Creation already recorded the time.
     else:
         role = roles.require(db, actor, project, "editTimeline")
         if data["id"] != project:
             raise ValueError("Project ID mismatch")
         current, revision = _current(db, project)
+        changed = not revision or current != document
         if expected != _snapshot(current, revision)[1]:
             raise StaleRevision
         if role != "owner" and data["name"] != current["project"]["name"]:
@@ -174,4 +220,6 @@ def save(
         "ON CONFLICT (project_id) DO UPDATE SET revision=excluded.revision, body=excluded.body",
         (project, revision + 1, raw),
     )
+    if changed:
+        records.touch_project(db, project)
     return raw, etag

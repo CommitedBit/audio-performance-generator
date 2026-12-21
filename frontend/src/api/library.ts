@@ -1,0 +1,231 @@
+import { createStore, get } from 'idb-keyval';
+import { accountRequest, currentSession, type Project } from './accounts';
+import { accountSignal, pausePlayback } from './accountScope';
+import store from '../store/useProjectStore';
+import type { Project as Timeline, Track, Clip } from '../types/timeline';
+
+export type LibraryProject = Project & { updatedAt: number | null; revision: number | null };
+type RecordValue = Record<string, unknown>;
+
+function record(value: unknown): value is RecordValue {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function id(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
+}
+
+function title(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim() && !value.includes('\0') && [...value].length <= 160;
+}
+
+function project(value: unknown): value is Project {
+  return record(value) && id(value.id) && title(value.title) &&
+    (value.role === 'owner' || value.role === 'editor' || value.role === 'viewer' || value.role === 'listener');
+}
+
+function row(value: unknown): value is LibraryProject {
+  if (!record(value)) return false;
+  const { revision, updatedAt } = value;
+  if (!project(value)) return false;
+  if (value.role === 'listener') return revision === null && updatedAt === null;
+  return Number.isSafeInteger(revision) && Number(revision) >= 0 &&
+    (updatedAt === null || (Number.isSafeInteger(updatedAt) && Number(updatedAt) >= 0 &&
+      Number(updatedAt) <= 8640000000000000));
+}
+
+function account() {
+  if (typeof currentSession !== 'object') throw new Error('Sign in to open Projects.');
+  return currentSession;
+}
+
+function invalid(): never {
+  throw new Error('The server returned an incomplete project. Refresh Projects and try again.');
+}
+
+async function request(
+  path: Parameters<typeof accountRequest>[0], method: 'GET' | 'POST' | 'PUT',
+  signal: AbortSignal, body?: unknown, ifMatch?: string,
+) {
+  const actor = account();
+  const scope = accountSignal();
+  signal.throwIfAborted();
+  const response = await accountRequest(path, method, body ? JSON.stringify(body) : undefined,
+    signal, actor.id, { ifMatch }).catch(() => { throw new Error('Could not reach Projects. Try again.'); });
+  if (response.status === 409 || response.status === 412) {
+    throw new Error('This project changed. Refresh Projects before trying again.');
+  }
+  if (response.status === 401 || response.status === 403) throw new Error('Check your access to this project.');
+  if (!response.ok) throw new Error('Could not complete this request. Refresh Projects and try again.');
+  const data: unknown = await response.json().catch(invalid);
+  // Reading a streamed response may finish after sign-out or navigation.
+  scope.throwIfAborted();
+  signal.throwIfAborted();
+  return { data, response, actor, scope };
+}
+
+export async function listProjects(signal: AbortSignal): Promise<LibraryProject[]> {
+  const { data } = await request('projects?view=library', 'GET', signal);
+  if (!record(data) || !Array.isArray(data.projects) || !data.projects.every(row) ||
+    new Set(data.projects.map(item => item.id)).size !== data.projects.length) invalid();
+  return data.projects;
+}
+
+export async function createProject(name: string, signal: AbortSignal): Promise<Project> {
+  if (account().kind !== 'full' || !title(name)) throw new Error('A full account and project title are required.');
+  const { data } = await request('projects', 'POST', signal, { title: name.trim() });
+  if (!project(data) || data.role !== 'owner') invalid();
+  return data;
+}
+
+// Only the offline package verifier can publish a completed receipt.
+// Cached blobs and grant settings alone say nothing about local readiness.
+export function downloadedIds(accountId: string, receipts: unknown): ReadonlySet<string> {
+  const ids = new Set<string>();
+  if (Array.isArray(receipts)) {
+    for (const item of receipts) {
+      if (record(item) && item.accountId === accountId && id(item.projectId) &&
+        item.complete === true && item.verified === true) ids.add(item.projectId);
+    }
+  }
+  return ids;
+}
+
+export async function verifiedDownloads(accountId: string) {
+  try {
+    const receipts = await get<unknown>(accountId, createStore('story-downloads', 'receipts'));
+    return downloadedIds(accountId, receipts);
+  } catch {
+    return new Set<string>();
+  }
+}
+
+function version(response: Response) {
+  const role = response.headers.get('X-Story-Role');
+  const etag = response.headers.get('ETag');
+  const match = etag && /^"(\d+)-[a-f0-9]{64}"$/.exec(etag);
+  if (!match || !Number.isSafeInteger(Number(match[1])) ||
+    (role !== 'owner' && role !== 'editor' && role !== 'viewer')) invalid();
+  return { role, etag, revision: Number(match[1]) } as const;
+}
+
+function timeline(data: unknown, expected: string): Timeline {
+  if (!record(data) || data.schemaVersion !== 1 || !record(data.project)) invalid();
+  const p = data.project;
+  if (p.id !== expected || !title(p.name) || !Array.isArray(p.tracks) || !p.tracks.length ||
+    !Array.isArray(p.clips)) invalid();
+  const tracks = new Set<string>();
+  const clips = new Set<string>();
+  const lengths = new Map<string, number>();
+  const checkedTracks: Track[] = p.tracks.map((track: unknown) => {
+    if (!record(track) || !id(track.id) || tracks.has(track.id) || !title(track.name) ||
+      (track.type !== 'sfx' && track.type !== 'voice' && track.type !== 'music')) invalid();
+    tracks.add(track.id);
+    return { id: track.id, name: track.name, type: track.type };
+  });
+  const checkedClips: Clip[] = p.clips.map((clip: unknown) => {
+    if (!record(clip) || !id(clip.id) || clips.has(clip.id) || !id(clip.trackId) ||
+      !tracks.has(clip.trackId) || !id(clip.audioId) || typeof clip.label !== 'string' ||
+      Object.keys(clip).length !== 11) invalid();
+    const timing = ['start', 'offset', 'duration', 'sourceDuration', 'gain', 'fadeIn', 'fadeOut'].map(key => {
+      const value = clip[key];
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) invalid();
+      return value;
+    });
+    const [start, offset, duration, sourceDuration, gain, fadeIn, fadeOut] = timing;
+    if (duration <= 0 || offset >= sourceDuration || offset + duration - sourceDuration > 1e-9 ||
+      !Number.isFinite(start + duration) || !Number.isFinite(fadeIn + fadeOut) ||
+      (lengths.has(clip.audioId) && lengths.get(clip.audioId) !== sourceDuration)) invalid();
+    lengths.set(clip.audioId, sourceDuration);
+    clips.add(clip.id);
+    return { id: clip.id, trackId: clip.trackId, label: clip.label, audioId: clip.audioId,
+      start, offset, duration, sourceDuration, gain, fadeIn, fadeOut,
+      projectId: expected, blobId: expected + ':' + clip.audioId };
+  });
+  return { id: expected, name: p.name, tracks: checkedTracks, clips: checkedClips };
+}
+
+export function hasLocalEdits() {
+  const { project, server } = store.getState();
+  return server ? project !== server.clean : project.clips.length > 0;
+}
+
+export async function openProject(item: LibraryProject, signal: AbortSignal): Promise<boolean> {
+  if (!id(item.id) || item.role === 'listener') throw new Error('Timeline access is required.');
+  if (hasLocalEdits() && !window.confirm('Discard unsaved timeline changes and open this project?')) return false;
+  const previous = store.getState();
+  const { data, response, actor, scope } = await request(`projects/${item.id}`, 'GET', signal);
+  const project = timeline(data, item.id);
+  const server = { accountId: actor.id, id: item.id, clean: project, ...version(response) };
+  scope.throwIfAborted();
+  signal.throwIfAborted();
+  if (store.getState().project !== previous.project || store.getState().server !== previous.server) return false;
+  pausePlayback();
+  store.setState({ project, server, playing: false, selectedClipId: undefined });
+  return true;
+}
+
+export async function renameProject(item: LibraryProject, name: string, signal: AbortSignal) {
+  if (!id(item.id) || item.role !== 'owner' || !title(name)) throw new Error('An Owner and title are required.');
+  const opened = store.getState().server;
+  // A title-only story stays at revision zero even as its track names change.
+  // Only carry the resulting ETag into a tab whose old tag the server checked.
+  const before = opened?.accountId === account().id && opened.id === item.id &&
+    opened.revision === item.revision && opened.clean.name === item.title ? opened : undefined;
+  const { data, response, scope, actor } = await request(`projects/${item.id}/title`, 'POST', signal,
+    { title: name.trim(), previousTitle: item.title, revision: String(item.revision) }, before?.etag);
+  if (!row(data) || data.id !== item.id || data.role !== 'owner') invalid();
+  const next = version(response);
+  if (next.role !== 'owner' || next.revision !== data.revision) invalid();
+  scope.throwIfAborted();
+  signal.throwIfAborted();
+  const { project, server } = store.getState();
+  // Renaming the server's latest version cannot acknowledge edits from an
+  // older open copy or consume a dirty change in the active editor.
+  if (server && server === before && server.accountId === actor.id) {
+    const clean = { ...server.clean, name: data.title };
+    store.setState({ server: { ...server, ...next, clean },
+      project: project === server.clean ? clean : { ...project, name: data.title } });
+  }
+  return data;
+}
+
+function documentFor(project: Timeline) {
+  const tracks = project.tracks.map(({ id, name, type }) => ({ id, name, type }));
+  const clips = project.clips.map(({ id, trackId, audioId, label, start, offset, duration, sourceDuration,
+    gain, fadeIn, fadeOut }) => ({ id, trackId, audioId, label, start, offset, duration, sourceDuration,
+    gain, fadeIn, fadeOut }));
+  return { schemaVersion: 1, project: { id: project.id, name: project.name, tracks, clips } };
+}
+
+export async function saveProject(signal: AbortSignal) {
+  const { project, server } = store.getState();
+  if (!server || server.accountId !== account().id || server.role === 'viewer' || project.id !== server.id) {
+    throw new Error('You need editing access to save.');
+  }
+  const sent = documentFor(project);
+  const { response, scope, data } = await request(`projects/${server.id}`, 'PUT', signal,
+    sent, server.etag);
+  const next = version(response);
+  if (JSON.stringify(documentFor(timeline(data, project.id))) !== JSON.stringify(sent)) invalid();
+  if (next.role === 'viewer' || next.revision !== server.revision + 1) invalid();
+  scope.throwIfAborted();
+  signal.throwIfAborted();
+  if (store.getState().server === server) {
+    store.setState({ server: { ...server, ...next, clean: project } });
+  }
+}
+
+export async function projectAudio(projectId: string, audioId: string, signal?: AbortSignal) {
+  const scope = accountSignal();
+  const server = store.getState().server;
+  if (!server || server.accountId !== account().id || server.id !== projectId || !id(audioId)) {
+    throw new Error('Open this project again to play its recordings.');
+  }
+  const response = await accountRequest(`audio/${audioId}`, 'GET', undefined, signal, server.accountId, { projectId });
+  if (response.status !== 200) throw new Error('A recording is missing or no longer shared.');
+  const blob = await response.blob();
+  scope.throwIfAborted();
+  signal?.throwIfAborted();
+  return blob;
+}

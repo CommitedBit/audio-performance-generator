@@ -6,6 +6,7 @@ export type Session = 'disabled' | 'signed out' | {
 export type Project = { id: string; title: string; role: 'owner' | 'editor' | 'viewer' | 'listener' };
 type ProjectPath = `projects/${string}/${'access' | 'tracks' | 'members' | 'permissions'}`;
 type Method = 'GET' | 'POST' | 'DELETE';
+type LibraryPath = 'projects?view=library' | `projects/${string}` | `audio/${string}`;
 
 // The production entry point waits for the session probe before mounting.
 // Once a session endpoint responds, never fall back to a key on this page.
@@ -22,8 +23,9 @@ export function expireAccount() {
 }
 
 export async function accountRequest(
-  path: 'session' | 'projects' | 'voice-permissions' | ProjectPath | 'invitations' | 'invitations/accept',
-  method: Method, body?: string, signal?: AbortSignal, accountId?: string,
+  path: 'session' | 'projects' | 'voice-permissions' | ProjectPath | 'invitations' | 'invitations/accept' | LibraryPath,
+  method: Method | 'PUT', body?: string, signal?: AbortSignal, accountId?: string,
+  options?: { ifMatch?: string; projectId?: string },
 ) {
   // A legacy editor can target another host and attach the shared key.
   // Passwords and the browser-managed session must stay on this origin.
@@ -32,6 +34,8 @@ export async function accountRequest(
   if (body) headers.set('Content-Type', 'application/json');
   // Reject a mutation if another tab has switched the session cookie.
   if (accountId) headers.set('X-Story-Account', accountId);
+  if (options?.ifMatch) headers.set('If-Match', options.ifMatch);
+  if (options?.projectId) headers.set('X-Story-Project', options.projectId);
   const scope = accountSignal();
   const signals = signal ? [signal, deadline] : [deadline];
   if (path !== 'session') signals.push(scope);
@@ -81,4 +85,20 @@ export async function requestSession(method: Method, body?: string, signal?: Abo
     : previous !== next;
   if (changed || method !== 'GET') resetAccountScope(method !== 'GET');
   return next;
+}
+
+export function projectLabels(projects: Project[]) {
+  // Titles can repeat. Use the same identifying text in the list and picker.
+  const titles = new Map<string, number>();
+  const prefixes = new Map<string, number>();
+  for (const { title, id } of projects) {
+    titles.set(title, (titles.get(title) ?? 0) + 1);
+    const prefix = id.slice(0, 8);
+    prefixes.set(prefix, (prefixes.get(prefix) ?? 0) + 1);
+  }
+  return ({ title, id }: Project) => {
+    if (titles.get(title) === 1) return title;
+    const prefix = id.slice(0, 8);
+    return (prefixes.get(prefix) === 1 ? prefix : id) + ' · ' + title;
+  };
 }

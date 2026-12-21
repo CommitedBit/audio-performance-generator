@@ -9,6 +9,11 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Signed-in users can find owned, shared and downloaded stories in
+  Projects, search and sort them, and open the current timeline. Full
+  accounts can create private stories. Owners can rename them. Owners
+  and Editors can save timeline edits manually. Viewers have playback
+  controls only. The download installer and autosave are pending.
 - The account gateway keeps earlier story revisions and their recording
   references on every full save and saved track rename. Removing a clip
   ends access through that timeline when its last use ends. Other stories
@@ -16,8 +21,7 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   before editing saved stories.
 - The account gateway can create, reopen and update a complete story.
   Track order, trims, gain and fades survive restart. Saves verify recording
-  access and duration and reject stale revisions. The editor still needs
-  to connect its timeline to the new endpoints.
+  access and duration and reject stale revisions.
 - An offline import command previews a private copy of legacy recordings
   and voice samples and registers it to one full account. Reviewing and
   applying the same inventory twice preserves the original IDs and

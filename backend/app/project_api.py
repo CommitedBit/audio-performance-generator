@@ -35,12 +35,28 @@ def handles(path: str) -> bool:
     return any(route.path_regex.fullmatch(path) for route in router.routes)
 
 
+_VISIBLE = (
+    "SELECT p.id, p.title, CASE WHEN p.owner_id = :actor THEN 'owner' ELSE m.role END AS role "
+    "FROM projects p LEFT JOIN memberships m ON m.project_id = p.id AND m.account_id = :actor "
+    "WHERE p.owner_id = :actor OR m.account_id IS NOT NULL"
+)
+
+
 def _projects(db: sqlite3.Connection, actor: str) -> list[dict]:
+    rows = db.execute(_VISIBLE + " ORDER BY p.title COLLATE NOCASE, p.id", {"actor": actor})
+    return [dict(row) for row in rows]
+
+
+def _library(db: sqlite3.Connection, actor: str, project: str | None = None) -> list[dict]:
+    # Sort on the projected value. A hidden edit must not reorder a Listener's stories.
     rows = db.execute(
-        "SELECT p.id, p.title, CASE WHEN p.owner_id = ? THEN 'owner' ELSE m.role END AS role "
-        "FROM projects p LEFT JOIN memberships m ON m.project_id = p.id AND m.account_id = ? "
-        "WHERE p.owner_id = ? OR m.account_id IS NOT NULL ORDER BY p.title COLLATE NOCASE, p.id",
-        (actor, actor, actor),
+        f"WITH visible AS ({_VISIBLE}) "
+        "SELECT p.id, p.title, p.role, CASE WHEN p.role != 'listener' THEN a.updated_at END AS updatedAt, "
+        "CASE WHEN p.role != 'listener' THEN COALESCE(d.revision, 0) END AS revision "
+        "FROM visible p LEFT JOIN project_activity a ON a.project_id = p.id "
+        "LEFT JOIN story_documents d ON d.project_id = p.id "
+        "WHERE :project IS NULL OR p.id = :project ORDER BY updatedAt DESC, p.title COLLATE NOCASE, p.id",
+        {"actor": actor, "project": project},
     )
     return [dict(row) for row in rows]
 
@@ -80,6 +96,14 @@ def _command(
         if not identity or (expected and expected != [identity["id"]]):
             return error(401, "Sign in required")
         actor = identity["id"]
+        if route in ("library", "title"):
+            if version < 10:
+                raise catalog.CatalogError("Project library unavailable")
+            if route == "library":
+                return JSONResponse({"projects": _library(db, actor)}, headers=NO_STORE)
+            tag = story_documents.rename_title(db, actor, project_id, fields, match=match)
+            row, = _library(db, actor, project_id)
+            return JSONResponse(row, headers={**NO_STORE, "ETag": tag, "X-Story-Role": row["role"]})
         if route == _STORY or (route == PROJECTS and fields is not None and fields.keys() != {"title"}):
             if version < 8:
                 raise catalog.CatalogError("Story storage unavailable")
@@ -91,8 +115,9 @@ def _command(
                 raw, tag = story_documents.save(
                     db, actor, fields, project_id, match[0] if len(match) == 1 else None,
                 )
-            return Response(raw, status_code=201 if project_id is None else 200,
-                            media_type="application/json", headers={**NO_STORE, "ETag": tag})
+            role = roles.require(db, actor, project_id, "readTimeline") if project_id is not None else "owner"
+            return Response(raw, status_code=201 if project_id is None else 200, media_type="application/json",
+                            headers={**NO_STORE, "ETag": tag, "X-Story-Role": role})
         if route in ("permissions", VOICE_PERMISSIONS):
             if version < 5:
                 raise catalog.CatalogError("Individual permissions unavailable")
@@ -109,11 +134,7 @@ def _command(
         if route == PROJECTS:
             if fields is None:
                 return JSONResponse({"projects": _projects(db, actor)}, headers=NO_STORE)
-            if not isinstance(fields.get("title"), str):
-                raise ValueError("invalid title")
-            title = fields["title"].strip()
-            if fields.keys() != {"title"} or len(title) > 160 or "\x00" in title:
-                raise ValueError("invalid title")
+            title = story_documents.title(fields["title"])
             project_id = records.create_project(db, actor, title)
             return JSONResponse({"id": project_id, "title": title, "role": "owner"}, status_code=201, headers=NO_STORE)
         if route == INVITE and fields is not None:
@@ -129,6 +150,7 @@ async def project_document(request: Request, project_id: str) -> Response:
     return await _serve(request, _STORY, project_id)
 
 
+@router.post(_STORY + "/title")
 @router.get(_STORY + "/permissions")
 @router.post(_STORY + "/permissions")
 @router.get(_STORY + "/access")
@@ -150,7 +172,10 @@ async def project_resource(request: Request, project_id: str) -> Response:
 async def project_command(request: Request) -> Response:
     # Use the same path as gateway_auth. A mounted invitation otherwise
     # passes routing and then fails dispatch with an invalid-request error.
-    return await _serve(request, get_route_path(request.scope), None)
+    route = get_route_path(request.scope)
+    if route == PROJECTS and request.method == "GET" and request.query_params.getlist("view") == ["library"]:
+        route = "library"
+    return await _serve(request, route, None)
 
 
 async def _document_body(request: Request) -> dict | Response:

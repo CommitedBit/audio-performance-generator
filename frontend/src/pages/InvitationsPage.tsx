@@ -1,26 +1,10 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { accountRequest, requestSession, type Project, type Session } from '../api/accounts';
+import { accountRequest, projectLabels, requestSession, type Project, type Session } from '../api/accounts';
 import Permissions from './Permissions';
 import ProjectAccess from './ProjectAccess';
 
 type Access = { session: Session; projects: Project[] };
-
-function projectLabels(projects: Project[]) {
-  // Titles can repeat. Use the same identifying text in the list and picker.
-  const titles = new Map<string, number>();
-  const prefixes = new Map<string, number>();
-  for (const { title, id } of projects) {
-    titles.set(title, (titles.get(title) ?? 0) + 1);
-    const prefix = id.slice(0, 8);
-    prefixes.set(prefix, (prefixes.get(prefix) ?? 0) + 1);
-  }
-  return ({ title, id }: Project) => {
-    if (titles.get(title) === 1) return title;
-    const prefix = id.slice(0, 8);
-    return (prefixes.get(prefix) === 1 ? prefix : id) + ' · ' + title;
-  };
-}
 
 async function loadAccess(signal: AbortSignal, retry = true): Promise<Access> {
   const session = await requestSession('GET', undefined, signal);

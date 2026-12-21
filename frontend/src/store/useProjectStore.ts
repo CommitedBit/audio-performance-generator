@@ -7,6 +7,15 @@ export type ClipSource = Pick<Clip, 'audioId' | 'label'>;
 
 export interface ProjectState {
   project: Project;
+  // Keep the last acknowledged object, so a late save cannot mark a newer edit clean.
+  server?: {
+    accountId: string;
+    id: string;
+    role: 'owner' | 'editor' | 'viewer';
+    revision: number;
+    etag: string;
+    clean: Project;
+  };
   selectedClipId?: string;
   playing: boolean;
   addClip: (trackId: string, blobId: string, duration: number, source?: ClipSource) => void;
@@ -33,6 +42,7 @@ const useProjectStore = create<ProjectState>(set => ({
   playing: false,
   addClip: (trackId, blobId, duration, source = {}) =>
     set(state => {
+      if (state.server?.role === 'viewer') return state;
       const clipsForTrack = state.project.clips.filter(c => c.trackId === trackId);
       const start = clipsForTrack.reduce((acc, c) => Math.max(acc, c.start + c.duration), 0);
       const clip: Clip = {
@@ -56,7 +66,7 @@ const useProjectStore = create<ProjectState>(set => ({
       };
     }),
   moveClip: (clipId, start) =>
-    set(state => ({
+    set(state => state.server?.role === 'viewer' ? state : ({
       project: {
         ...state.project,
         clips: state.project.clips.map(c =>
@@ -65,7 +75,7 @@ const useProjectStore = create<ProjectState>(set => ({
       },
     })),
   updateClip: (id, partial) =>
-    set(state => ({
+    set(state => state.server?.role === 'viewer' ? state : ({
       project: {
         ...state.project,
         clips: state.project.clips.map(c =>

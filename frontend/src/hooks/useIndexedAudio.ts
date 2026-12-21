@@ -2,6 +2,7 @@ import { get, set as cache } from 'idb-keyval';
 import { accountSignal } from '../api/accountScope';
 import { currentSession } from '../api/accounts';
 import { fetchAudioById } from '../api/client';
+import { projectAudio } from '../api/library';
 import { newId } from '../lib/id';
 import type { Clip } from '../types/timeline';
 
@@ -46,9 +47,11 @@ export async function getBlob(id: string): Promise<Blob | undefined> {
  * (older Firefox private windows) counts as an empty one.
  */
 export async function loadClipAudio(
-  clip: Pick<Clip, 'blobId' | 'audioId'>,
-  signal?: AbortSignal
+  clip: Pick<Clip, 'blobId' | 'audioId' | 'projectId'>,
+  signal?: AbortSignal,
 ): Promise<Blob> {
+  // Project access is checked on every play. A personal cache hit cannot grant it.
+  if (clip.projectId && clip.audioId) return projectAudio(clip.projectId, clip.audioId, signal);
   const scope = currentSession === 'disabled' ? undefined : accountSignal();
   const cached = await getBlob(clip.blobId).catch(() => undefined);
   // IndexedDB cannot cancel a lookup. A late miss must not start a fetch.
