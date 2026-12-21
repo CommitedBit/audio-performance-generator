@@ -19,7 +19,7 @@ export function startAutosave() {
 
   async function drain(retry?: Project) {
     const { server, project, saveError } = store.getState();
-    if (active || scope.aborted || !server || server.position || server.role === 'viewer' ||
+    if (active || scope.aborted || !server || server.liveStopped || server.position || server.role === 'viewer' ||
       typeof currentSession !== 'object' || currentSession.id !== server.accountId ||
       project === server.clean || (saveError && !retry)) return;
     const controller = active = new AbortController();
@@ -52,6 +52,7 @@ export function startAutosave() {
 
   const unsubscribe = store.subscribe((next, previous) => {
     if (next.server === previous.server && next.project === previous.project) return;
+    if (next.server?.liveStopped) return retire();
     // A save acknowledgment changes only the server baseline. Opens and
     // renames also replace the working project, even on the same story ID.
     if (next.server !== previous.server && (next.project !== previous.project ||

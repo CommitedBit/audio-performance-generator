@@ -91,11 +91,12 @@ it('sorts actual edit dates newest first with unknown last, searches by title an
   expect(titles()).toEqual(['Dawn']);
 });
 
-it('shows only verified downloads that still belong to the account and clears them on refresh', async () => {
-  await mount([harbor, viewer, listener], new Set([viewer.id, listener.id, 'another-account']));
+it('limits verified downloads to the current role and offline grant on every refresh', async () => {
+  await mount([harbor, viewer, listener, { ...editor, canDownload: true }],
+    new Set([viewer.id, listener.id, editor.id, 'another-account']));
   await click('Downloaded');
-  expect(titles()).toEqual(['Dawn']);
-  vi.mocked(listProjects).mockResolvedValueOnce([harbor]);
+  expect(titles()).toEqual(['Noon']);
+  vi.mocked(listProjects).mockResolvedValueOnce([harbor, editor, { ...viewer, canDownload: true }]);
   await click('Refresh projects');
   expect(titles()).toEqual([]);
   expect(host.textContent).toContain('No downloaded projects');
@@ -239,7 +240,7 @@ it('offers copies to full Owners and only individually authorized Editors', asyn
 
 it('never offers guests a copy even with a stale grant or a downloaded project', async () => {
   auth.session = { ...account, kind: 'guest' };
-  await mount([harbor, granted], new Set([harbor.id, granted.id]));
+  await mount([harbor, { ...granted, canDownload: true }], new Set([harbor.id, granted.id]));
   await click('Downloaded');
   expect(titles()).toHaveLength(2);
   expect(button('Copy project Noon')).toBeUndefined();

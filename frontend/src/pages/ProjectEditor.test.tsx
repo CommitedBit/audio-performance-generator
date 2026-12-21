@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { requestSession } from '../api/accounts';
 import { openProject } from '../api/library';
 import * as audio from '../api/client';
-import { resetAccountScope } from '../api/accountScope';
+import { onAccessPaused, resetAccountScope } from '../api/accountScope';
 import App from '../App';
 import store from '../store/useProjectStore';
 
@@ -1304,4 +1304,134 @@ it('reconnects after a dropped edit reply and drains only the unsent control', a
   expect(host.textContent).toContain('Synced to server');
   checkCursor(5, 6);
   expect(store.getState().project.clips[0]).toMatchObject({ start: 14, duration: .5, gain: .625 });
+});
+
+async function watchRole(role: 'editor' | 'viewer' = 'editor') {
+  const first = liveStory(1, 0, role);
+  first.headers.set('X-Story-Watch', '1');
+  first.headers.set('X-Story-Merge', '1');
+  request.mockResolvedValueOnce(first);
+  const resume = suspend();
+  await openProject({ id: project.id, title: project.name, role, revision: 1, updatedAt: 17 },
+    new AbortController().signal);
+  await act(async () => root.render(<App />));
+  return resume;
+}
+
+function checkWatch(index: number, role = 'editor', withTimeline = false) {
+  const [path, init] = request.mock.calls[index];
+  expect(path).toBe('/api/v1/projects/river/live');
+  const headers = new Headers(init?.headers);
+  expect(headers.get('X-Story-Watch')).toBe(role);
+  expect(headers.get('X-Story-Since')).toBe(withTimeline ? tag(1) : null);
+  return init!.signal!;
+}
+
+const roleOnly = (role: string) => new Response(null, { status: 204, headers: { 'X-Story-Role': role } });
+
+it('keeps an access watch during a save and freezes later edits on downgrade', async () => {
+  const old = await watchRole();
+  const finish = suspend();
+  const downgrade = suspend();
+  act(() => store.getState().moveClip('c', 14));
+  const receipt = await mergeReceipt(1, 2);
+  act(() => store.getState().moveClip('c', 17));
+  const queue = store.getState().pendingEdits;
+  expect(queue).toHaveLength(2);
+  expect(checkWatch(1, 'editor', true).aborted).toBe(true);
+  expect(request.mock.calls[2][1]?.method).toBe('POST');
+  checkWatch(3);
+  const stop = vi.fn();
+  const off = onAccessPaused(stop);
+  try {
+    await act(async () => downgrade(roleOnly('viewer')));
+    expect(stop).toHaveBeenCalled();
+  } finally { off(); }
+  expect(request.mock.calls[2][1]?.signal?.aborted).toBe(true);
+  expect(host.textContent).toContain('Project access changed.');
+  expect(host.textContent).toContain('Unsaved');
+  expect(host.querySelector('textarea, .clip')).toBeNull();
+  await act(async () => { finish(receipt); old(liveStory(3, 12)); });
+  expect(store.getState().saving).toBe(false);
+  expect(store.getState().pendingEdits).toBe(queue);
+  expect(store.getState().server?.revision).toBe(1);
+  expect(store.getState().project.clips[0].start).toBe(17);
+  expect(request).toHaveBeenCalledTimes(4);
+});
+
+it('retries an access watch without applying content during a gesture and stops on removal', async () => {
+  vi.useFakeTimers();
+  await watchRole();
+  const first = suspend();
+  point('pointerdown', 100, host.querySelector('.clip')!);
+  checkWatch(2);
+  await act(async () => first(liveStory(2, 12)));
+  expect(store.getState().server?.revision).toBe(1);
+  const same = suspend();
+  await tick(1000);
+  checkWatch(3);
+  await act(async () => same(roleOnly('editor')));
+  const remove = suspend();
+  await tick(100);
+  checkWatch(4);
+  // Other subscribers see the stop before unmount cleans up the drag.
+  const stopped = vi.fn();
+  const unsubscribe = store.subscribe((next, previous) => {
+    if (next.server?.liveStopped && !previous.server?.liveStopped) stopped(next.gesture);
+  });
+  try {
+    await act(async () => remove(new Response(null, { status: 403 })));
+    expect(stopped).toHaveBeenCalledWith(undefined);
+  } finally { unsubscribe(); }
+  expect(store.getState().gesture).toBeUndefined();
+  expect(host.textContent).toContain('Project access changed.');
+  point('pointerup', 150);
+  await tick(10000);
+  expect(request).toHaveBeenCalledTimes(5);
+});
+
+it('keeps the role watch during a failed save and disables stale retry on removal', async () => {
+  await watchRole();
+  const fail = suspend();
+  const lost = suspend();
+  act(() => store.getState().moveClip('c', 14));
+  await act(async () => fail(new Response(null, { status: 403 })));
+  const retry = store.getState().saveError!.retry;
+  checkWatch(3);
+  await act(async () => lost(new Response(null, { status: 403 })));
+  expect(store.getState().server?.liveStopped).toBe('denied');
+  expect(store.getState().saveError).toBeUndefined();
+  act(retry);
+  expect(request).toHaveBeenCalledTimes(4);
+});
+
+it('keeps an access watch off the editor route and discards the old timeline reply', async () => {
+  const late = await watchRole('viewer');
+  const direct = fetch;
+  vi.stubGlobal('fetch', (path: string, options?: RequestInit) =>
+    path.endsWith('/live') ? direct(path, options) : new Promise(() => {}));
+  const revoke = suspend();
+  await act(async () => host.querySelector<HTMLAnchorElement>('a[href="/settings"]')!.click());
+  expect(checkWatch(1, 'viewer', true).aborted).toBe(true);
+  checkWatch(2, 'viewer');
+  await act(async () => revoke(new Response(null, { status: 403 })));
+  await act(async () => late(liveStory(2, 7, 'viewer')));
+  await act(async () => host.querySelector<HTMLAnchorElement>('a[href="/"]')!.click());
+  expect(host.textContent).toContain('Project access changed.');
+  expect(store.getState().server?.revision).toBe(1);
+  expect(host.querySelector('.clip')).toBeNull();
+});
+
+it('retires the access watch after cancelling a gesture and ignores its delayed denial', async () => {
+  await watchRole();
+  const stale = suspend();
+  point('pointerdown', 100, host.querySelector('.clip')!);
+  const signal = checkWatch(2);
+  suspend();
+  point('pointercancel', 100);
+  expect(signal.aborted).toBe(true);
+  checkWatch(3, 'editor', true);
+  await act(async () => stale(new Response(null, { status: 403 })));
+  expect(store.getState().server?.liveStopped).toBeUndefined();
+  expect(host.querySelector('.clip')).toBeTruthy();
 });

@@ -8,12 +8,11 @@ import GenerationPanel from '../components/GenerationPanel';
 import Timeline from '../components/Timeline';
 import PrivateDrafts from '../components/PrivateDrafts';
 import { hasPendingDrafts } from '../store/useDrafts';
-import { useLiveProject } from '../hooks/useLiveProject';
 
-export default function EditorPage() {
+export default function EditorPage({ reconnecting }: { reconnecting: boolean }) {
   const server = useProjectStore(s => s.server);
   if (server && typeof currentSession === 'object' && server.accountId === currentSession.id) {
-    return <StoryEditor />;
+    return <StoryEditor reconnecting={reconnecting} />;
   }
   return (
     <div>
@@ -33,8 +32,7 @@ function seconds(value: number, other: number) {
   return (value !== other && short === Number(other.toFixed(6)) ? value : short) + ' s';
 }
 
-function StoryEditor() {
-  const reconnecting = useLiveProject();
+function StoryEditor({ reconnecting }: { reconnecting: boolean }) {
   const project = useProjectStore(s => s.project);
   const server = useProjectStore(s => s.server)!;
   const saving = useProjectStore(s => s.saving);
@@ -62,6 +60,7 @@ function StoryEditor() {
     const reason = server.liveStopped === 'denied' ? 'Project access changed.' : 'Project history changed.';
     return <>
       <p role="alert">{reason} Check <Link to="/projects">Projects</Link> before reopening.</p>
+      {(dirty || hasPendingDrafts()) && <p>Unsaved changes are hidden in this tab. Closing or reopening discards them.</p>}
       <button onClick={close}>Close project</button>
     </>;
   }

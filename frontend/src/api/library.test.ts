@@ -5,7 +5,7 @@ import { loadClipAudio } from '../hooks/useIndexedAudio';
 import store from '../store/useProjectStore';
 import {
   copyProject, CopyUnconfirmed, createProject, listProjects, openProject, renameProject, saveProject, downloadedIds,
-  choosePosition, placeTake,
+  choosePosition, placeTake, projectAudio,
 } from './library';
 
 const actor = { id: 'owner', name: 'Rae', kind: 'full', admin: false };
@@ -1792,4 +1792,35 @@ it.each(Object.entries(gestures))('respects a newer saved %s on reconnect after 
   expect(store.getState().server?.revision).toBe(5);
   expect(store.getState().project.clips[0]).toMatchObject(firstClip);
   expect(store.getState().pendingEdits).toEqual([]);
+});
+
+it('rejects a malformed offline grant in a refreshed library', async () => {
+  send.mockResolvedValueOnce(Response.json({ projects: [{ ...writer, canDownload: 'yes' }] }));
+  await expect(listProjects(signal())).rejects.toThrow();
+});
+
+it('blocks stale placement retries, saves and playback after the access watch stops the visit', async () => {
+  const clean = await prepareTake('editor');
+  store.setState(state => ({ server: { ...state.server!, liveStopped: 'denied',
+    placement: { phase: 'retry', take } } }));
+  await place(signal(), true);
+  expect(send).not.toHaveBeenCalled();
+  await expect(projectAudio(row.id, 'a')).rejects.toMatchObject({ reason: 'access' });
+  store.setState({ project: { ...clean } });
+  await expect(saveProject(signal())).rejects.toThrow(/editing access/);
+  expect(send).not.toHaveBeenCalled();
+});
+
+it.each(['denied', 'reopened'])('rejects delayed audio when the access watch visit is %s', async change => {
+  const first = response();
+  first.headers.set('X-Story-Live', '1');
+  send.mockResolvedValueOnce(first);
+  await openProject(row, signal());
+  let resume!: (value: Response) => void;
+  send.mockReturnValueOnce(new Promise(resolve => { resume = resolve; }));
+  const audio = projectAudio(row.id, 'a');
+  if (change === 'reopened') await prepareTake();
+  else store.setState(state => ({ server: { ...state.server!, liveStopped: 'denied' } }));
+  resume(new Response('bytes', { headers: { 'content-type': 'audio/wav' } }));
+  await expect(audio).rejects.toMatchObject({ reason: 'access' });
 });

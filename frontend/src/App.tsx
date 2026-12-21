@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { BrowserRouter, NavLink, Route, Routes, useLocation } from 'react-router-dom';
 import { currentSession } from './api/accounts';
 import { startAutosave } from './api/autosave';
+import { useLiveProject } from './hooks/useLiveProject';
 import { hasLocalEdits, verifiedDownloads } from './api/library';
 import ProjectsPage from './pages/ProjectsPage';
 import AccountPage from './pages/AccountPage';
@@ -50,6 +51,7 @@ function ProjectsRoute() {
 function PageRoutes() {
   const location = useLocation();
   const [changing, setChanging] = useState(false);
+  const reconnecting = useLiveProject(!changing && location.pathname === '/');
   // Delay even Back navigation until a pending account change has settled.
   // Otherwise its response can clear work just started in the editor.
   return (
@@ -58,7 +60,7 @@ function PageRoutes() {
       <Route path="/invitations" element={<InvitationsPage />} />
       <Route path="/settings" element={<SettingsPage />} />
       <Route path="/projects" element={<ProjectsRoute />} />
-      <Route path="/" element={<EditorPage />} />
+      <Route path="/" element={<EditorPage reconnecting={reconnecting} />} />
     </Routes>
   );
 }

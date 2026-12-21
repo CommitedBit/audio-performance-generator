@@ -296,7 +296,7 @@ async def upstream_request(route: str, method: str = "GET", *, service: str = ""
     return _PREFIX + route, headers
 
 
-def _redeem(db: sqlite3.Connection, request: Request, path: Path) -> Actor | Response | None:
+def _redeem(db: sqlite3.Connection, request: Request, path: Path) -> tuple[Actor, bytes] | Response | None:
     values = request.headers.getlist("x-story-relay")
     if len(values) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", values[0]):
         return error(401, "Invalid relay")
@@ -322,25 +322,44 @@ def _redeem(db: sqlite3.Connection, request: Request, path: Path) -> Actor | Res
         return None
     if not row["account_id"]:
         return error(401, "Sign in required")
-    return Actor(path, row["account_id"], row["project_id"])
+    return Actor(path, row["account_id"], row["project_id"]), row["session_digest"]
 
 
-def _check(request: Request, path: Path, internal: bool) -> Actor | Response | None:
+def _active(db: sqlite3.Connection, actor: Actor, digest: bytes) -> bool:
+    return db.execute(
+        "SELECT 1 FROM sessions WHERE digest=? AND account_id=? AND expires_at>?",
+        (digest, actor.account_id, int(time.time())),
+    ).fetchone() is not None
+
+
+def _job_visible(actor: Actor, digest: bytes) -> bool:
+    with catalog.connect(actor.path, read_only=True) as db:
+        _require_schema(db)
+        if not _active(db, actor, digest):
+            return False
+        _generate(db, actor)
+        return True
+
+
+def _check(request: Request, path: Path, internal: bool) -> tuple[Actor, bytes] | Response | None:
     route = get_route_path(request.scope)
     with catalog.connect(path) as db:
         _require_schema(db)
         if internal:
-            actor = _redeem(db, request, path)
-            if not isinstance(actor, Actor):
-                return actor
+            relay = _redeem(db, request, path)
+            if not isinstance(relay, tuple):
+                return relay
+            actor, digest = relay
         else:
-            identity = sessions.current_in(db, request.cookies.get(session_api.COOKIE))
+            cookie = request.cookies.get(session_api.COOKIE)
+            identity = sessions.current_in(db, cookie)
             if not identity or request.headers.getlist("x-story-account") not in ([], [identity["id"]]):
                 return error(401, "Sign in required")
             scope = request.headers.getlist("x-story-project")
             if len(scope) > 1:
                 return error(403, "Invalid project")
             actor = Actor(path, identity["id"], scope[0] if scope else None)
+            digest = hashlib.sha256(cookie.encode()).digest()
         # Return denials inside the transaction so a consumed relay stays
         # spent even when the requester just lost their membership.
         try:
@@ -348,8 +367,25 @@ def _check(request: Request, path: Path, internal: bool) -> Actor | Response | N
         except PermissionError:
             return error(403, "Access denied")
 
-    # Reading a large WAV must not hold the catalog's exclusive writer reservation.
-    return _verified_audio(result) if isinstance(result, story_audio.Attachment) else result
+    if not isinstance(result, story_audio.Attachment):
+        return (result, digest) if isinstance(result, Actor) else result
+
+    def recheck(mime: str) -> Response | None:
+        # The copy can outlast a session, role or recording link. Check
+        # the original session even when its one-use relay is already spent.
+        with catalog.connect(path, read_only=True) as current:
+            _require_schema(current)
+            if not _active(current, actor, digest):
+                return error(401, "Sign in required")
+            try:
+                if _audio(current, actor, result.source) != result:
+                    return error(404, "unknown audio id")
+            except PermissionError:
+                return error(403, "Access denied")
+        return None
+
+    # Never hold a catalog transaction while copying a large recording.
+    return _verified_audio(result, recheck=recheck)
 
 
 def _access(
@@ -387,28 +423,34 @@ async def middleware(request: Request, call_next, *, upstream: bool) -> Response
         routed = request.scope.get("root_path", "") + route
         request.scope.update(path=routed, raw_path=routed.encode())
     try:
-        result = await run_in_threadpool(_check, request, path, internal)
-        if isinstance(result, Response):
-            response = result
+        access = await run_in_threadpool(_check, request, path, internal)
+        if isinstance(access, Response):
+            response = access
         else:
+            actor, digest = access or (None, None)
             service = request.headers.get("x-story-service", "") if internal else ""
             request_id = None
-            if (result and result.project_id and request.method == "POST"
+            if (actor and actor.project_id and request.method == "POST"
                     and route in ("/v1/audio/speech", "/v1/audio/music", "/v1/audio/sfx")):
                 try:
                     request_id = _job_request(request, internal)
                 except ValueError:
                     return error(400, "Expected a single request UUID")
             job_token = _job_scope.set((service, request_id))
-            actor_token = _actor.set(result)
-            cookie = request.cookies.get(session_api.COOKIE)
-            session_token = _session.set(hashlib.sha256(cookie.encode()).digest() if cookie and not internal else None)
+            actor_token = _actor.set(actor)
+            session_token = _session.set(digest if not internal else None)
             try:
                 response = await call_next(request)
-                # Inline speech can outlast a sign-out or account switch.
-                if (not internal and request.method == "POST" and response.status_code < 300
-                        and not await run_in_threadpool(sessions.current, path, cookie)):
-                    return error(401, "Sign in required")
+                # A worker reply may arrive after demotion or sign-out.
+                # Hide private results without cancelling accepted work.
+                if response.status_code < 300:
+                    if actor and actor.project_id and (request_id or route.startswith("/v1/jobs")):
+                        if not await run_in_threadpool(_job_visible, actor, digest):
+                            return error(401, "Sign in required")
+                    elif not internal and request.method == "POST":
+                        cookie = request.cookies.get(session_api.COOKIE)
+                        if not await run_in_threadpool(sessions.current, path, cookie):
+                            return error(401, "Sign in required")
             finally:
                 _job_scope.reset(job_token)
                 _session.reset(session_token)

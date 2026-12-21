@@ -101,6 +101,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   existing audio and voice files untouched.
 
 ### Fixed
+- A role change now stops playback and hides the open story even during
+  a drag or a stalled save. The server checks access again before
+  returning verified project recordings and delayed private job results.
+  Downloaded also checks the current role and offline grant on refresh.
 - Retry save can catch up after other Editors change the story while
   a reply is missing. A repeated live snapshot leaves playback alone.
 - A second queued edit now checks changes made in another tab on the

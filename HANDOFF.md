@@ -270,6 +270,14 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     The history scan holds the writer while reconstructing revisions.
     Measure long gaps and check history expiry before enabling pruning.
     Older catalogs still support snapshot saves.
+  - Check access while a timeline save and a private draft are pending.
+    Change an Editor to Viewer in another session. Playback should stop,
+    the tab should hide unsaved work and delayed replies must stay hidden.
+    Reopen as Viewer to play the shared story, then downgrade to Listener
+    and remove access. Check full and range reads, including role changes
+    during verification. The library now filters verified receipts by
+    role and current offline permission. Offline installation, renewal
+    and Listener mixes remain pending.
   - When competing moves reach different starts, the second Editor
     compares the saved start with their latest local one. The comparison
     and private drafts stay separate. The editor rechecks the version on
