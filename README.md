@@ -1244,6 +1244,70 @@ files or an unconfirmed destination, even with a completion marker.
 Keep those protected and retry with a new destination. Never point a
 running service at recovery files or change the catalog ID by hand.
 
+### Check later removals before any return to service
+
+A recovered project can contain a mix someone withdrew or access they
+revoked after the backup. Work offline. Keep both inputs unchanged and
+create a separate restricted copy. This command cannot return the server
+to service. It disables old sign-ins and devices on the new copy,
+including administrator sign-ins. It never changes the original restore.
+
+Use the isolated directory produced by `app.restore`, the original
+encrypted archive digest and another absent destination in a private
+directory. Keep space for temporary copies of the catalog and media.
+Record the time of loss and the cutoff of any surviving evidence in
+UTC milliseconds since the Unix epoch.
+
+If a later catalog survived, use a trusted standalone version 20 copy
+from the same installation with all writers stopped. It must have no
+WAL, shared memory or journal sidecars. Do not discard sidecars to make
+a file qualify. Use the same full administrator identity in both
+catalogs and enter its current password at the hidden prompt. From
+`backend`, substitute the paths, login, digest and times.
+
+```sh
+python -m app.reconcile /srv/recovery/trial /srv/recovery/checked \
+  --sha256 DIGEST --loss-at LOSS_MS \
+  --evidence /mnt/survivor/catalog.sqlite3 --as-of EVIDENCE_MS --admin alice
+```
+
+The evidence must be later than the backup and no later than the loss.
+The operator must establish its actual cutoff and origin. Account IDs,
+existing deletion records and administrator access help detect a mismatch.
+A catalog alone cannot prove its freshness or reveal every intervening
+change. The command uses recorded deletions, suspends newly trashed
+projects and removes memberships, grants and approvals that no longer
+match. It never adopts a later grant, replacement mix or timeline edit.
+An unmatched project without a deletion record stays private for review.
+Recordings needed by surviving copies remain available in the inventory.
+
+If no reliable catalog survived, explicitly suspend all sharing and
+approved playback in the restricted copy. This preserves the older
+projects for review without guessing which were permanently deleted.
+
+```sh
+python -m app.reconcile /srv/recovery/trial /srv/recovery/review-only \
+  --sha256 DIGEST --loss-at LOSS_MS --no-evidence
+```
+
+Failed verification never switches to this mode automatically. Check
+the evidence and retry from the original isolated restore in a new
+directory. Protect any working files left by an interruption.
+
+The printed report and private `recovery.json` preserve the backup
+cutoff `snapshotAt`. Work between that cutoff and `lossAt` could be
+missing for the entire `gapMs`. The interval after `evidenceAt` is
+`uncheckedMs`, or the full gap without evidence. For example, a Friday
+backup, Sunday catalog and Monday failure at the same hour leave three
+days of possible lost work and one day of unchecked access changes.
+Offline work that never synced is outside the backup.
+
+Every result stays `restricted` with `reviewRequired` set. Review the
+removal counts, uncertain projects, voice consent and missing work
+on a disposable review copy. Never enable sharing, reuse the old login
+records or point clients at either recovery directory. Reconciliation
+cannot recall files already downloaded by disconnected devices.
+
 ### Delete a project permanently
 
 While online, open **Projects → Trash** as the Owner. Choose **Delete

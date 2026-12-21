@@ -270,6 +270,13 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     The history scan holds the writer while reconstructing revisions.
     Check long gaps across expiry. A missing comparison must stop a merge.
     Older catalogs still support snapshot saves.
+  - Rehearse `python -m app.reconcile` twice on disposable isolated
+    restores with a later, stopped standalone catalog. Delete one project,
+    revoke a voice grant and withdraw a mix between the two cutoffs.
+    Check independent recordings, retained roles, the reported gap and
+    stale sign-ins. Check explicit `--no-evidence` separately. Neither
+    result admits clients. Keep the original and the recovery identity
+    protected. Reopening access needs a separate administrator review.
   - Rehearse `python -m app.restore` on an empty, disconnected machine
     with a separate receipt and a synthetic recovery identity. Check
     that a wrong identity, damaged file and occupied directory fail.

@@ -208,6 +208,12 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   second tab on the same account. Those gaps must still be checked for
   conflicts with the next gesture in the queue, including edits that
   changed a value and changed it back.
+- Apply later removals only to a fresh derivative of an isolated restore.
+  Require an authenticated standalone catalog with matching account and
+  deletion history, or explicit suspension without evidence. Never import
+  later privileges or advance the data cutoff. Remove device and login
+  access from the derivative, rebuild its media inventory and keep the
+  catalog held even if the evidence reaches the reported time of loss.
 - Keep recovery entirely separate from a running installation. Verify
   the external digest, decrypted inventory, exact schema and media links
   before claiming a new target. Write the completion marker last.
