@@ -188,7 +188,7 @@ describe('Timeline playback', () => {
   });
 
   it('locates unlabeled missing audio without suggesting a nonexistent server copy', async () => {
-    withClips(clip({ label: undefined, blobId: 'missing-local-only' }));
+    withClips(clip({ label: undefined, blobId: 'missing-local-only', start: 0.1 + 0.2 }));
     vi.mocked(get).mockResolvedValue(undefined);
     const fetch = vi.fn();
     vi.stubGlobal('fetch', fetch);
@@ -197,7 +197,7 @@ describe('Timeline playback', () => {
     await click(host, 'Play');
     const message = host.querySelector('.error')?.textContent;
     expect(message).toContain('audio missing');
-    expect(message).toContain('Voice at 2s');
+    expect(message).toContain('Voice at 0.3s');
     expect(message).not.toMatch(/restore[^.]*server|server[^.]*restore/i);
     expect(fetch).not.toHaveBeenCalled();
   });
@@ -667,5 +667,128 @@ describe('private playback while access changes', () => {
     await click(host, 'Play');
     expect(fetch).toHaveBeenCalledOnce();
     expect(host.querySelector('.error')).toBeNull();
+  });
+});
+
+describe('project recording recovery', () => {
+  const voice = clip({ projectId: 'story', audioId: 'line', blobId: 'story:line', sourceDuration: 10 });
+  const music = clip({
+    projectId: 'story', id: 'cue', audioId: 'piano', blobId: 'story:piano', sourceDuration: 10,
+    trackId: 'track-music', label: 'Midnight piano', start: 3.25,
+  });
+  const reprise = { ...music, id: 'again', label: 'Reprise', start: 8 };
+  const placements = [voice, music, reprise];
+
+  function openStory(role: 'viewer' | 'editor' = 'viewer') {
+    const tracks = initialStore.project.tracks.map(t => t.type === 'music' ? { ...t, name: 'Score' } : t);
+    const project = { ...initialStore.project, id: 'story', tracks, clips: placements };
+    const server = { accountId: 'a', id: project.id, revision: 1, etag: 'tag', role, clean: project };
+    useProjectStore.setState({ project, server, playing: false });
+    return project;
+  }
+
+  let status: number;
+  const alert = (host: HTMLElement) => host.querySelector('[role="alert"]')?.textContent ?? '';
+  const marked = (host: HTMLElement) => [...host.querySelectorAll('.clip[data-audio-error]')];
+
+  beforeEach(async () => {
+    const accounts = await import('../api/accounts');
+    vi.spyOn(accounts, 'currentSession', 'get')
+      .mockReturnValue({ id: 'a', name: 'Ada', kind: 'full', admin: false });
+    status = 404;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const code = url.endsWith('/piano') ? status : 200;
+      return {
+        status: code, ok: code === 200, statusText: 'private backend details',
+        headers: new Headers({ 'Content-Type': 'audio/wav' }),
+        blob: async () => ({ ...AUDIO, type: 'audio/wav', size: 8 }),
+      };
+    }));
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    [404, 'unavailable'],
+    [422, 'damaged'],
+  ] as const)('locates every placement after HTTP %i and retries without reopening', async (code, reason) => {
+    status = code;
+    const original = openStory();
+    const { host } = await renderTimeline();
+    await click(host, 'Play');
+
+    expect(alert(host)).toContain('Score at 3.25s “Midnight piano”');
+    expect(alert(host)).toContain(reason);
+    expect(alert(host)).toMatch(/restore.*Play/i);
+    expect(alert(host)).not.toMatch(/private backend|Who goes there/);
+    const failed = marked(host);
+    expect(failed.map(el => el.getAttribute('title'))).toEqual(['Midnight piano', 'Reprise']);
+    expect(failed.map(el => el.getAttribute('data-audio-error'))).toEqual([reason, reason]);
+    expect(failed[1].querySelector('.clip-warning')?.textContent).toContain(reason);
+    expect(failed[1].getAttribute('role')).toBe('group');
+    expect(failed[1].getAttribute('aria-label')).toContain('Score at 8s “Reprise”');
+    expect(failed[1].getAttribute('aria-label')).toContain(reason);
+    expect(host.querySelector('.left-handle, .right-handle')).toBeNull();
+    expect(useProjectStore.getState().project).toBe(original);
+    expect(sources).toHaveLength(0);
+    expect(button(host, 'Play').disabled).toBe(false);
+
+    status = 200;
+    await click(host, 'Play');
+    expect(sources.map(s => s.started)).toEqual([true, true, true]);
+    expect(marked(host)).toHaveLength(0);
+    expect(alert(host)).toBe('');
+  });
+
+  it('distinguishes lost access from damage and clears the marker on sign-out', async () => {
+    status = 403;
+    openStory();
+    const { host } = await renderTimeline();
+    await click(host, 'Play');
+    expect(alert(host)).toMatch(/Score at 3.25s.*access.*Play/i);
+    expect(alert(host)).not.toMatch(/private backend|restore|damaged/i);
+    expect(marked(host)[0].getAttribute('data-audio-error')).toBe('access');
+    act(() => resetAccountScope());
+    expect(alert(host)).toBe('');
+    expect(marked(host)).toHaveLength(0);
+  });
+
+  it('tracks edits, keeps the warning when retry is stopped and retires it on a fresh open', async () => {
+    openStory('editor');
+    const { host } = await renderTimeline();
+    await click(host, 'Play');
+    act(() => useProjectStore.getState().moveClip('cue', 9));
+    expect(alert(host)).toContain('Score at 9s “Midnight piano”');
+    vi.stubGlobal('fetch', () => new Promise(() => {}));
+    await click(host, 'Play');
+    await click(host, 'Stop');
+    expect(alert(host)).toContain('Score at 9s “Midnight piano”');
+    expect(marked(host)).toHaveLength(2);
+    act(() => { openStory(); });
+    expect(alert(host)).toBe('');
+    expect(marked(host)).toHaveLength(0);
+  });
+
+  it('does not show raw errors when project playback fails outside a clip load', async () => {
+    openStory('editor');
+    vi.spyOn(AudioEngine.prototype, 'play').mockRejectedValueOnce(new Error('private backend details'));
+    const { host } = await renderTimeline();
+    await click(host, 'Play');
+    expect(alert(host)).toMatch(/Play again/);
+    expect(host.textContent).not.toContain('private backend');
+    expect(marked(host)).toHaveLength(0);
+  });
+
+  it('suppresses a late failure after reopening the same story with the same IDs', async () => {
+    openStory();
+    const { host } = await renderTimeline();
+    vi.spyOn(AudioEngine.prototype, 'play').mockImplementationOnce(async () => {
+      openStory();
+      useProjectStore.getState().setPlaying(true);
+      throw new Error('old project');
+    });
+    await click(host, 'Play');
+    expect(host.querySelector('.error')).toBeNull();
+    expect(useProjectStore.getState().playing).toBe(true);
   });
 });

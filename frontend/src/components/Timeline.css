@@ -1,0 +1,25 @@
+.playback-error { overflow-wrap: anywhere; }
+
+/* Keep even a short, overlapping clip visible without moving its handles. */
+.clip[data-audio-error] {
+  z-index: 1;
+  outline: 2px dashed var(--error);
+  outline-offset: 2px;
+}
+
+.clip-warning {
+  position: absolute;
+  left: 8px;
+  bottom: 3px;
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  white-space: nowrap;
+  border-radius: 3px;
+  padding: 0 5px;
+  background: #351719;
+  color: #ffe4e4;
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+  user-select: none;
+}

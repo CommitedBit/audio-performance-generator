@@ -208,7 +208,7 @@ def save(
 
     # Resolve against the previous set of attachments. Never authorize a
     # source by first inserting the link that would grant access to it.
-    media = story_audio.resolve(db, actor, project, data["clips"])
+    media = story_audio.resolve(db, actor, project, data["clips"], attach=True)
     raw, etag = _snapshot(document, revision + 1)
     _retain(db, project, revision)
     db.execute("UPDATE projects SET title=? WHERE id=?", (data["name"], project))

@@ -468,6 +468,15 @@ edit date until their next change. Downgrading to nine parks the edit
 dates and disables the library and its title-change command. The current
 code still records edits to a parked activity table.
 
+Version eleven remembers the file type and SHA-256 of each recording at
+its first verified full story save under this version. As above, back up
+the catalog and media together, stop writers and run `catalog.migrate(path)`
+before starting the updated services. Check older files against a trusted
+copy first. Timing and format checks alone cannot detect a replacement of
+the same duration before its first fingerprint. Returning to ten parks the
+fingerprints. This code still checks existing ones while parked but cannot
+record new ones until you upgrade again.
+
 Downgrading to eight parks the history. The current gateway can still
 open documents but refuses full saves and track renames on saved stories
 until version nine is active again. Downgrading to seven also parks
@@ -674,6 +683,24 @@ whether the last update arrived before sending more changes. If someone
 else changed the story, the editor keeps your edits in this tab and
 stops saving. Review your changes before reopening the story. Confirming
 a reopen discards unsaved edits. A save already sent may still finish.
+
+**If a recording needs repair**, keep the project open. Play checks every
+source before starting the story. The alert identifies a track, time and
+clip. The editor marks all uses of the affected recording and keeps their
+positions. Check your connection and project access. If the file is missing
+or damaged, have the administrator restore the exact original at the same
+path from a trusted backup. A different take needs its own recording ID.
+Press **Play** again in the same tab. If saving also failed, choose
+**Retry save** and wait for **Synced to server**.
+
+The project audio endpoint verifies the saved duration and, when present,
+the file fingerprint. A missing recording returns 404. A damaged recording
+returns 422. For fingerprinted recordings the `X-Story-Audio-SHA256` header
+covers the whole file even on a range response. The player fetches a fresh
+complete response on each play and checks the received bytes before decode.
+Keep space in the private data directory for a temporary copy of each
+concurrent project recording request, including ranges. A hard process
+kill may leave a private `.play-*` file there.
 
 **Close project** returns to the personal editor. Personal generation
 and its scratch timeline remain separate from the server project.

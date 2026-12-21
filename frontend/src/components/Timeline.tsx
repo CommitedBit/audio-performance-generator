@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError } from '../api/client';
 import useProjectStore, { orderedClips } from '../store/useProjectStore';
-import type { Clip, TrackType } from '../types/timeline';
+import type { Clip, Track, TrackType } from '../types/timeline';
 import { accountSignal, onAccessPaused, onAccountChange } from '../api/accountScope';
 import { currentSession } from '../api/accounts';
 import { loadClipAudio } from '../hooks/useIndexedAudio';
 import { AudioEngine, runPlayback } from '../engine/AudioEngine';
+import { ClipAudioError } from '../engine/ClipAudioError';
 import { type TrimSide, trimClip } from '../lib/trim';
+import './Timeline.css';
 
 const PIXELS_PER_SEC = 100;
 
@@ -16,9 +18,16 @@ const colors: Record<TrackType, string> = {
   music: '#10b981', // emerald-500
 };
 
-function clipLocation(clip: Clip): string {
-  const track = useProjectStore.getState().project.tracks.find(t => t.id === clip.trackId);
-  const where = `${track?.name ?? clip.trackId} at ${Number(clip.start.toFixed(3))}s`;
+const reasons = {
+  unavailable: 'Recording unavailable.',
+  damaged: 'Recording damaged.',
+  access: 'Check your access to this recording.',
+};
+
+function clipLocation(clip: Clip, tracks: Track[]): string {
+  const track = tracks.find(t => t.id === clip.trackId);
+  const seconds = clip.projectId ? clip.start : Number(clip.start.toFixed(3));
+  const where = `${track?.name ?? clip.trackId} at ${seconds}s`;
   // The label can be an entire speech. Leave room for the recovery steps.
   const label = Array.from(clip.label?.trim() ?? '');
   if (!label.length) return where;
@@ -26,15 +35,24 @@ function clipLocation(clip: Clip): string {
   return `${where} “${title}”`;
 }
 
+type OpenStory = { id: string; tracks: Track[]; accountId?: string };
+
+// Each open constructs fresh tracks, even when reopening the same IDs. Clip
+// edits and autosave acknowledgements retain them and cannot repair a file.
+function sameStory(a: OpenStory, b: OpenStory) {
+  return a.tracks === b.tracks && a.id === b.id && a.accountId === b.accountId;
+}
+
 // One engine, and so one AudioContext, for the page. Made per Timeline mount,
 // each visit to the editor opened another context and none was ever closed.
 const engine = new AudioEngine(async (clip, ...options) => {
+  if (clip.projectId) return loadClipAudio(clip, ...options);
   try {
     return await loadClipAudio(clip, ...options);
   } catch (err) {
     // Once the parallel loads reject, the player no longer knows which clip failed.
     if (!(err instanceof Error) || err.name === 'AbortError') throw err;
-    const where = clipLocation(clip);
+    const where = clipLocation(clip, useProjectStore.getState().project.tracks);
     if (err instanceof ApiError) {
       const reason = err.status === 404
         ? 'Audio missing on the server. Restore the audio file and press Play again.'
@@ -54,14 +72,26 @@ onAccountChange(stopPrivateAudio);
 onAccessPaused(stopPrivateAudio);
 
 export default function Timeline() {
-  const readOnly = useProjectStore(s => s.server?.role === 'viewer');
+  const server = useProjectStore(s => s.server);
+  const readOnly = server?.role === 'viewer';
   const project = useProjectStore(s => s.project);
   const rawClips = useProjectStore(s => s.project.clips);
   const clips = useMemo(() => orderedClips(rawClips), [rawClips]);
   const updateClip = useProjectStore(s => s.updateClip);
   const playing = useProjectStore(s => s.playing);
   const setPlaying = useProjectStore(s => s.setPlaying);
-  const [error, setError] = useState<string | null>(null);
+  const story = { id: project.id, tracks: project.tracks, accountId: server?.accountId };
+  const [failure, setFailure] = useState<{ story: OpenStory; error: string | ClipAudioError }>();
+  const error = failure && sameStory(failure.story, story) ? failure.error : undefined;
+  const issue = error instanceof ClipAudioError ? error : undefined;
+  const placements = issue ? clips.filter(c => c.audioId === issue.clip.audioId) : [];
+  const affected = placements.find(c => c.id === issue?.clip.id) ?? placements[0];
+  let message = typeof error === 'string' ? error : '';
+  if (issue && affected) {
+    const action = issue.reason === 'access' ? 'Then press Play again.'
+      : 'Restore the original recording on the server and press Play again.';
+    message = `${clipLocation(affected, project.tracks)} — ${reasons[issue.reason]} ${action}`;
+  }
 
   const activeEdit = useRef<AbortController | null>(null);
   const [preview, setPreview] = useState<{ clip: Clip; patch: Partial<Clip> } | null>(null);
@@ -76,19 +106,33 @@ export default function Timeline() {
     if (!scope?.aborted) engine.stop();
   }, [scope]);
   useEffect(() => stop, [stop]);
+  useEffect(() => onAccountChange(() => setFailure(undefined)), []);
 
   const play = () => {
     if (playing || scope?.aborted) return;
-    setError(null);
+    const active = () => {
+      const current = useProjectStore.getState();
+      return !scope?.aborted && sameStory(story, {
+        id: current.project.id, tracks: current.project.tracks, accountId: current.server?.accountId,
+      });
+    };
+    // A retry stopped during loading has not verified a repair.
+    if (!server) setFailure(undefined);
+    const ready = () => { if (active()) setFailure(undefined); };
     // A previous decode cannot authorize another play after server revocation.
     if (scope) engine.clearDecodedAudio();
     // Nothing is awaited before engine.play, so it runs inside this click
     // and can resume the AudioContext.
-    runPlayback(() => engine.play(clips), value => {
-      if (!scope?.aborted) setPlaying(value);
+    runPlayback(() => engine.play(clips, ready), value => {
+      if (active()) setPlaying(value);
     }).catch((err: unknown) => {
-      if (scope?.aborted) return;
-      setError(err instanceof ApiError ? `${err.message} (HTTP ${err.status})` : String(err));
+      if (!active()) return;
+      if (server) {
+        // Server and decoder diagnostics can contain private paths.
+        setFailure({ story, error: err instanceof ClipAudioError ? err : 'Playback failed. Press Play again.' });
+      } else {
+        setFailure({ story, error: err instanceof ApiError ? `${err.message} (HTTP ${err.status})` : String(err) });
+      }
     });
   };
 
@@ -157,12 +201,13 @@ export default function Timeline() {
           {clips.length} clip{clips.length === 1 ? '' : 's'}
         </span>
       </div>
-      {error && <p className="error" role="alert" style={{ overflowWrap: 'anywhere' }}>{error}</p>}
+      {message && <p className="error playback-error" role="alert">{message}</p>}
       <div className="timeline" data-readonly={readOnly}>
         {project.tracks.map(track => (
           <div key={track.id} className="track">
             <span className="track-label">{track.name}</span>
             {project.clips.filter(c => c.trackId === track.id).map(c => {
+              const reason = issue && c.audioId === issue.clip.audioId ? issue.reason : undefined;
               const patch = preview?.clip === c ? preview.patch : undefined;
               const left = (patch?.start ?? c.start) * PIXELS_PER_SEC;
               const width = (patch?.duration ?? c.duration) * PIXELS_PER_SEC;
@@ -170,6 +215,9 @@ export default function Timeline() {
                 <div
                   key={c.id}
                   className="clip"
+                  data-audio-error={reason}
+                  role={reason && 'group'}
+                  aria-label={reason && `${clipLocation(c, project.tracks)} — ${reasons[reason]}`}
                   title={c.label}
                   style={{
                     position: 'absolute',
@@ -182,6 +230,9 @@ export default function Timeline() {
                   onPointerDown={readOnly ? undefined : e => beginEdit(e, c)}
                 >
                   {c.label && <span className="clip-label">{c.label}</span>}
+                  {reason && <span className="clip-warning" aria-hidden="true">
+                    ! {reason === 'access' ? 'Check access' : reason}
+                  </span>}
                   {!readOnly && <>
                   <div
                     className="left-handle"
