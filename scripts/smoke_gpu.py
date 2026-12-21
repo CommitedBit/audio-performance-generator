@@ -33,13 +33,13 @@ the stubs load and unload like real models but hold no VRAM, so only the
 unload is checked.
 
 Writes smoke-results/<timestamp>/, or the new directory --out names: the
-clips, report.txt, results.json (the input for VRAM budgeting) and, on any
-failure, the compose logs.
+clips, report.txt and results.json (the input for VRAM budgeting). Each
+completed case updates results.json. On failure after startup the script
+also tries to collect compose logs.
 """
 from __future__ import annotations
 
 import argparse
-import array
 import datetime as dt
 import io
 import json
@@ -65,6 +65,8 @@ CASES = [
 FIRST_TIMEOUT = 60 * 60          # a first run may download tens of GB
 LATER_TIMEOUT = 20 * 60
 RMS_FLOOR = 1e-3
+# The service's check_audio_sane also rejects a stuck decoder with a DC offset.
+CHANNEL_STD_FLOOR = 1e-4
 # The gateway answers /health/ready and /v1/models from discovery up to this
 # many seconds old (MODELS_CACHE_SECONDS in backend/app/gateway.py; a copy, as
 # this script cannot import app, pinned by backend/tests/test_smoke_gpu.py).
@@ -211,16 +213,30 @@ class VramSampler(threading.Thread):
 
 def analyse_wav(data: bytes) -> dict:
     with wave.open(io.BytesIO(data), "rb") as wf:
-        channels, rate, width, n = wf.getnchannels(), wf.getframerate(), wf.getsampwidth(), wf.getnframes()
-        frames = wf.readframes(n)
-    if width != 2:
-        return {"channels": channels, "sample_rate": rate, "duration": n / rate, "rms": None}
-    samples = array.array("h", frames)
-    step = max(1, len(samples) // 400_000)          # plenty for an RMS estimate
-    picked = samples[::step]
-    rms = math.sqrt(sum(s * s for s in picked) / max(1, len(picked))) / 32768.0
-    return {"channels": channels, "sample_rate": rate, "duration": round(n / rate, 3), "rms": round(rms, 5),
-            "peak": round(max((abs(s) for s in picked), default=0) / 32768.0, 4)}
+        channels, rate, n = wf.getnchannels(), wf.getframerate(), wf.getnframes()
+        if wf.getsampwidth() != 2 or not rate or not n:
+            raise ValueError("expected nonempty 16-bit PCM with a positive sample rate")
+        # getnframes rounds a partial frame down. Read one past it so both
+        # ragged payloads and short downloads fail before we trust the duration.
+        frames = wf.readframes(n + 1)
+        if len(frames) != n * channels * 2:
+            raise ValueError("incomplete PCM frames")
+
+    # Striding over interleaved samples could skip an entire channel. Use
+    # integer moments per channel so different DC levels cannot look like sound.
+    samples = memoryview(frames).cast("h")
+    energy = max_variance_numerator = 0
+    for i in range(channels):
+        channel = samples[i::channels]
+        squares = sum(s * s for s in channel)
+        energy += squares
+        max_variance_numerator = max(max_variance_numerator, n * squares - sum(channel) ** 2)
+    return {
+        "channels": channels, "sample_rate": rate, "duration": n / rate,
+        "rms": math.sqrt(energy / len(samples)) / 32768,
+        "peak": max(map(abs, samples)) / 32768,
+        "max_channel_std": math.sqrt(max_variance_numerator) / n / 32768,
+    }
 
 
 def wait_live(compose: Compose, report: Report, timeout: float = 600) -> bool:
@@ -333,23 +349,34 @@ def run_case(compose: Compose, report: Report, vram: VramSampler, out: Path,
     if status != 200 or not audio:
         report.fail(f"{label}: audio fetch returned {status}")
         return result
-    suffix = ".mp3" if job.get("meta", {}).get("mime") == "audio/mpeg" else ".wav"
+    mime = job.get("meta", {}).get("mime")
+    suffix = ".mp3" if mime == "audio/mpeg" else ".wav"
     clip = out / f"{capability}-{round_name}{suffix}"
     clip.write_bytes(audio)
     result["file"] = clip.name
-    if suffix == ".wav":
+    # All local smoke providers emit WAV. An unexpected media type used to
+    # bypass every check while still reporting success.
+    if mime not in (None, "audio/wav"):
+        report.fail(f"{label}: expected a local WAV clip")
+        return result
+    try:
         info = analyse_wav(audio)
-        result.update(info)
-        problems = []
-        if not lo <= info["duration"] <= hi:
-            problems.append(f"duration {info['duration']}s outside {lo}-{hi}s")
-        if info["rms"] is not None and info["rms"] < RMS_FLOOR:
-            problems.append(f"rms {info['rms']} below {RMS_FLOOR}")
-        if problems:
-            report.fail(f"{label}: {'; '.join(problems)}")
-            return result
+    except (wave.Error, EOFError, ValueError, RuntimeError) as exc:
+        report.fail(f"{label}: invalid WAV ({str(exc) or type(exc).__name__})")
+        return result
+    result.update(info)
+    problems = []
+    if not lo <= info["duration"] <= hi:
+        problems.append(f"duration {info['duration']:.8g}s outside {lo}-{hi}s")
+    if info["rms"] < RMS_FLOOR:
+        problems.append(f"rms {info['rms']:.8g} below {RMS_FLOOR}")
+    elif info["max_channel_std"] < CHANNEL_STD_FLOOR:
+        problems.append("constant or near-constant signal in every channel")
+    if problems:
+        report.fail(f"{label}: {'; '.join(problems)}")
+        return result
     result["ok"] = True
-    report.ok(f"{label}: {elapsed:6.1f}s  {result.get('duration')}s audio  rms {result.get('rms')}  "
+    report.ok(f"{label}: {elapsed:6.1f}s  {info['duration']:.3f}s audio  rms {info['rms']:.5f}  "
               f"vram peak {result['vram_peak_gb']} GiB")
     return result
 
@@ -371,11 +398,18 @@ def loaded_providers(compose: Compose) -> list[str] | None:
     would otherwise read as "nothing loaded"."""
     try:
         status, models = compose.api_json("GET", "/v1/models", timeout=30)
-    except (RuntimeError, subprocess.TimeoutExpired):
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return None
-    if status != 200 or models.get("upstreams_down"):
+    if status != 200 or not isinstance(models, dict) or models.get("upstreams_down", []) != []:
         return None
-    return sorted(p["id"] for p in models.get("providers", []) if p.get("loaded"))
+    providers = models.get("providers")
+    if not isinstance(providers, list):
+        return None
+    for p in providers:
+        if (not isinstance(p, dict) or not isinstance(p.get("id"), str) or not p["id"]
+                or not isinstance(p.get("loaded"), bool)):
+            return None
+    return sorted(p["id"] for p in providers if p["loaded"])
 
 
 def started_at(compose: Compose, services: list[str]) -> list[str]:
@@ -650,6 +684,16 @@ def output_dir(out: str | None) -> Path:
     return ROOT / "smoke-results" / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
+def save_results(out: Path, results: list[dict], idle: IdleCheck | None) -> None:
+    # A later failure or interruption must leave the last complete JSON readable.
+    payload: dict = {"results": results}
+    if idle is not None:
+        payload["idle_check"] = idle.result
+    pending = out / "results.json.tmp"
+    pending.write_text(json.dumps(payload, indent=2))
+    pending.replace(out / "results.json")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--split", action="store_true", help="use the split topology")
@@ -681,6 +725,9 @@ def main() -> int:
     report = Report(out)
     report.say(f"smoke run {out.name}: {' + '.join(files)}")
 
+    results: list[dict] = []
+    # A rejected configuration has no stack of its own to inspect.
+    save_results(out, results, None)
     vram = VramSampler(compose)
     idle = IdleCheck(compose, report, vram, services, a.dev) if a.idle_check else None
     if idle is not None:
@@ -701,37 +748,58 @@ def main() -> int:
 
     if not start_stack(compose, report, out, build=not a.no_build):
         return 1
-    if not wait_live(compose, report):
-        return finish(compose, report, out, [], idle)
 
-    if not a.dev:
-        vram.start()
-    results: list[dict] = []
+    def run_round(name: str, timeout: float) -> None:
+        nonlocal phase
+        for case in CASES:
+            phase = f"{name} {case[1]}"
+            results.append(run_case(compose, report, vram, out, case, name, timeout))
+            phase = "saving results.json"
+            save_results(out, results, idle)
+
+    phase = "initial readiness"
     try:
-        # Readiness first: every required model must at least be installable here.
-        if check_ready(compose, report, "before any load"):
+        live = wait_live(compose, report)
+        if live and not a.dev:
+            vram.start()
+        if live and check_ready(compose, report, "before any load"):
             if idle is not None:
+                phase = "idle baseline"
                 idle.take_baseline()
             report.say("== round 1: download + load + generate")
-            results += [run_case(compose, report, vram, out, c, "first", FIRST_TIMEOUT) for c in CASES]
+            run_round("first", FIRST_TIMEOUT)
             report.say("== round 2: generate with the model resident")
-            results += [run_case(compose, report, vram, out, c, "warm", LATER_TIMEOUT) for c in CASES]
+            run_round("warm", LATER_TIMEOUT)
             if not a.quick:
+                phase = "model restart"
                 report.say("== round 3: restart the model services, load from disk")
                 if restart_models(compose, report, services, "after the restart"):
-                    results += [run_case(compose, report, vram, out, c, "cold", LATER_TIMEOUT) for c in CASES]
+                    run_round("cold", LATER_TIMEOUT)
+            phase = "final readiness"
             check_ready(compose, report, "after every model has loaded", wait=0)
             if idle is not None:
+                phase = "idle unload"
                 idle.wait_for_unload()
+    except Exception as exc:
+        # The report is shared with reviewers. Exception text can include the
+        # full command or service stderr, so identify the failing step instead.
+        report.fail(f"{phase}: {type(exc).__name__}")
     finally:
         vram.stop.set()
     return finish(compose, report, out, results, idle)
 
 
 def finish(compose: Compose, report: Report, out: Path, results: list[dict], idle: IdleCheck | None) -> int:
-    status, models = compose.api_json("GET", "/v1/models", timeout=30)
-    loaded = sorted(p["id"] for p in models.get("providers", []) if p.get("loaded"))
-    report.say(f"loaded at the end: {', '.join(loaded) or 'none'}")
+    # Keep the idle observations even when the gateway has gone away.
+    try:
+        save_results(out, results, idle)
+    except OSError as exc:
+        report.fail(f"could not update results.json ({type(exc).__name__})")
+    loaded = loaded_providers(compose)
+    if loaded is None:
+        report.fail("final /v1/models inventory unavailable or incomplete")
+    else:
+        report.say(f"loaded at the end: {', '.join(loaded) or 'none'}")
 
     by = {(r["round"], r["provider"]): r for r in results}
     report.say("")
@@ -745,9 +813,7 @@ def finish(compose: Compose, report: Report, out: Path, results: list[dict], idl
         peaks = [r["vram_peak_gb"] for r in results if r["provider"] == provider and r.get("vram_peak_gb")]
         peak = max(peaks) if peaks else None
         report.say(f"{provider:22} {cell(first):>8} {cell(warm):>7} {cell(cold):>7} {cell(load):>8} {cell(peak):>9}")
-    payload: dict = {"results": results}
     if idle is not None:
-        payload["idle_check"] = idle.result
         r = idle.result
         report.say("")
         if r["vram_measured"]:
@@ -764,12 +830,18 @@ def finish(compose: Compose, report: Report, out: Path, results: list[dict], idl
         if idle.timeout:
             report.say(f"note  the stack keeps MODEL_IDLE_TIMEOUT={idle.timeout} until it is started without it: "
                        f"{' '.join(compose.base)} up -d")
-    (out / "results.json").write_text(json.dumps(payload, indent=2))
 
     if report.failed:
-        logs = compose.run("logs", "--no-color", "--timestamps", check=False)
-        (out / "compose-logs.txt").write_bytes(logs.stdout + logs.stderr)
-        report.say(f"\nFAILED. Logs saved to {out / 'compose-logs.txt'}")
+        # Diagnostic collection must not mask the run's original failure.
+        try:
+            logs = compose.run("logs", "--no-color", "--timestamps", check=False, timeout=30)
+            if logs.returncode:
+                report.say(f"\nFAILED. Compose logs unavailable (exit {logs.returncode}).")
+            else:
+                (out / "compose-logs.txt").write_bytes(logs.stdout + logs.stderr)
+                report.say(f"\nFAILED. Logs saved to {out / 'compose-logs.txt'}")
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            report.say(f"\nFAILED. Compose logs unavailable ({type(exc).__name__}).")
         return 1
     report.say(f"\nPASSED. Listen to the clips in {out} -- automated checks cannot judge quality.")
     return 0
