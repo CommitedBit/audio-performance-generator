@@ -14,9 +14,34 @@ const colors: Record<TrackType, string> = {
   music: '#10b981', // emerald-500
 };
 
+function clipLocation(clip: Clip): string {
+  const track = useProjectStore.getState().project.tracks.find(t => t.id === clip.trackId);
+  const where = `${track?.name ?? clip.trackId} at ${Number(clip.start.toFixed(3))}s`;
+  // The label can be an entire speech. Leave room for the recovery steps.
+  const label = Array.from(clip.label?.trim() ?? '');
+  if (!label.length) return where;
+  const title = label.length > 60 ? label.slice(0, 60).join('') + '…' : label.join('');
+  return `${where} “${title}”`;
+}
+
 // One engine, and so one AudioContext, for the page. Made per Timeline mount,
 // each visit to the editor opened another context and none was ever closed.
-const engine = new AudioEngine(loadClipAudio);
+const engine = new AudioEngine(async (clip, ...options) => {
+  try {
+    return await loadClipAudio(clip, ...options);
+  } catch (err) {
+    // Once the parallel loads reject, the player no longer knows which clip failed.
+    if (!(err instanceof Error) || err.name === 'AbortError') throw err;
+    const where = clipLocation(clip);
+    if (err instanceof ApiError) {
+      const reason = err.status === 404
+        ? 'Audio missing on the server. Restore the audio file and press Play again.'
+        : err.message;
+      throw new ApiError(err.status, `${where} — ${reason}`);
+    }
+    throw new Error(`${where} — ${err.message}`, { cause: err });
+  }
+});
 
 export default function Timeline() {
   const project = useProjectStore(s => s.project);
@@ -100,7 +125,7 @@ export default function Timeline() {
           {clips.length} clip{clips.length === 1 ? '' : 's'}
         </span>
       </div>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert" style={{ overflowWrap: 'anywhere' }}>{error}</p>}
       <div className="timeline">
         {project.tracks.map(track => (
           <div key={track.id} className="track">
