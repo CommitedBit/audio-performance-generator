@@ -13,6 +13,8 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   to the waiting speech request instead of interrupting that request.
 - Reject generated WAVs with a different constant level in each channel.
   A stereo clip can still carry sound on just one side.
+- Cancel interrupted timeline moves and trims without changing the clip.
+  A second pointer can no longer finish another pointer’s edit.
 
 ## [0.3.2] - 2026-11-07
 

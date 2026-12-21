@@ -122,19 +122,16 @@ async function click(host: HTMLElement, text: string) {
   });
 }
 
-/**
- * Drag `handle` sideways by `dx` pixels, stopping short of letting go.
- * React listens for pointerdown; the drag itself is followed on document.
- */
-async function dragBy(handle: Element, dx: number) {
-  await act(async () => {
-    handle.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 500 }));
-    document.dispatchEvent(new MouseEvent('pointermove', { clientX: 500 + dx }));
+function pointer(type: string, clientX: number, pointerId = 1, target: EventTarget = document) {
+  act(() => {
+    target.dispatchEvent(new PointerEvent(type, { bubbles: true, clientX, pointerId, isPrimary: true }));
   });
 }
 
-async function letGo() {
-  await act(async () => document.dispatchEvent(new MouseEvent('pointerup')));
+/** Drag sideways from x=500, stopping short of letting go. */
+function dragBy(handle: Element, dx: number) {
+  pointer('pointerdown', 500, 1, handle);
+  pointer('pointermove', 500 + dx);
 }
 
 beforeEach(() => {
@@ -253,7 +250,139 @@ describe('Timeline playback', () => {
   });
 });
 
-describe('Timeline trim handles', () => {
+describe('Timeline gestures', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const frame = () => act(() => { vi.advanceTimersToNextFrame(); });
+  const bounds = (el: HTMLElement) => [el.style.left, el.style.width];
+
+  it.each([
+    ['.clip', 100, '300px', '400px'],
+    ['.left-handle', 100, '300px', '300px'],
+    ['.right-handle', -100, '200px', '300px'],
+  ] as const)('restores %s on pointercancel and ignores later releases', async (selector, dx, left, width) => {
+    withClips(clip());
+    const { host } = await renderTimeline();
+    const el = host.querySelector<HTMLElement>('.clip')!;
+    dragBy(host.querySelector(selector)!, dx);
+    frame();
+    expect(bounds(el)).toEqual([left, width]);
+    pointer('pointercancel', 500 + dx);
+    expect(bounds(el)).toEqual(['200px', '400px']);
+
+    // The browser can reuse a cancelled pointer's id for the next gesture.
+    for (const id of [2, 1]) {
+      pointer('pointermove', 350, id);
+      pointer('pointerup', 350, id);
+    }
+    frame();
+    expect(bounds(el)).toEqual(['200px', '400px']);
+    expect(storedClip()).toEqual(clip());
+  });
+
+  it('a pending preview cannot redraw a move after cancellation', async () => {
+    withClips(clip());
+    const { host } = await renderTimeline();
+    const el = host.querySelector<HTMLElement>('.clip')!;
+    dragBy(el, 100);
+    pointer('pointercancel', 600);
+    frame();
+    expect(bounds(el)).toEqual(['200px', '400px']);
+    expect(storedClip()).toEqual(clip());
+  });
+
+  it('only the initiating pointer can preview and commit a move', async () => {
+    const second = clip({ id: 'c2', start: 8 });
+    withClips(clip(), second);
+    const { host } = await renderTimeline();
+    const [el, other] = host.querySelectorAll<HTMLElement>('.clip');
+    dragBy(el, 100);
+    pointer('pointerdown', 500, 2, other.querySelector('.left-handle')!);
+    pointer('pointermove', 700, 2);
+    frame();
+    expect(bounds(el)).toEqual(['300px', '400px']);
+    expect(bounds(other)).toEqual(['800px', '400px']);
+    pointer('pointerup', 700, 2);
+    pointer('pointercancel', 700, 3);
+    expect(storedClip()).toEqual(clip());
+
+    pointer('pointermove', 650);
+    pointer('pointerup', 650);
+    frame();
+    expect(bounds(el)).toEqual(['350px', '400px']);
+    expect(useProjectStore.getState().project.clips).toEqual([clip({ start: 3.5 }), second]);
+  });
+
+  it('a new press with a reused pointer id abandons a missed release', async () => {
+    withClips(clip());
+    const { host } = await renderTimeline();
+    dragBy(host.querySelector('.left-handle')!, 100);
+    // Simulate the previous mouse-up happening outside the window.
+    pointer('pointerdown', 800, 1, document.body);
+    pointer('pointerup', 800);
+    expect(storedClip()).toEqual(clip());
+  });
+
+  it('commits the release position even if the final move was coalesced', async () => {
+    withClips(clip());
+    const { host } = await renderTimeline();
+    dragBy(host.querySelector('.clip')!, 100);
+    pointer('pointerup', 625);
+    expect(storedClip().start).toBe(3.25);
+  });
+
+  it.each(['blur', 'pagehide'])('window %s abandons a trim', async event => {
+    withClips(clip());
+    const { host } = await renderTimeline();
+    const el = host.querySelector<HTMLElement>('.clip')!;
+    dragBy(el.querySelector('.left-handle')!, 100);
+    frame();
+    act(() => { window.dispatchEvent(new Event(event)); });
+    pointer('pointerup', 600);
+    frame();
+    expect(bounds(el)).toEqual(['200px', '400px']);
+    expect(storedClip()).toEqual(clip());
+  });
+
+  it('losing pointer capture cancels without blocking the next edit', async () => {
+    withClips(clip());
+    const { host } = await renderTimeline();
+    const el = host.querySelector<HTMLElement>('.clip')!;
+    dragBy(el, 100);
+    pointer('lostpointercapture', 600, 1, el);
+    pointer('pointerup', 600);
+    expect(storedClip()).toEqual(clip());
+
+    dragBy(el, -500);
+    pointer('pointerup', 0);
+    expect(storedClip().start).toBe(0);
+  });
+
+  it('a pending gesture cannot overwrite a replacement clip with the same id', async () => {
+    withClips(clip());
+    const { host } = await renderTimeline();
+    dragBy(host.querySelector('.left-handle')!, 100);
+    const replacement = clip({ start: 8 });
+    act(() => withClips(replacement));
+    pointer('pointerup', 600);
+    expect(storedClip()).toBe(replacement);
+  });
+
+  it('leaving the editor abandons the drag before the next pointerup', async () => {
+    withClips(clip());
+    const { host, root } = await renderTimeline();
+    dragBy(host.querySelector('.clip')!, 100);
+    act(() => root.unmount());
+    pointer('pointerup', 600);
+    frame();
+    expect(storedClip()).toEqual(clip());
+  });
+
   // 100 px is 1 s. The left edge used to stay put while offset moved, so the
   // clip's audio slid 1 s earlier in time instead of losing its first second.
   it('a left trim moves the start with the offset', async () => {
@@ -261,11 +390,12 @@ describe('Timeline trim handles', () => {
     const { host } = await renderTimeline();
     const el = host.querySelector<HTMLElement>('.clip')!;
 
-    await dragBy(host.querySelector('.left-handle')!, 100);
+    dragBy(host.querySelector('.left-handle')!, 100);
+    frame();
     // The edge follows the pointer during the drag, not just once it lands.
     expect([el.style.left, el.style.width]).toEqual(['300px', '300px']);
 
-    await letGo();
+    pointer('pointerup', 600);
     expect(storedClip()).toMatchObject({ start: 3, offset: 1, duration: 3 });
   });
 
@@ -274,8 +404,8 @@ describe('Timeline trim handles', () => {
     withClips(clip({ start: 0, offset: 0, duration: 2, sourceDuration: 5 }));
     const { host } = await renderTimeline();
 
-    await dragBy(host.querySelector('.right-handle')!, 1000);
-    await letGo();
+    dragBy(host.querySelector('.right-handle')!, 1000);
+    pointer('pointerup', 1500);
 
     expect(storedClip()).toMatchObject({ start: 0, offset: 0, duration: 5 });
   });
