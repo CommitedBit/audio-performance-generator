@@ -3,7 +3,9 @@ import { requestSession } from './accounts';
 import { resetAccountScope } from './accountScope';
 import { loadClipAudio } from '../hooks/useIndexedAudio';
 import store from '../store/useProjectStore';
-import { createProject, listProjects, openProject, renameProject, saveProject, downloadedIds } from './library';
+import {
+  copyProject, CopyUnconfirmed, createProject, listProjects, openProject, renameProject, saveProject, downloadedIds,
+} from './library';
 
 const actor = { id: 'owner', name: 'Rae', kind: 'full', admin: false };
 const row = { id: 'harbor-A', role: 'owner', title: 'Harbor', updatedAt: 12000, revision: 1 } as const;
@@ -516,3 +518,94 @@ it('discards recording bytes if the account changes or Stop arrives during valid
     }
   }
 });
+
+const writer = { ...row, role: 'editor', canCopy: true } as const;
+function copyReply(init?: RequestInit, fault = '') {
+  const { id, title } = JSON.parse(String(init?.body));
+  const project = { ...doc.project, id: fault === 'id' ? row.id : id, name: fault === 'title' ? row.title : title };
+  if (fault === 'content') project.clips = [{ ...doc.project.clips[0], audioId: 'other' }];
+  return Response.json({ ...doc, project }, {
+    status: fault === 'status' ? 200 : 201,
+    headers: { ETag: tag(fault === 'tag' ? 2 : 1), 'X-Story-Role': fault === 'role' ? 'editor' : 'owner',
+      'X-Story-Updated-At': fault === 'date' ? '9e99' : fault === 'range' ? '8640000000000001' : '12345' },
+  });
+}
+
+it.each([row, writer])('copies the exact saved timeline privately as $role without changing Editor', async item => {
+  const before = store.getState();
+  send.mockResolvedValueOnce(response(doc, item.role)).mockImplementationOnce(async (_, init) => copyReply(init));
+  const result = await copyProject(item, '   Jetty   ', signal());
+  expect(result).toEqual({ id: expect.stringMatching(/^[\da-f-]{36}$/), title: 'Jetty', role: 'owner',
+    updatedAt: 12345, revision: 1 });
+  expect(send.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+    ['/api/v1/projects/harbor-A', 'GET'], ['/api/v1/projects/harbor-A/copy', 'POST'],
+  ]);
+  const init = send.mock.calls[1][1];
+  expect(JSON.parse(String(init?.body))).toEqual({ id: result.id, title: result.title });
+  expect(new Headers(init?.headers).get('If-Match')).toBe(tag(1));
+  expect(new Headers(init?.headers).get('X-Story-Account')).toBe(actor.id);
+  expect(store.getState()).toBe(before);
+});
+
+it('rejects a malformed copy grant and cannot promote a guest or a reader', async () => {
+  send.mockResolvedValueOnce(Response.json({ projects: [writer] }))
+    .mockResolvedValueOnce(Response.json({ projects: [{ ...writer, canCopy: 'yes' }] }));
+  expect(await listProjects(signal())).toEqual([writer]);
+  await expect(listProjects(signal())).rejects.toThrow();
+  send.mockClear();
+  await expect(copyProject({ ...writer, canCopy: false }, 'J', signal())).rejects.toThrow();
+  await expect(copyProject({ ...writer, role: 'viewer' }, 'J', signal())).rejects.toThrow();
+  await expect(copyProject(row, ' ', signal())).rejects.toThrow();
+  expect(send).not.toHaveBeenCalled();
+  send.mockResolvedValueOnce(Response.json({ ...actor, kind: 'guest' }));
+  await requestSession('GET');
+  await expect(copyProject(writer, 'J', signal())).rejects.toThrow();
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it.each(['role', 'revision', 'name', 'session', 'edits', 'save', 'etag'])(
+  'blocks the copy before POST if the source changed during review (%s)', async fault => {
+    // The library alone must detect a revision bump, even if the Editor
+    // has no open document whose tag could catch the change.
+    if (fault !== 'revision') {
+      send.mockResolvedValueOnce(response());
+      await openProject(row, signal());
+    }
+    send.mockClear().mockImplementationOnce(async () => {
+      if (fault === 'session') resetAccountScope();
+      if (fault === 'edits') store.setState({ project: { ...store.getState().project, clips: [] } });
+      if (fault === 'save') store.setState({ saving: true });
+      const fresh = response(fault === 'name' ? { ...doc, project: { ...doc.project, name: 'New' } } : doc,
+        fault === 'role' ? 'editor' : 'owner', fault === 'revision' ? 2 : 1);
+      if (fault === 'etag') fresh.headers.set('ETag', tag(1).replaceAll('a', 'b'));
+      return fresh;
+    });
+    await expect(copyProject(row, 'Jetty', signal())).rejects.toThrow();
+    expect(send).toHaveBeenCalledTimes(1);
+  },
+);
+
+it.each(['status', 'role', 'tag', 'date', 'range', 'id', 'title', 'content', 'network', 'session', 'unavailable'])(
+  'reports an unconfirmed copy without retrying an uncertain write (%s)', async fault => {
+    send.mockResolvedValueOnce(response()).mockImplementationOnce(async (_, init) => {
+      if (fault === 'network') throw new Error('lost response');
+      if (fault === 'unavailable') return new Response('', { status: 503 });
+      const reply = copyReply(init, fault);
+      if (fault === 'session') vi.spyOn(reply, 'json').mockImplementation(async () => {
+        resetAccountScope();
+        return copyReply(init).json();
+      });
+      return reply;
+    });
+    await expect(copyProject(row, 'Jetty', signal())).rejects.toBeInstanceOf(CopyUnconfirmed);
+    expect(send).toHaveBeenCalledTimes(2);
+  },
+);
+
+it.each([[400, /recordings/], [403, /access/], [412, /changed/]] as const)(
+  'reports a rejected copy (%i) without offering a retry', async (status, message) => {
+    send.mockResolvedValueOnce(response()).mockResolvedValueOnce(new Response('private', { status }));
+    await expect(copyProject(row, 'Jetty', signal())).rejects.toThrow(message);
+    expect(send).toHaveBeenCalledTimes(2);
+  },
+);

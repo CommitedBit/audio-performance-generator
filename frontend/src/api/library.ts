@@ -1,12 +1,13 @@
 import { createStore, get } from 'idb-keyval';
 import { accountRequest, currentSession, type Project } from './accounts';
 import { accountSignal, pausePlayback } from './accountScope';
+import { newId } from '../lib/id';
 import { RecordingError } from '../engine/ClipAudioError';
 import store from '../store/useProjectStore';
 import { draftEditNumber, hasPendingDrafts } from '../store/useDrafts';
 import type { Project as Timeline, Track, Clip } from '../types/timeline';
 
-export type LibraryProject = Project & { updatedAt: number | null; revision: number | null };
+export type LibraryProject = Project & { updatedAt: number | null; revision: number | null; canCopy?: boolean };
 type RecordValue = Record<string, unknown>;
 
 function record(value: unknown): value is RecordValue {
@@ -27,7 +28,7 @@ function project(value: unknown): value is Project {
 }
 
 function row(value: unknown): value is LibraryProject {
-  if (!record(value)) return false;
+  if (!record(value) || (value.canCopy !== undefined && typeof value.canCopy !== 'boolean')) return false;
   const { revision, updatedAt } = value;
   if (!project(value)) return false;
   if (value.role === 'listener') return revision === null && updatedAt === null;
@@ -105,11 +106,11 @@ export async function verifiedDownloads(accountId: string) {
   }
 }
 
-function version(response: Response) {
+function version(response: Response, status = 200) {
   const role = response.headers.get('X-Story-Role');
   const etag = response.headers.get('ETag');
   const match = etag && /^"(0|[1-9]\d*)-[a-f0-9]{64}"$/.exec(etag);
-  if (response.status !== 200 || !match || !Number.isSafeInteger(Number(match[1])) ||
+  if (response.status !== status || !match || !Number.isSafeInteger(Number(match[1])) ||
     (role !== 'owner' && role !== 'editor' && role !== 'viewer')) invalid();
   return { role, etag, revision: Number(match[1]) } as const;
 }
@@ -227,6 +228,61 @@ function documentFor(project: Timeline) {
     gain, fadeIn, fadeOut }) => ({ id, trackId, audioId, label, start, offset, duration, sourceDuration,
     gain, fadeIn, fadeOut }));
   return { schemaVersion: 1, project: { id: project.id, name: project.name, tracks, clips } };
+}
+
+export class CopyUnconfirmed extends Error {
+  constructor() {
+    super('Copy unconfirmed. Refresh projects and check Owned before trying again.');
+  }
+}
+
+function checkCopySource(item: LibraryProject, etag?: string) {
+  const actor = account();
+  if (actor.kind !== 'full' || !row(item) ||
+    (item.role !== 'owner' && !(item.role === 'editor' && item.canCopy === true))) {
+    throw new Error('Check your access to this project.');
+  }
+  const { project, server, saving, saveError } = store.getState();
+  if (server?.id !== item.id) return;
+  if (actor.id !== server.accountId || server.role !== item.role || (etag && server.etag !== etag)) changed();
+  if (saving || saveError || server.clean !== project) throw new Error('Save the timeline in Editor before copying.');
+}
+
+export async function copyProject(item: LibraryProject, name: string, signal: AbortSignal): Promise<LibraryProject> {
+  if (!title(name.trim())) throw new Error('Enter a title of up to 160 characters.');
+  checkCopySource(item);
+  const path = `projects/${item.id}` as const;
+  const { data, response, actor, scope } = await request(path, 'GET', signal);
+  const original = timeline(data, item.id);
+  const source = version(response);
+  if (source.role !== item.role || source.revision !== item.revision || original.name !== item.title) changed();
+  // An edit, save or account change during GET can invalidate the selection.
+  scope.throwIfAborted();
+  signal.throwIfAborted();
+  checkCopySource(item, source.etag);
+  const target = { id: newId(), title: name.trim() };
+  const reply = await accountRequest(`${path}/copy`, 'POST', JSON.stringify(target), signal, actor.id,
+    { ifMatch: source.etag }).catch(() => { throw new CopyUnconfirmed(); });
+  if (reply.status === 401 || reply.status === 403) throw new Error('Check your access to this project.');
+  if (reply.status === 409 || reply.status === 412) changed();
+  if (reply.status === 400) throw new Error('Could not copy this story. Check the title and source recordings.');
+
+  // A lost or incomplete creation receipt can still mean the copy committed.
+  // Let the writer check Owned before issuing a fresh destination ID.
+  try {
+    const created = version(reply, 201);
+    const time = reply.headers.get('X-Story-Updated-At');
+    if (created.role !== 'owner' || created.revision !== 1 || !time || !/^(0|[1-9]\d*)$/.test(time) ||
+      Number(time) > 8640000000000000) invalid();
+    const copy = timeline(await reply.json(), target.id);
+    const expected = documentFor({ ...original, id: target.id, name: target.title });
+    if (JSON.stringify(documentFor(copy)) !== JSON.stringify(expected)) invalid();
+    scope.throwIfAborted();
+    signal.throwIfAborted();
+    return { ...target, role: 'owner', updatedAt: Number(time), revision: 1 };
+  } catch {
+    throw new CopyUnconfirmed();
+  }
 }
 
 type Retry = { sent: Timeline; onSubmit?: (sent: Timeline) => void };

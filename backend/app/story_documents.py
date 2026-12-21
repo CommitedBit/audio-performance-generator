@@ -6,7 +6,7 @@ import re
 import sqlite3
 import time
 
-from . import catalog, records, roles, story_audio, story_format
+from . import catalog, grants, records, roles, story_audio, story_format
 
 _DEFAULTS = {"track-voice": "Voice", "track-sfx": "SFX", "track-music": "Music"}
 
@@ -182,6 +182,40 @@ def open_story(db: sqlite3.Connection, actor: str, project: str) -> tuple[bytes,
     return _snapshot(*_current(db, project))
 
 
+def _create_project(db: sqlite3.Connection, actor: str, data: dict) -> str:
+    try:
+        return records.create_project(db, actor, data["name"], project_id=data["id"])
+    except sqlite3.IntegrityError as exc:
+        raise roles.ConflictError("Project already exists") from exc
+
+
+def copy_project(
+    db: sqlite3.Connection, actor: str, project: str, fields: dict, match: list[str],
+) -> tuple[bytes, str]:
+    """Create a private first revision from the exact committed source the caller opened."""
+    if db.execute("PRAGMA user_version").fetchone()[0] < 11:
+        raise catalog.CatalogError("Upgrade recording verification before copying")
+    grants.require(db, actor, project, "copy")
+    if not isinstance(fields, dict) or fields.keys() != {"id", "title"} or not records.valid_project_id(fields["id"]):
+        raise ValueError("Invalid copy request")
+    name = title(fields["title"])
+    document, revision = _current(db, project)
+    if match != [_snapshot(document, revision)[1]]:
+        raise StaleRevision
+
+    data = document["project"]
+    data.update(id=fields["id"], name=name)
+    raw, tag = _snapshot(document, 1)
+    target = _create_project(db, actor, data)
+    # A placed take may belong to somebody else. Check the source's current
+    # links and protected bytes before attaching it independently to the copy.
+    media = story_audio.resolve(db, actor, project, data["clips"], attach=True)
+    db.executemany("INSERT INTO project_audio (project_id, media_id) VALUES (?,?)",
+                   ((target, media_id) for media_id in media))
+    db.execute("INSERT INTO story_documents (project_id, revision, body) VALUES (?,1,?)", (target, raw))
+    return raw, tag
+
+
 def save(
     db: sqlite3.Connection, actor: str, document: dict, project: str | None, expected: str | None,
 ) -> tuple[bytes, str]:
@@ -189,10 +223,7 @@ def save(
     story_format.validate(document)
     data = document["project"]
     if project is None:
-        try:
-            project = records.create_project(db, actor, data["name"], project_id=data["id"])
-        except sqlite3.IntegrityError as exc:
-            raise roles.ConflictError("Project already exists") from exc
+        project = _create_project(db, actor, data)
         revision = 0
         changed = False  # Creation already recorded the time.
     else:

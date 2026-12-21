@@ -20,6 +20,7 @@
 .projects [role='status']:not(:empty) { margin-bottom: 12px; }
 .projects form { align-items: flex-end; gap: 12px; }
 .projects form strong { flex-basis: 100%; }
+.projects .copy-terms { flex-basis: 100%; margin: 0; }
 .projects form label { display: grid; flex: 1 1 16rem; min-width: 0; }
 .projects input, .projects select { min-width: 0; width: 100%; }
 .projects-library { padding: 0; }
@@ -50,5 +51,5 @@
   .projects-filter { grid-template-columns: minmax(0, 1fr); padding: 14px; }
   .projects li { padding: 14px; gap: 12px; }
   .projects li .projects-actions { width: 100%; }
-  .projects li button { flex: 1; }
+  .projects li button { flex: 1 auto; min-height: 44px; padding-inline: 8px; }
 }

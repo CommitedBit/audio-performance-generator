@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners and individually authorized full-account Editors can make a
+  private project copy. It keeps the saved timeline and full recordings
+  after access to the original ends. Sharing and drafts stay behind.
 - Owners and Editors can resume private dialogue, music and sound effect
   drafts on another device. Concurrent edits keep both versions. Retry
   preserves newer typing and reopening a draft starts no generation.
