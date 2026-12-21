@@ -17,6 +17,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   A second pointer can no longer finish another pointer’s edit.
 - Stop cancels outstanding playback requests. Play can retry a stalled
   clip immediately, and a late load cannot restart or replace the audio.
+- Smoke runs keep completed cases when a later step fails. An unavailable
+  final model inventory fails the run, and log collection errors leave the
+  original failure visible.
 
 ## [0.3.2] - 2026-11-07
 
