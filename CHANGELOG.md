@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Saved projects on catalog 16 commit each move, trim, gain or fade once.
+  Retry can recover a lost confirmation across a server restart without
+  applying the change twice. A trim at the minimum length no longer
+  creates a spurious shorter edit through rounding.
 - The saved project editor tracks moves, trims, gain and fades separately
   while a save is pending. Retrying a save preserves each edit's identity.
   Concurrent changes still require review.

@@ -4,6 +4,7 @@ import { accountSignal, pausePlayback } from './accountScope';
 import { newId } from '../lib/id';
 import { RecordingError } from '../engine/ClipAudioError';
 import store, { timelineLocked, type Placement } from '../store/useProjectStore';
+import { applyEdit } from '../store/timelineEdits';
 import type { Take } from './privateTakes';
 import { draftEditNumber, hasPendingDrafts } from '../store/useDrafts';
 import type { Project as Timeline, Track, Clip } from '../types/timeline';
@@ -53,13 +54,13 @@ function changed(): never {
 
 async function request(
   path: Parameters<typeof accountRequest>[0], method: 'GET' | 'POST' | 'PUT',
-  signal: AbortSignal, body?: unknown, ifMatch?: string,
+  signal: AbortSignal, body?: unknown, ifMatch?: string, projectId?: string,
 ) {
   const actor = account();
   const scope = accountSignal();
   signal.throwIfAborted();
   const response = await accountRequest(path, method, body ? JSON.stringify(body) : undefined,
-    signal, actor.id, { ifMatch }).catch(() => { throw new Error('Could not reach Projects. Try again.'); });
+    signal, actor.id, { ifMatch, projectId }).catch(() => { throw new Error('Could not reach Projects. Try again.'); });
   if (response.status === 409 || response.status === 412) changed();
   if (response.status === 401 || response.status === 403) throw new Error('Check your access to this project.');
   if (!response.ok && method === 'PUT') throw new Error('Save unconfirmed. Use Retry save to check the server and try again.');
@@ -172,7 +173,8 @@ export async function openProject(item: LibraryProject, signal: AbortSignal): Pr
   if ((previous.saving || hasLocalEdits()) && !window.confirm(warning)) return false;
   const { data, response, actor, scope } = await request(`projects/${item.id}`, 'GET', signal);
   const project = timeline(data, item.id);
-  const server = { accountId: actor.id, id: item.id, clean: project, ...version(response) };
+  const server = { accountId: actor.id, id: item.id, clean: project, ...version(response),
+    editReceipts: response.headers.get('X-Story-Edits') === '1' };
   scope.throwIfAborted();
   signal.throwIfAborted();
   // A confirmed switch can outlast the outgoing save. A new local edit or
@@ -319,6 +321,31 @@ export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<v
     });
   };
   const path = `projects/${server.id}` as const;
+  const edit = pendingEdits[0];
+  if (server.editReceipts && edit) {
+    // Send the oldest intent even on Retry. A lost reply must never turn
+    // into a new ID, a blind snapshot overwrite or a later edit's ACK.
+    const clip = server.clean.clips.find(c => c.id === edit.clipId);
+    if (!clip || edit.projectId !== server.id) changed();
+    const clips = server.clean.clips.map(c => c === clip ? applyEdit(c, edit) : c);
+    const expected = { ...server.clean, clips };
+    const { data, response } = await request(`${path}/edits`, 'POST', signal, edit, server.etag, server.id);
+    if (!active()) return;
+    const next = version(response);
+    if (next.role !== server.role || next.revision !== server.revision + 1) changed();
+    if (response.headers.get('X-Story-Edit-Id') !== edit.editId ||
+      response.headers.get('X-Story-Edit-Revision') !== String(next.revision) ||
+      JSON.stringify(documentFor(timeline(data, project.id))) !== JSON.stringify(documentFor(expected))) invalid();
+    // Even a move away and back has two distinct receipts. Equality with
+    // the final snapshot alone cannot retire a later, unsent gesture.
+    const state = store.getState();
+    if (state.pendingEdits[0] !== edit) changed();
+    const rest = state.pendingEdits.slice(1);
+    const clean = !rest.length && JSON.stringify(documentFor(state.project)) === JSON.stringify(documentFor(expected))
+      ? state.project : expected;
+    store.setState({ server: { ...server, ...next, clean }, pendingEdits: rest });
+    return;
+  }
   if (retry) {
     // A lost reply may hide a successful write. Only an explicit retry
     // checks for that snapshot, never a newer edit that happens to be local.

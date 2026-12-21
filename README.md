@@ -520,6 +520,16 @@ generic failures. Reapply fifteen to recover the reasons. Stop writers
 and take a matching backup before either change. For older binaries,
 restore the matching pre-upgrade backup separately.
 
+Version sixteen records one receipt per committed timeline edit. Stop
+writers, back up the catalog and media together, run `catalog.migrate(path)`
+and update the gateway, workers and editor together. Reopen the project
+after upgrading. With this code, `catalog.migrate(path, target=15)` parks
+receipts and disables the individual edit endpoint. Newly opened projects
+then use whole-document saves. Reapply sixteen to recover the receipts.
+Finish pending saves before either change. For older executables, restore
+the matching pre-upgrade backup separately. Parked tables are still part
+of the new schema.
+
 Downgrading to eight parks the history. The current gateway can still
 open documents but refuses full saves and track renames on saved stories
 until version nine is active again. Downgrading to seven also parks
@@ -727,11 +737,14 @@ else changed the story, the editor keeps your edits in this tab and
 stops saving. Review your changes before reopening the story. Confirming
 a reopen discards unsaved edits. A save already sent may still finish.
 
-The tab tracks each change until the server confirms the save that
-included it. For example, moving a clip and shortening its end count as
-two edits, even when they go into the same save. These records live only
-in the open editor. They do not provide offline recovery or merge changes
-from another editor.
+With catalog 16, moving a clip and shortening its end produce two
+separate revisions. Changes wait in order in the open tab. If the server
+restarts after saving a change but before replying, **Retry save** uses
+the same edit ID. The server confirms the earlier save without applying
+it again. Changes that have not reached the server still need the open
+tab. If another edit has already changed the story, review your local
+work before reopening. Automatic merging and offline recovery are
+still in development.
 
 **If a recording needs repair**, keep the project open. Play checks every
 source before starting the story. The alert identifies a track, time and

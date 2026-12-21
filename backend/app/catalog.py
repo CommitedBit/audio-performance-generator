@@ -176,9 +176,21 @@ _INTERRUPTIONS = {
     "generation_interruptions": """job_id TEXT PRIMARY KEY NOT NULL
         REFERENCES "{generation}generation_jobs"(id) ON DELETE CASCADE""",
 }
+# Removing a member or expiring an old snapshot must not let a delayed
+# retry apply an already committed edit a second time.
+_TIMELINE_EDITS = {
+    "timeline_edits": """project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id),
+        actor_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        edit_id TEXT NOT NULL,
+        intent BLOB NOT NULL CHECK (typeof(intent) = 'blob' AND length(intent) BETWEEN 1 AND 1048576),
+        parent_etag TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision > 0),
+        PRIMARY KEY (project_id, actor_id, edit_id),
+        UNIQUE (project_id, revision)""",
+}
 _GROUPS = (
     _TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY, _ACTIVITY, _RECORDINGS,
-    _DRAFTS, _GENERATION, _PLACEMENTS, _INTERRUPTIONS,
+    _DRAFTS, _GENERATION, _PLACEMENTS, _INTERRUPTIONS, _TIMELINE_EDITS,
 )
 
 

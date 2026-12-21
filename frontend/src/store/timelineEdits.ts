@@ -1,4 +1,5 @@
 import { newId } from '../lib/id';
+import { MIN_CLIP_SECONDS } from '../lib/trim';
 import type { Clip } from '../types/timeline';
 
 type Kind = 'move' | 'trimStart' | 'trimEnd' | 'gain' | 'fadeIn' | 'fadeOut';
@@ -12,6 +13,20 @@ export type TimelineEdit = Readonly<{
   before: number;
   after: number;
 }>;
+
+/** The stored offset survives a round trip. The original pointer delta
+ * can differ by a rounding bit, which would poison the next before value. */
+export function applyEdit(clip: Clip, edit: TimelineEdit): Clip {
+  const { kind, after } = edit;
+  if (kind === 'trimStart') {
+    const delta = after - clip.offset;
+    const minimum = Math.min(MIN_CLIP_SECONDS, clip.duration);
+    return { ...clip, offset: after, start: Math.max(0, clip.start + delta),
+      duration: Math.max(minimum, clip.duration - delta) };
+  }
+  const field = kind === 'move' ? 'start' : kind === 'trimEnd' ? 'duration' : kind;
+  return { ...clip, [field]: after };
+}
 
 /** Capture values after clamping, before the save can start. Keep local
  * audio keys, prompt text and the rest of the clip out of the record. */

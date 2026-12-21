@@ -33,6 +33,7 @@ ACCEPT = INVITE + "/accept"
 _STORY = PROJECTS + "/{project_id}"
 _DRAFTS = _STORY + "/drafts/{kind}"
 _PLACE = _STORY + "/takes/{audio_id}/place"
+_EDITS = _STORY + "/edits"
 
 
 def handles(path: str) -> bool:
@@ -110,7 +111,7 @@ def _command(
             return JSONResponse(result, headers=NO_STORE)
         # The optional account header is only a stale-tab guard. The cookie
         # identifies the actor even when a client also has the service key.
-        if not identity or ((expected or route == _PLACE) and expected != [identity["id"]]):
+        if not identity or ((expected or route in (_PLACE, _EDITS)) and expected != [identity["id"]]):
             return error(401, "Sign in required")
         actor = identity["id"]
         if route == "copy":
@@ -134,10 +135,22 @@ def _command(
             tag = story_documents.rename_title(db, actor, project_id, fields, match=match)
             row, = _library(db, actor, project_id)
             return JSONResponse(row, headers={**NO_STORE, "ETag": tag, "X-Story-Role": row["role"]})
-        if route in (_STORY, _PLACE) or (route == PROJECTS and fields is not None and fields.keys() != {"title"}):
+        if route in (_STORY, _PLACE, _EDITS) or (
+            route == PROJECTS and fields is not None and fields.keys() != {"title"}
+        ):
             if version < 8:
                 raise catalog.CatalogError("Story storage unavailable")
-            if route == _PLACE:
+            headers = {**NO_STORE}
+            if version >= 16:
+                headers["X-Story-Edits"] = "1"
+            if route == _EDITS:
+                if version < 16:
+                    raise catalog.CatalogError("Edit receipts unavailable")
+                if not match:
+                    return error(428, "Open the project before editing.")
+                raw, tag, committed = story_documents.commit_edit(db, actor, project_id, fields, match)
+                headers.update({"X-Story-Edit-Id": fields["editId"], "X-Story-Edit-Revision": str(committed)})
+            elif route == _PLACE:
                 if fields != {}:
                     raise ValueError
                 if not match:
@@ -153,7 +166,7 @@ def _command(
                 )
             role = roles.require(db, actor, project_id, "readTimeline") if project_id is not None else "owner"
             return Response(raw, status_code=201 if project_id is None else 200, media_type="application/json",
-                            headers={**NO_STORE, "ETag": tag, "X-Story-Role": role})
+                            headers={**headers, "ETag": tag, "X-Story-Role": role})
         if route in ("permissions", VOICE_PERMISSIONS):
             if version < 5:
                 raise catalog.CatalogError("Individual permissions unavailable")
@@ -247,6 +260,15 @@ def preview_take(request: Request, project_id: str, audio_id: str) -> Response:
     return _takes(request, project_id, audio_id)
 
 
+@router.post(_EDITS)
+async def project_edit(request: Request, project_id: str) -> Response:
+    if request.headers.getlist("x-story-project") != [project_id]:
+        return error(403, "Action unavailable")
+    if request.query_params:
+        return error(400, "Invalid request")
+    return await _serve(request, _EDITS, project_id)
+
+
 @router.post(_PLACE)
 async def place_take(request: Request, project_id: str, audio_id: str) -> Response:
     if request.headers.getlist("x-story-project") != [project_id]:
@@ -317,7 +339,7 @@ async def _serve(request: Request, route: str, project_id: str | None, resource:
     try:
         fields = None
         if request.method in ("POST", "PUT"):
-            reader = _document_body if route in (PROJECTS, _STORY, _DRAFTS) else json_fields
+            reader = _document_body if route in (PROJECTS, _STORY, _DRAFTS, _EDITS) else json_fields
             fields = await reader(request)
             if isinstance(fields, Response):
                 return fields

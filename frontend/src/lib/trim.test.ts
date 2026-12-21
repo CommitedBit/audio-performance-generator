@@ -74,3 +74,14 @@ it('does not stretch a clip already shorter than the minimum', () => {
   expect(trimClip(blip, 'left', 0.5)).toEqual({ start: 1, offset: 0, duration: 0.0625 });
   expect(trimClip(blip, 'right', -0.5)).toEqual({ start: 1, offset: 0, duration: 0.0625 });
 });
+
+it('does not invent a shorter end after a left trim reached the minimum', () => {
+  const edge = clip({ offset: 0.9, duration: 0.1, sourceDuration: 1 });
+  expect(trimClip(edge, 'right', 0.2).duration).toBe(edge.duration);
+  expect(trimClip(edge, 'right', -0.2).duration).toBe(edge.duration);
+});
+
+it('keeps a left handle still when its last fraction cannot change the source offset', () => {
+  const edge = clip({ offset: 0.19999999999999996, duration: 0.10000000000000002, sourceDuration: 0.3 });
+  expect(trimClip(edge, 'left', 0.03)).toEqual({ start: edge.start, offset: edge.offset, duration: edge.duration });
+});
