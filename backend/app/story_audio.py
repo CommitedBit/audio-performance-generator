@@ -105,6 +105,17 @@ def _pin(db: sqlite3.Connection, table: str | None, media: str) -> tuple[str, st
     return (row[0], row[1]) if row else None
 
 
+def attachments(db: sqlite3.Connection, project: str, clips: list[dict]) -> dict[str, Attachment]:
+    """Read the linked recording pins in the same transaction as open_story."""
+    durations = {c["audioId"]: c["sourceDuration"] for c in clips}
+    pins = {source: (suffix, digest) for source, suffix, digest in db.execute(
+        "SELECT m.source_id, h.suffix, h.sha256 FROM project_audio p "
+        "JOIN media m ON m.id=p.media_id JOIN recording_hashes h ON h.media_id=m.id WHERE p.project_id=?",
+        (project,),
+    )}
+    return {source: Attachment(source, duration, pins.get(source)) for source, duration in durations.items()}
+
+
 def attachment(db: sqlite3.Connection, project: str, source: str, media: str) -> Attachment | None:
     """Called after authorization. Private takes and old bare links have no saved timeline."""
     if not db.execute("SELECT 1 FROM project_audio WHERE project_id=? AND media_id=?", (project, media)).fetchone():

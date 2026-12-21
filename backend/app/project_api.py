@@ -18,6 +18,7 @@ from . import (
     drafts,
     invitations,
     media_access,
+    mix_api,
     permission_api,
     project_access,
     records,
@@ -307,6 +308,14 @@ def _takes(request: Request, project: str, source: str | None) -> Response:
         return error(400, "Invalid request")
     except (sqlite3.Error, catalog.CatalogError, OSError):
         return error(503, "Private takes unavailable")
+
+
+@router.post(_STORY + "/mix")
+async def render_mix(request: Request, project_id: str) -> Response:
+    async for chunk in request.stream():
+        if chunk:
+            return error(400, "Expected empty body")
+    return await run_in_threadpool(mix_api.render, request, project_id)
 
 
 @router.get(_STORY + "/download")

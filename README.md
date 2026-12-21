@@ -1337,6 +1337,47 @@ These revisions accumulate in the catalog, including the full document
 for each edit. Monitor available disk space. Automatic expiry, naming,
 preview and restore are pending.
 
+### Render a private mix of the saved timeline
+
+The Owner and Editors who have the project's `approveMix` grant can
+request a stereo WAV from the gateway. Sign in, open the project and
+keep its exact quoted `ETag`. Send an empty `POST /v1/projects/{id}/mix`
+with the session cookie, the configured `Origin`, `X-Story-Account`,
+`X-Story-Project` and that tag in `If-Match`. Use the usual `/api` prefix
+through the browser proxy. This endpoint accepts no query, range or
+timeline in the request.
+
+The selected revision remains fixed if someone saves another edit
+during rendering. The gateway rechecks the session and permission
+before returning the WAV. Check `X-Story-Version` against the requested
+tag and `X-Story-Mix-SHA256` against the complete response bytes.
+The response is private and uncached. Rendering creates no recording
+in the library and changes nothing for Listeners.
+
+- A missing tag returns 428. A stale tag returns 412. Reopen the
+  project to select the current revision.
+- If a source is missing, damaged or lacks a saved checksum, a 422
+  response identifies the affected `audioId`. Restore that recording
+  before retrying. An empty timeline or a mix beyond the processing
+  limits also returns 422. No partial audio is sent.
+- One mix can run per gateway process. A second authorized request
+  returns 429 while it is busy. Other people can keep editing.
+
+The output is 44.1 kHz, two-channel, signed 16-bit PCM. Mono plays
+equally on both sides. The server preserves gaps, applies linear
+clip gains and fades, and clips peaks only after summing. Fades that
+are too long shrink in proportion. The converter treats samples beyond
+the selected cuts as silence. Supported sources are mono or stereo PCM
+WAVs at up to 192 kHz with 8, 16, 24 or 32 bits per sample and MP3 files
+decoded with local FFmpeg. The gateway image includes FFmpeg. A local
+Python installation needs it on PATH to mix MP3 recordings.
+
+Allow temporary disk space for one verified source copy and its
+decoded audio. A mix can span up to ten minutes, with at most 2,048
+clips, one hour of summed clip durations, 256 distinct recordings and
+512 MiB of total source data. MP3 decoding has a 60-second timeout
+per recording and a 256 MiB decoded file limit.
+
 ### Project roles
 
 Each project has one Owner. A full account or administrator can still be
