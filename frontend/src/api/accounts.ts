@@ -33,7 +33,8 @@ export async function accountRequest(
   // on their shorter deadline while the server checks a download's files.
   const download = options?.downloadTag || /^projects\/[\w-]+\/download$/.test(path);
   const render = method === 'POST' && path.endsWith('/mix/preview');
-  const deadline = AbortSignal.timeout(download || render ? 600_000 : 15_000);
+  const listen = method === 'GET' && path === `projects/${options?.projectId}/mix/listen`;
+  const deadline = AbortSignal.timeout(download || render || listen ? 600_000 : 15_000);
   const headers = new Headers();
   if (body) headers.set('Content-Type', 'application/json');
   // Reject a mutation if another tab has switched the session cookie.

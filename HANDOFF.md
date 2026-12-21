@@ -276,7 +276,14 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     Reopen as Viewer to play the shared story, then downgrade to Listener
     and remove access. Check full and range reads, including role changes
     during verification. The library now filters verified files by
-    role and current offline permission. Listener mixes remain pending.
+    role and current offline permission.
+  - Approve a mix, edit a clip and preview again without approving.
+    Open **Shared** as a Listener in a fresh browser. Play the story.
+    Compare the delivered WAV with the first preview, including trims.
+    Inspect network responses and storage for private text, samples,
+    source audio and working revision data. Remove membership in a
+    second session during playback and check that the player closes.
+    Withdrawal of an approval is still pending.
   - Download a saved story in Projects as Owner and as individually
     granted full and guest Editors. Check the manifest at
     `GET /v1/projects/{project_id}/download` with both account and

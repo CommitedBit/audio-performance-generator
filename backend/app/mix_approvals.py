@@ -89,8 +89,7 @@ def approve(
     if receipt["version"] != tag or receipt["sha256"] != sha256:
         raise Conflict
 
-    if _checksum(row["wav"]) != sha256:
-        raise catalog.CatalogError("Stored mix changed")
+    verify_audio(row["wav"], sha256)
     del row
 
     # Copy inside SQLite. A later edit, missing source or history expiry
@@ -111,3 +110,32 @@ def status(db: sqlite3.Connection, project: str) -> dict | None:
     _active(db)
     row = db.execute("SELECT version, sha256 FROM approved_mixes WHERE project_id=?", (project,)).fetchone()
     return _receipt(row) if row else None
+
+
+def _publication(db: sqlite3.Connection, project: str, *, audio: bool) -> sqlite3.Row | None:
+    if db.execute("PRAGMA user_version").fetchone()[0] < 17:
+        return None
+    columns = "id, version, sha256, wav" if audio else "id, version, sha256"
+    row = db.execute(f"SELECT {columns} FROM approved_mixes WHERE project_id=?", (project,)).fetchone()
+    if row is not None:
+        _receipt(row)
+        if not isinstance(row["id"], str) or not re.fullmatch("[0-9a-f]{32}", row["id"]):
+            raise catalog.CatalogError("Invalid approval ID")
+    return row
+
+
+def published(db: sqlite3.Connection, project: str) -> tuple[str, str] | None:
+    # Identical bytes can be approved twice. Compare the ID too on the final access check.
+    row = _publication(db, project, audio=False)
+    return (row["id"], row["sha256"]) if row else None
+
+
+def fetch_audio(db: sqlite3.Connection, project: str) -> tuple[str, str, bytes] | None:
+    """Load the approved bytes for verification outside the read transaction."""
+    row = _publication(db, project, audio=True)
+    return (row["id"], row["sha256"], row["wav"]) if row else None
+
+
+def verify_audio(wav: bytes, digest: str) -> None:
+    if _checksum(wav) != digest:
+        raise catalog.CatalogError("Stored mix changed")

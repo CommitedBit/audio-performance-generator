@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 
-from . import catalog, roles, story_documents
+from . import catalog, mix_approvals, roles, story_documents
 
 
 def _view(db: sqlite3.Connection, actor: str, project: str) -> dict:
@@ -13,6 +13,13 @@ def _view(db: sqlite3.Connection, actor: str, project: str) -> dict:
     # A Listener must never receive the working timeline as a fallback when
     # there is no approved mix. Fetch private data only for entitled roles.
     view = {"id": project, "title": title, "role": role, "actions": actions, "mix": None}
+    try:
+        publication = mix_approvals.published(db, project)
+    except (catalog.CatalogError, sqlite3.OperationalError):
+        # Even a version SQLite cannot decode must not block a revocation.
+        publication = None
+    if publication:
+        view["mix"] = {"sha256": publication[1]}
     if "readTimeline" in actions:
         try:
             view["tracks"] = story_documents.tracks(db, project)

@@ -737,7 +737,8 @@ the pointer to save. For levels, choose a clip under **Clip settings**.
 Gain 1 keeps the original level. Enter fade times in seconds. Press Enter
 or leave the field to apply a typed value. Escape cancels it. Viewers
 can play the timeline. Listeners see no timeline, revision or edit date.
-The last approved mix will be available when mix delivery is implemented.
+A Listener can choose **Listen** on a shared story to hear the last
+approved mix online.
 
 The editor saves automatically, even if you visit Projects while a save
 is running. New edits made during a save go into the next update. Wait
@@ -1398,7 +1399,8 @@ version on the approval button. If the timeline changes, the player
 keeps the audio you previewed and the editor shows the newer version.
 Choose **Approve version** to approve those exact bytes, or preview
 the newer saved version instead. Previewing alone leaves the previous
-approval in place. Listener playback and withdrawal are still pending.
+approval in place. Withdrawal is still pending. Check the entire
+performance before sharing it.
 
 The panel shows the approved version. A newer preview by the same
 account on another device supersedes its previous preview for that
@@ -1426,6 +1428,34 @@ an empty body. Prefix paths with `/api` through the proxy.
   `approved`. It never renders again. A superseded, mismatched or consumed
   preview returns 409. A lost grant returns 403.
 
+### Listen to the approved performance
+
+In **Projects**, choose **Shared**. As a Listener, choose **Listen** on
+the story, then use the audio controls to play or seek. If nobody has
+approved a recording yet, check again later. You can also listen from the
+project's access panel. The player needs an online session. It checks
+access and the approved recording again while open. Close the player to
+release the audio.
+
+All four roles can request the approved performance. Send the session
+cookie and the exact `X-Story-Account` and `X-Story-Project` headers.
+Both GET requests take no query, body or byte range. Prefix these paths
+with `/api` through the proxy.
+
+- `/v1/projects/{id}/mix/listen/status` returns `mix` as null or an
+  object containing only `sha256`. This checks the approval record
+  without reading the WAV.
+- `/v1/projects/{id}/mix/listen` returns the complete approved stereo WAV
+  with `X-Story-Mix-SHA256` and `Cache-Control: no-store`. The server
+  verifies the audio, then rechecks membership and the approval. It
+  returns 404 before approval, 409 if the approval changed during
+  verification, 429 when both verification slots are busy or 503 if
+  the audio fails verification. Reopen the player to retry.
+
+The player verifies the WAV before playing it and keeps it out of
+offline projects and the editor cache. Changing access prevents new
+requests. It cannot recall bytes already delivered to someone.
+
 ### Project roles
 
 Each project has one Owner. A full account or administrator can still be
@@ -1437,11 +1467,10 @@ access to that story.
 | Owner | See and rename tracks, list members, change roles and remove members |
 | Editor | See and rename tracks, including as a guest |
 | Viewer | Read track names |
-| Listener | Check whether an approved mix is available |
+| Listener | Play the approved mix |
 
-All four roles can check mix availability. The panel reports that no mix
-is available until the server can produce approved mixes. Listeners receive
-no track names or member list. Only the Owner sees member logins.
+All four roles can listen from the project panel. Listeners receive no
+track names or member list. Only the Owner sees member logins.
 
 Open a project to see the current role. Use **Refresh access** to check
 again after someone changes your access. To rename a track, enter a name
@@ -1530,7 +1559,7 @@ older catalog blocks private media access.
 - A project recording becomes readable by an Owner, Editor or Viewer
   only when explicitly attached to that timeline. The editor sends the
   open story's ID in `X-Story-Project` when playing those recordings.
-  Listener mixes are pending. The server refuses unregistered files,
+  Listeners receive the approved mix separately. The server refuses unregistered files,
   global storage reports and recording or sample deletion in account mode.
 - Full accounts can upload voice samples. Their names appear only in
   the uploader's library. Provider discovery omits clone and remote voice

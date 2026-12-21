@@ -320,6 +320,16 @@ async def render_mix(request: Request, project_id: str) -> Response:
     return await run_in_threadpool(mix_api.render, request, project_id, preview=preview)
 
 
+@router.get(_STORY + "/mix/listen")
+@router.get(_STORY + "/mix/listen/status")
+async def listen_mix(request: Request, project_id: str) -> Response:
+    async for chunk in request.stream():
+        if chunk:
+            return error(400, "Expected empty body")
+    metadata = get_route_path(request.scope).endswith("/status")
+    return await run_in_threadpool(mix_api.listen, request, project_id, metadata=metadata)
+
+
 @router.get(_STORY + "/mix/approval")
 @router.post(_STORY + "/mix/approve")
 async def mix_approval(request: Request, project_id: str) -> Response:
