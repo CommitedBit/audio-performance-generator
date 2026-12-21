@@ -1,5 +1,16 @@
 .playback-error { overflow-wrap: anywhere; }
 
+/* A take on an empty track begins at zero. Reserve a separate line above
+   the handles so the track name cannot cover the shared prompt. */
+.story-track { min-height: 80px; }
+.story-track .track-label {
+  max-width: calc(100% - 12px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: auto;
+}
+
 /* Keep even a short, overlapping clip visible without moving its handles. */
 .clip[data-audio-error] {
   z-index: 1;

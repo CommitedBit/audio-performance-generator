@@ -2,7 +2,8 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { onAccessPaused, pausePlayback } from '../api/accountScope';
 import { listTakes, previewTake, TakeError, type TakePage } from '../api/privateTakes';
 import { TakePreview } from '../engine/TakePreview';
-import projects from '../store/useProjectStore';
+import projects, { timelineLocked } from '../store/useProjectStore';
+import { placeTake } from '../api/library';
 import './PrivateTakes.css';
 
 type Props = { project: string; author: string; visit: AbortSignal; completed: number };
@@ -24,7 +25,15 @@ export default function PrivateTakes({ project, author, visit, completed }: Prop
   const [player] = useState(() => new TakePreview());
   const active = useRef<AbortController | null>(null);
   const current = result?.page === page ? result : undefined;
-  const data = current?.data;
+  const server = projects(s => s.server);
+  const timeline = projects(s => s.project);
+  const unsaved = projects(s => s.saving || !!s.saveError || s.project !== s.server?.clean);
+  const placement = server?.placement;
+  const phase = placement?.phase;
+  const data = phase === 'denied' ? undefined : current?.data;
+  // Keep a lost reply retryable even when the refreshed list already
+  // excludes the recording. A newly placed clip hides its stale list row.
+  const available = data?.takes.filter(item => !timeline.clips.some(c => c.audioId === item.audioId));
 
   // Never display a page from an earlier visit, even when a project is
   // reopened with the same ID. Finish listening before showing a new take.
@@ -107,15 +116,33 @@ export default function PrivateTakes({ project, author, visit, completed }: Prop
         <button type="button" onClick={() => show([])}>Refresh takes</button>
       </div>
       <p className="muted">Only you can preview these recordings. Listening leaves the timeline unchanged.</p>
+      {phase === 'done' && <p role="status">Added to timeline.</p>}
+      {phase === 'pending' && <p role="status">Adding the recording to the shared timeline…</p>}
+      {placement?.phase === 'retry' && <div role="alert">
+        <p>Placement unconfirmed. Retry to check or finish adding this recording.</p>
+        <button type="button" onClick={() => void placeTake(project, author, placement.take, visit, true)}>
+          Retry placement
+        </button>
+      </div>}
+      {phase === 'denied' && <p role="alert" className="error">{access} Reopen the story to continue.</p>}
+      {phase === 'changed' && <p role="alert" className="error">The story changed. Reopen it to check the timeline.</p>}
+      {phase === 'failed' && <p role="alert" className="error">Could not add this recording. Check the track and audio.</p>}
       {!current && <p role="status" className="muted">Loading takes…</p>}
       {current?.error && <p role="alert" className="error">{current.error}</p>}
       {problem && <p role="alert" className="error">{problem}</p>}
-      {data && <>
-        {!data.takes.length && <p role="status" className="muted">No private takes yet. Refresh after generation finishes.</p>}
+      {data && available && <>
+        {!available.length && !phase &&
+          <p role="status" className="muted">No private takes yet. Refresh after generation finishes.</p>}
+        {available.length > 0 && <p className="muted">Adding a take shares the full recording and its original prompt with
+          the Owner, Editors and Viewers.</p>}
+        {unsaved && available.length > 0 && <p className="muted">Save timeline changes before adding a take.</p>}
         <ul>
-          {data.takes.map(item => {
+          {available.map(item => {
             const date = new Date(item.finishedAt * 1000);
             const selected = preview?.id === item.audioId;
+            const target = item.kind === 'speech' ? 'voice' : item.kind;
+            const track = timeline.tracks.find(t => t.type === target);
+            const adding = placement?.phase === 'pending' && placement.take.audioId === item.audioId;
             return (
               <li key={item.audioId}>
                 <div className="take-description">
@@ -124,9 +151,16 @@ export default function PrivateTakes({ project, author, visit, completed }: Prop
                   <time dateTime={date.toISOString()} className="muted">{date.toLocaleString()}</time>
                 </div>
                 {selected && <span role="status">{preview.playing ? 'Playing' : 'Loading…'}</span>}
-                <button type="button" onClick={() => selected ? stop() : void play(item.audioId)}>
+                <button type="button" disabled={phase === 'pending'}
+                  onClick={() => selected ? stop() : void play(item.audioId)}>
                   {selected ? 'Stop preview' : 'Preview'}
                 </button>
+                {track ? (
+                  <button type="button" disabled={unsaved || timelineLocked(server)}
+                    onClick={() => void placeTake(project, author, item, visit)}>
+                    {adding ? 'Adding…' : 'Add to timeline'}
+                  </button>
+                ) : <span className="muted">No matching track</span>}
               </li>
             );
           })}

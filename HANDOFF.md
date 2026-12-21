@@ -244,8 +244,10 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
   - A saved story can now generate a private take. Leaving ends observation.
     Explicit cancellation can stop queued work. The requester can reopen
     the original project on another device and preview completed takes
-    while they retain editing rights. Placement still needs an explicit
-    action that checks permission and handles retries exactly once.
+    while they retain editing rights. Catalog 14 adds explicit placement.
+    The gateway checks current permissions and records the new clip and
+    its receipt in one transaction. Older takes without a saved prompt
+    use a type label. Shared edits after placement can require reopening.
   - No retention or cleanup for generated audio.
   - No Python lockfile. It should cover the base and dev dependencies only:
     the model extras' pins conflict, and a plain `uv lock` would try to

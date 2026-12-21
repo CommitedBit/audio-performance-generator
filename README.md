@@ -496,6 +496,15 @@ is then unavailable and project jobs are hidden until you migrate again.
 For a rollback to older binaries, restore the matching pre-upgrade backup
 in a separate directory. Older code may reject parked tables.
 
+Version fourteen records original prompts and placement receipts for
+project takes. Drain work, stop the services, back up the catalog and
+audio together, then run `catalog.migrate(path)` and update the gateway
+and workers together. Protect backups as private text and audio. With
+this code, `catalog.migrate(path, target=13)` parks the table and disables
+placement. Previously shared clips stay on the timeline. Reinstall
+fourteen to recover the receipts. Use a separate restore of the matching
+pre-upgrade backup to return to older binaries.
+
 Downgrading to eight parks the history. The current gateway can still
 open documents but refuses full saves and track renames on saved stories
 until version nine is active again. Downgrading to seven also parks
@@ -798,7 +807,7 @@ With a saved, nonempty draft, select **Generate private take**. The editor
 shows the local model and, when available, a built-in voice. Leave the
 preferences blank to use the displayed defaults or enter the exact model
 and voice names or IDs. Unsupported choices block generation. This control
-uses local models only. Project generation requires catalog 13.
+uses local models only. Project generation requires catalog 13 or later.
 
 Keep writing, change draft types or leave the editor. Once accepted, the
 take continues privately in the original project. Completion leaves the
@@ -811,9 +820,8 @@ running take finishes normally. An unconfirmed submission or cancellation
 may also finish. Check the original project’s jobs before starting another
 take. Each new press of Generate starts a separate request.
 
-This editor update needs no new migration. Reverting the frontend restores
-the previous navigation behavior, which may cancel personal work on exit.
-The catalog retains accepted project requests.
+The catalog retains accepted project requests. Older personal editors
+may still cancel personal work when you leave.
 
 #### Listening to private takes
 
@@ -827,7 +835,7 @@ Choose **Preview** to pause the timeline and listen. **Stop preview**,
 starting the timeline, switching stories or hiding the tab ends playback.
 Each play needs a new online permission check. A take that finishes while
 you listen appears after you stop. Preview leaves your draft and timeline
-alone. Adding the take to the timeline is still pending.
+alone.
 
 The gateway accepts `GET /v1/projects/{id}/takes` with the session cookie,
 `X-Story-Account` and `X-Story-Project`. It returns up to 20 entries in
@@ -838,8 +846,35 @@ Use the same credentials and headers for `GET /v1/projects/{id}/takes/{audioId}`
 The browser checks the complete response against the SHA-256 digest in
 its ETag before decoding. Until a recording has a stored fingerprint,
 this check cannot detect an earlier substitution of the same format and
-duration. Returning both components to the preceding version removes the
-preview controls and endpoints. Catalog 13 and saved audio stay intact.
+duration.
+
+#### Adding a take to the timeline
+
+Wait for the shared timeline to finish saving. Select **Add to timeline**
+beside a private take. This shares the entire recording and its original
+generation prompt with the Owner, Editors and Viewers. A take made before
+catalog 14 uses a type label when its original prompt is unavailable.
+Neither preview nor placement reads text from your current draft.
+
+The gateway appends one full-length clip at the end of the first track
+of the matching type. The first clip starts at zero. Dialogue goes on
+Voice. Gain starts at one and both fades start at zero. While the request
+is pending, you can keep writing or leave. The request may still finish.
+It leaves the approved mix unchanged.
+
+If the reply is lost, select **Retry placement**. The gateway checks the
+same recording again. A simultaneous request from another device or a
+retry cannot add it twice. Reopen the story if the shared timeline changed
+elsewhere. A later edit or removal survives a retry.
+
+With catalog 14, send `POST /v1/projects/{id}/takes/{audioId}/place`
+from the configured origin with an empty JSON object, the session cookie,
+matching `X-Story-Account` and `X-Story-Project` headers and the open
+story's ETag in `If-Match`. The requester still needs editing access.
+The first placement requires an exact match. A stale first request gets
+412. A replay of a recorded placement returns the current timeline, role
+and ETag without another write. A removed placement gets 409. An ordinary
+project save cannot publish a new private job in place of this action.
 
 #### Draft API
 
@@ -1084,8 +1119,9 @@ If a receipt is unavailable (503), check `GET /v1/jobs` or
 `GET /v1/jobs/{id}` in the same scope. Use a new UUID only for an
 intentional new attempt, including after failure or cancellation.
 
-The catalog keeps a digest of the inputs and the job outcome. Protect the
-whole data directory and its backups. Audio metadata files may contain
+The catalog keeps an input digest, the job outcome and, from version 14,
+the submitted prompt for a completed project take. Protect the whole
+data directory and its backups. Audio metadata files may contain
 prompt text. A restart preserves the records but loses workers and progress.
 Interrupted jobs can still appear queued or running. A retry does not
 resume them. Health counters describe the current process only.
