@@ -32,7 +32,7 @@ export async function accountRequest(
   // A complete recording can be hundreds of MB. Keep interactive requests
   // on their shorter deadline while the server checks a download's files.
   const download = options?.downloadTag || /^projects\/[\w-]+\/download$/.test(path);
-  const render = method === 'POST' && path.endsWith('/mix/preview');
+  const render = method === 'POST' && (path.endsWith('/mix/preview') || /\/versions\/\d+\/play$/.test(path));
   const listen = method === 'GET' && path === `projects/${options?.projectId}/mix/listen`;
   const deadline = AbortSignal.timeout(download || render || listen ? 600_000 : 15_000);
   const headers = new Headers();

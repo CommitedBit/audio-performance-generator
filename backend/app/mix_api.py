@@ -13,12 +13,12 @@ from fastapi.responses import JSONResponse
 from . import catalog, grants, mix_approvals, mixdown, records, roles, sessions, story_audio, story_documents
 from .session_api import COOKIE, NO_STORE, configuration, error
 
-_mix_slot = threading.Lock()
+render_slot = threading.Lock()
 # Bound concurrent BLOB reads and verification. A ten-minute WAV alone is over 100 MB.
 _listen_slots = threading.BoundedSemaphore(2)
 
 
-def _actor(db: sqlite3.Connection, request: Request, project: str) -> str | Response:
+def scoped_actor(db: sqlite3.Connection, request: Request, project: str) -> str | Response:
     identity = sessions.current_in(db, request.cookies.get(COOKIE))
     if not identity or request.headers.getlist("x-story-account") != [identity["id"]]:
         return error(401, "Sign in required")
@@ -28,14 +28,14 @@ def _actor(db: sqlite3.Connection, request: Request, project: str) -> str | Resp
 
 
 def _approver(db: sqlite3.Connection, request: Request, project: str) -> str | Response:
-    actor = _actor(db, request, project)
+    actor = scoped_actor(db, request, project)
     if isinstance(actor, str):
         grants.require(db, actor, project, "approveMix")
     return actor
 
 
 def _listener(db: sqlite3.Connection, request: Request, project: str) -> str | Response:
-    actor = _actor(db, request, project)
+    actor = scoped_actor(db, request, project)
     if isinstance(actor, str):
         roles.require(db, actor, project, "listen")
     return actor
@@ -89,7 +89,7 @@ def _recording_error(source: str) -> Response:
     return JSONResponse({"detail": "Recording unavailable", "audioId": source}, status_code=422, headers=NO_STORE)
 
 
-def _mix(clips: list[dict], sources: dict[str, story_audio.Attachment], tag: str) -> Response:
+def render_snapshot(clips: list[dict], sources: dict[str, story_audio.Attachment], tag: str) -> Response:
     for item in sources.values():
         if item.pin is None:
             return _recording_error(item.source)
@@ -136,10 +136,10 @@ def render(request: Request, project_id: str, *, preview: bool = False) -> Respo
 
         # An edit must never wait for the renderer. The selected revision stays
         # fixed, but authority to receive it (or a missing source ID) can lapse.
-        if not _mix_slot.acquire(blocking=False):
+        if not render_slot.acquire(blocking=False):
             return error(429, "Another mix is rendering. Try again shortly.")
         try:
-            result = _mix(clips, sources, tag)
+            result = render_snapshot(clips, sources, tag)
             save = preview and result.status_code == 200
             with catalog.connect(path, read_only=not save) as db:
                 current = _approver(db, request, project_id)
@@ -159,7 +159,7 @@ def render(request: Request, project_id: str, *, preview: bool = False) -> Respo
                         result.headers["X-Story-Approval-Tag"] = baseline
                 return result
         finally:
-            _mix_slot.release()
+            render_slot.release()
     except mix_approvals.ExpiredSession:
         return error(401, "Sign in required")
     except PermissionError:

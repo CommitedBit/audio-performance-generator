@@ -541,6 +541,21 @@ recovers the approved mixes. Stop writers and take a matching backup
 before either change. Use a separate matching pre-upgrade backup with
 older binaries.
 
+Version eighteen adds permanent names and a 30-day window for automatic
+history. Before upgrading, stop writers and back up the catalog and media
+together. Name important older versions before the cutoff if already on
+eighteen. For an upgrade from seventeen, preserve a separate backup of all
+older material. Already superseded, unnamed versions at least 30 days old
+will expire when history is first used or the project is edited.
+Run `catalog.migrate(path)` on a test copy first. Upgrade the editor,
+gateway and workers together.
+
+With these binaries, `catalog.migrate(path, target=17)` parks names and
+disables the history panel's server operations and automatic pruning.
+Reapplying eighteen recovers parked names. Downgrading cannot bring back
+expired versions. For older binaries, use a separate matching pre-upgrade
+backup and reconcile subsequent edits and permission changes before reuse.
+
 Downgrading to eight parks the history. The current gateway can still
 open documents but refuses full saves and track renames on saved stories
 until version nine is active again. Downgrading to seven also parks
@@ -1339,15 +1354,53 @@ distinct recording. Three clips from the same take need only one link
 in that revision. The database prevents removal of a recording used by
 any current or retained revision, even when history is parked.
 
-The API exposes only the current timeline. Removing the last clip from
-one story ends playback through that story for a Viewer. A second story
-using the same recording can still play it. A historical link grants no
-access to the file. Account services reject recording deletion, including
-requests from the creator. Keep legacy services on separate storage.
+Removing the last clip from one story ends playback through that story
+for a Viewer. A second story using the same recording can still play it.
+A historical link grants no direct access to the file. Account services
+reject recording deletion, including requests from the creator. Keep
+legacy services on separate storage.
 
-These revisions accumulate in the catalog, including the full document
-for each edit. Monitor available disk space. Automatic expiry, naming,
-preview and restore are pending.
+### Keep and play an earlier performance
+
+As the Owner, open a saved project online and choose **Version history**.
+Wait for your edit to sync. Choose **Name** beside the version to keep,
+enter a name such as *Original narrator*, then choose **Save name**.
+Choose **Play** to hear that version even after replacing the voice.
+Playback leaves the current timeline, private drafts and approved Listener
+mix unchanged. It requires the original recordings and their saved
+checksums. A missing or changed file prevents playback. Restore as a new
+edit is still pending.
+
+The current version stays available. Each replaced version expires exactly
+30 days (720 hours) after replacement, measured in server seconds. A name
+keeps that version indefinitely. **Remove name** asks for confirmation.
+It restores the original deadline, so a version older than 30 days can
+disappear immediately. Naming a version does not copy its files. Keep
+backups of the catalog and recordings together.
+
+The server checks the deadline on playback. It removes expired snapshots
+and their own recording links on the next history listing, name change
+or saved replacement in that project. There is no periodic cleanup job.
+It preserves the files, other projects' links, named versions and edit
+receipts. An offline change that requires an expired comparison may need
+manual reconciliation. Monitor catalog size, including dormant projects.
+
+History requests use the signed-in Owner's session, `X-Story-Account`
+and `X-Story-Project`. Both POST requests require the configured HTTPS
+origin and the selected row's quoted `version` in `If-Match`.
+
+- `GET /v1/projects/{id}/versions` returns up to 20 saved versions, newest
+  first. Each has a revision number, version tag, optional name and
+  `supersededAt` in Unix seconds (null for current). When `more` is true,
+  pass the last revision as the exclusive `before` cursor.
+- `POST /v1/projects/{id}/versions/{revision}/name` takes JSON strings
+  `name` and `previousName`. Use an empty string for an absent name.
+  Names are 1–80 characters after trimming. Success returns 204.
+  A conflicting rename returns 409. Refresh before trying again.
+- `POST /v1/projects/{id}/versions/{revision}/play` takes an empty body.
+  It returns a private stereo WAV, `X-Story-Version` and
+  `X-Story-Mix-SHA256`. It cannot authorize publication. An expired
+  version returns 404. An unavailable recording returns 422.
 
 ### Render a private mix of the saved timeline
 

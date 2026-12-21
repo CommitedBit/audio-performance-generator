@@ -27,6 +27,7 @@ from . import (
     story_documents,
     story_format,
     takes,
+    version_api,
 )
 from .session_api import COOKIE, NO_STORE, configuration, error, json_fields
 
@@ -308,6 +309,23 @@ def _takes(request: Request, project: str, source: str | None) -> Response:
         return error(400, "Invalid request")
     except (sqlite3.Error, catalog.CatalogError, OSError):
         return error(503, "Private takes unavailable")
+
+
+@router.get(_STORY + "/versions")
+@router.post(_STORY + "/versions/{revision}/play")
+async def read_version(request: Request, project_id: str) -> Response:
+    async for chunk in request.stream():
+        if chunk:
+            return error(400, "Expected empty body")
+    return await run_in_threadpool(version_api.history, request, project_id, request.path_params.get("revision"))
+
+
+@router.post(_STORY + "/versions/{revision}/name")
+async def name_version(request: Request, project_id: str, revision: str) -> Response:
+    fields = await json_fields(request)
+    if isinstance(fields, Response):
+        return fields
+    return await run_in_threadpool(version_api.history, request, project_id, revision, fields)
 
 
 @router.post(_STORY + "/mix")

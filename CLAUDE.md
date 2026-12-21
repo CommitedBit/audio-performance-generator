@@ -208,6 +208,13 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   second tab on the same account. Those gaps must still be checked for
   conflicts with the next gesture in the queue, including edits that
   changed a value and changed it back.
+- In catalog 18, a permanent name protects one exact saved revision.
+  Keep the original supersession time when removing a name. Expiry
+  removes only the automatic snapshot and its own recording links.
+  Keep edit receipts and earlier placement markers so retries cannot
+  recreate work or present an old take as unpublished. The Owner can
+  hear a retained render. Check scope, retention and recording pins
+  again after rendering. Never mint an approval handle for history.
 - For a historical edit base, verify the saved bytes and reconstruct
   every intervening receipt before applying a compatible change to
   the current document. Comparing only endpoints misses a competing
