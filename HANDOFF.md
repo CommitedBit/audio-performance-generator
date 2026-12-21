@@ -238,7 +238,9 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     mostly means storing the document.
   - **Undo/redo.**
 - **Foundation gaps outside the plan:**
-  - The job queue lives in memory, so a restart loses job state.
+  - The queue lives in memory. Project requests and results survive a
+    restart in catalog version 13. Interrupted work still needs recovery.
+    Personal and service-key jobs lose their history on restart.
   - No retention or cleanup for generated audio.
   - No Python lockfile. It should cover the base and dev dependencies only:
     the model extras' pins conflict, and a plain `uv lock` would try to

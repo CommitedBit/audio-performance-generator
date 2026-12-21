@@ -483,6 +483,15 @@ before starting the updated services. A downgrade to eleven parks both
 tables and disables the draft endpoints until you upgrade again. Backups
 contain private prompts. Restrict access to the database and its copies.
 
+Version thirteen records project generation requests. Stop new submissions,
+drain the queues and stop the writers. Back up the catalog and media together.
+Run `catalog.migrate(path)` and upgrade the gateway and workers together.
+Keep service names and routing stable so stored job IDs still resolve.
+Downgrading to twelve with this code parks the records. Project generation
+is then unavailable and project jobs are hidden until you migrate again.
+For a rollback to older binaries, restore the matching pre-upgrade backup
+in a separate directory. Older code may reject parked tables.
+
 Downgrading to eight parks the history. The current gateway can still
 open documents but refuses full saves and track renames on saved stories
 until version nine is active again. Downgrading to seven also parks
@@ -988,8 +997,8 @@ older catalog blocks private media access.
   account routes. The gateway handles sign-in.
 - Without `X-Story-Project`, full accounts can generate personal takes.
   With this header the server checks the project and allows an Owner or
-  Editor to generate and manage their own jobs in that project. Job
-  history remains in process memory. An unplaced take stays private to
+  Editor to generate and manage their own jobs in that project. Personal
+  and service-key job history stays in memory. An unplaced take stays private to
   its creator within its original scope. Removal blocks new requests
   for that project, even with the recording ID.
 - A project recording becomes readable by an Owner, Editor or Viewer
@@ -1002,6 +1011,29 @@ older catalog blocks private media access.
   lists. The service checks local sample use against ownership or an
   individual project grant before synthesis. Keep this rehearsal local
   until the voice picker and project generation are connected.
+
+### Retrying project generation through the API
+
+Before the first POST to `/v1/audio/speech`, `/v1/audio/music` or
+`/v1/audio/sfx`, save a fresh UUID with the requested inputs. Alongside
+the signed-in session, `X-Story-Account` and `X-Story-Project`, send it as
+`X-Story-Request: 723e9a1b-4159-42d2-bb58-cd645cec78e1`. Configure proxies
+to preserve this header. A duplicate or malformed header returns 400.
+If omitted, the server creates an ID and includes it as `request_id` in
+the job. Losing that first reply makes a blind retry unsafe.
+
+After a timeout, repeat the same inputs with the same UUID, account and
+project. The server returns the recorded job without dispatching it again.
+Changing the resolved inputs, provider or service for that UUID returns 409.
+If a receipt is unavailable (503), check `GET /v1/jobs` or
+`GET /v1/jobs/{id}` in the same scope. Use a new UUID only for an
+intentional new attempt, including after failure or cancellation.
+
+The catalog keeps a digest of the inputs and the job outcome. Protect the
+whole data directory and its backups. Audio metadata files may contain
+prompt text. A restart preserves the records but loses workers and progress.
+Interrupted jobs can still appear queued or running. A retry does not
+resume them. Health counters describe the current process only.
 
 ## Status
 

@@ -209,16 +209,18 @@ def test_removal_during_inline_speech_keeps_audio_private(api, story, monkeypatc
     assert row["source_id"] not in response.text and storage.audio_path(row["source_id"]) is not None
 
 
-def test_unregistered_recording_stays_private_on_catalog_failure(api, story, monkeypatch):
-    from app import media_access
-
+@pytest.mark.parametrize("personal", [True, False])
+def test_unregistered_recording_stays_private_on_catalog_failure(api, story, monkeypatch, personal):
+    if personal:
+        story.select("editor", None)
     stored = []
 
-    def fail(actor, source_id):
+    def fail(db, owner_id, kind, source_id):
         stored.append(source_id)
         raise OSError(f"private failure for {source_id}")
 
-    monkeypatch.setattr(media_access, "record_audio", fail)
+    # Personal recordings and atomic project completion both register here.
+    monkeypatch.setattr(records, "register_media", fail)
     response = api.post("/v1/audio/speech", json={"input": "private"})
     assert response.status_code == 500
     assert len(stored) == 1 and storage.audio_path(stored[0]) is not None
@@ -245,3 +247,305 @@ def test_voice_upload_is_registered_and_discovery_omits_samples(api, story, use_
     models = api.get("/v1/models")
     assert models.status_code == 200 and "Built in" in models.text
     assert source not in models.text and "Private sample" not in models.text
+
+
+REQUEST = "3648a532-71bf-47e3-8ee1-51ad731dc33a"
+KEY = {"X-Story-Request": REQUEST}
+
+
+@pytest.mark.parametrize("kind", ["speech", "music", "sfx"])
+def test_durable_receipt_replays_after_eviction_without_changing_health(api, story, monkeypatch, kind):
+    from app import main
+    from app.jobs import JobQueue
+
+    s = story
+    provider = s.voice if kind == "speech" else getattr(s, kind)
+    url = "/v1/audio/" + kind
+    payload = {"prompt": "a private line", "params": {"scene": 2, "text": "hello"}}
+    accepted = api.post(url, headers=KEY, json=payload)
+    assert accepted.status_code == (200 if kind == "speech" else 202)
+    job = accepted.json()
+    assert job["request_id"] == REQUEST
+    with catalog.connect(s.path) as db:
+        row, = db.execute("SELECT * FROM generation_jobs")
+        assert row["account_id"] == s.ids["editor"] and row["project_id"] == s.project
+        assert row["id"] == job["id"] and row["kind"] == kind and row["request_id"] == REQUEST
+        assert row["status"] in ({"done"} if kind == "speech" else {"queued", "running", "done"})
+        assert "a private line" not in str(dict(row))
+    complete = wait_for_job(api, job["id"])
+    assert complete["status"] == "done"
+    if kind == "speech":
+        assert job == complete
+    monkeypatch.setattr(main, "queue", JobQueue())
+    assert api.get("/v1/jobs").json()["jobs"] == [complete]
+    job_url = "/v1/jobs/" + job["id"]
+    assert api.get(job_url).json() == complete
+    assert api.delete(job_url).status_code == 409
+    # JSON object ordering and the speech alias do not change the request.
+    same = {"params": {"text": "hello", "scene": 2}, "input" if kind == "speech" else "prompt": payload["prompt"]}
+    assert api.post(url, headers=KEY, json=same).json() == complete
+    for change in ({"prompt": "different"}, {"params": {"scene": 3}}, {"seed": 0}):
+        conflict = api.post(url, headers=KEY, json={**payload, **change})
+        assert conflict.status_code == 409 and job["id"] not in conflict.text
+    assert api.post("/v1/audio/" + ("music" if kind == "speech" else "speech"),
+                    headers=KEY, json=payload).status_code == 409
+    assert len(provider.generate_calls) == 1
+    assert api.get("/health").json()["jobs"]["tracked"] == 0
+    assert api.get(complete["audio_url"]).status_code == 200
+    assert api.get("/v1/jobs?limit=1").json()["jobs"] == [complete]
+
+
+def test_durable_key_is_scoped_and_hidden_after_removal(api, story):
+    s = story
+    results = {}
+    for name, pid in (("editor", s.project), ("owner", s.project), ("editor", s.other)):
+        s.select(name, pid)
+        body = {"input": name}
+        job = api.post("/v1/audio/speech", json=body, headers=KEY).json()
+        assert job["request_id"] == REQUEST
+        assert api.post("/v1/audio/speech", json=body, headers=KEY).json() == job
+        assert api.get("/v1/jobs").json()["jobs"] == [job]
+        for previous in results.values():
+            assert api.get("/v1/jobs/" + previous["id"]).status_code == 404
+        results[name, pid] = job
+    assert len({j["id"] for j in results.values()}) == len(s.voice.generate_calls) == 3
+    with catalog.connect(s.path) as db:
+        roles.change(db, s.ids["owner"], s.project, account_id=s.ids["editor"],
+                     previous_role="editor", role="remove")
+    s.select("editor")
+    denied = api.post("/v1/audio/speech", headers=KEY, json={"input": "editor"})
+    assert denied.status_code == 403 and results["editor", s.project]["id"] not in denied.text
+
+
+def test_durable_invalid_duplicate_and_absent_keys(api, story):
+    body = {"input": "one"}
+    url = "/v1/audio/speech"
+    for value in ("", "regular", "1" * 32, "7" * 36, REQUEST + "x"):
+        assert api.post(url, headers={"X-Story-Request": value}, json=body).status_code == 400
+    assert api.post(url, headers=list(KEY.items()) * 2, json=body).status_code == 400
+    assert not story.voice.generate_calls
+    receipt = api.post(url, json=body).json()
+    assert len(receipt["request_id"]) == 36
+    again = api.post(url, json=body, headers={"X-Story-Request": receipt["request_id"].upper()})
+    assert again.json() == receipt and len(story.voice.generate_calls) == 1
+    story.select("editor", None)
+    private = api.post(url, json=body, headers=KEY).json()
+    assert private["status"] == "done" and "request_id" not in private
+    personal = api.post(url, json=body, headers={"X-Story-Request": "ignored"})
+    assert personal.json()["status"] == "done" and "request_id" not in personal.json()
+    with catalog.connect(story.path) as db:
+        assert db.execute("SELECT COUNT(*) FROM generation_jobs").fetchone()[0] == 1
+
+
+def test_durable_running_retries_share_one_worker_and_cancelled_never_reruns(api, story, monkeypatch):
+    s = story
+    started = _pause_load(s.music, monkeypatch)
+    payload = {"prompt": "test"}
+    music, effect = "/v1/audio/music", "/v1/audio/sfx"
+    second = {"X-Story-Request": "8e03c43a-c177-4aa0-9f69-919cca49236b"}
+    first = api.post(music, headers=KEY, json=payload).json()
+    try:
+        assert started.wait(3)
+        running = api.post(music, headers=KEY, json=payload).json()
+        assert running["status"] == "running" and running["id"] == first["id"]
+        assert api.delete("/v1/jobs/" + first["id"]).status_code == 409
+        queued = api.post(effect, headers=second, json=payload).json()
+        assert api.post(effect, headers=second, json=payload).json()["id"] == queued["id"]
+        assert api.get("/v1/jobs?limit=1").json()["jobs"][0]["id"] == queued["id"]
+        url = "/v1/jobs/" + queued["id"]
+        assert api.delete(url).json()["status"] == "cancelled"
+        with catalog.connect(s.path) as db:
+            assert dict(db.execute("SELECT kind, status FROM generation_jobs")) == {
+                "music": "running", "sfx": "cancelled",
+            }
+        cancelled = api.post(effect, headers=second, json=payload).json()
+        assert cancelled["status"] == "cancelled" and cancelled["id"] == queued["id"]
+        assert api.delete(url).status_code == 409
+    finally:
+        s.music.release_load.set()
+    assert wait_for_job(api, first["id"])["status"] == "done"
+    assert not s.sfx.generate_calls and len(s.music.generate_calls) == 1
+
+
+def test_durable_failed_inline_replay_is_sanitized(api, story, monkeypatch):
+    from app import main
+    from app.jobs import JobQueue
+
+    calls = []
+
+    def broken(req):
+        calls.append(req)
+        raise RuntimeError("internal path must stay private")
+
+    monkeypatch.setattr(story.voice, "generate", broken)
+    for _ in range(2):
+        result = api.post("/v1/audio/speech", headers=KEY, json={"input": "one"})
+        assert result.status_code == 500 and "internal path" not in result.text
+        monkeypatch.setattr(main, "queue", JobQueue())
+        job, = api.get("/v1/jobs").json()["jobs"]
+        assert job["status"] == "error" and job["audio_id"] is None
+        assert "internal path" not in str(job)
+    assert len(calls) == 1
+
+
+def test_durable_no_dispatch_without_current_catalog(api, story):
+    catalog.migrate(story.path, target=12)
+    rejected = api.post("/v1/audio/speech", headers=KEY, json={"input": "test"})
+    assert rejected.status_code == 503
+    assert not story.voice.generate_calls
+    catalog.migrate(story.path)
+    assert api.post("/v1/audio/speech", headers=KEY, json={"input": "test"}).status_code == 200
+
+
+def test_durable_gateway_binds_identity_to_the_selected_service(api, story, monkeypatch):
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from app import gateway, main
+
+    urls = {"east": "https://east.test", "west": "https://west.test"}
+    monkeypatch.setattr(gateway, "UPSTREAMS", urls)
+    provider = {"id": story.voice.id, "available": True, "capability": "voice"}
+    monkeypatch.setattr(gateway, "_CACHE", (time.monotonic(), ([provider], {story.voice.id: "east"}, [])))
+    routes = []
+
+    async def forward(request):
+        routes.append((request.url, request.headers))
+        return await httpx.ASGITransport(app=main.app).handle_async_request(request)
+
+    def client():
+        return httpx.AsyncClient(transport=httpx.MockTransport(forward))
+
+    monkeypatch.setattr(gateway, "httpx", SimpleNamespace(AsyncClient=client))
+    headers = {k: api.headers[k] for k in ("Cookie", "Origin", "X-Story-Account", "X-Story-Project")}
+    with TestClient(gateway.app, base_url=ORIGIN, root_path="/api", headers=headers) as g:
+        body = {"input": "one", "provider": story.voice.id}
+        url = "/api/v1/audio/speech"
+        for bad in ("bad key", ""):
+            assert g.post(url, headers={"X-Story-Request": bad}, json=body).status_code == 400
+        assert not routes
+        result = g.post(url, headers={**KEY, "X-Story-Service": "west"}, json=body)
+        assert result.status_code == 200
+        job = result.json()
+        assert job["request_id"] == REQUEST and job["id"].startswith("east:")
+        assert "cookie" not in routes[0][1] and "x-story-account" not in routes[0][1]
+        assert g.post(url, headers=KEY, json=body).json() == job
+        assert g.get("/api/v1/jobs").json()["jobs"] == [job]
+        assert g.get("/api/v1/jobs/" + job["id"]).json() == job
+        assert g.get("/api/v1/jobs/west:" + job["id"].split(":")[1]).status_code == 404
+        with catalog.connect(story.path) as db:
+            assert db.execute("SELECT service FROM generation_jobs").fetchone()[0] == "east"
+        monkeypatch.setattr(gateway, "_CACHE", (time.monotonic(), ([provider], {story.voice.id: "west"}, [])))
+        assert g.post(url, headers=KEY, json=body).status_code == 409
+        assert len(story.voice.generate_calls) == 1
+
+
+def test_durable_relay_rejects_changed_service_or_request(api, story, monkeypatch):
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from app import gateway, main
+
+    provider = {"id": story.voice.id, "capability": "voice", "available": True}
+    monkeypatch.setattr(gateway, "UPSTREAMS", {"east": "https://east.test"})
+    monkeypatch.setattr(gateway, "_CACHE", (time.monotonic(), ([provider], {story.voice.id: "east"}, [])))
+    rejected = []
+
+    async def forward(request):
+        worker = httpx.ASGITransport(app=main.app)
+        for header, value in (("x-story-service", "west"), ("x-story-request", "11111111-1111-4111-8111-111111111111")):
+            modified = httpx.Request("POST", request.url, headers=request.headers, content=request.content)
+            modified.headers[header] = value
+            reply = await worker.handle_async_request(modified)
+            await reply.aread()
+            rejected.append(reply.status_code)
+        return await worker.handle_async_request(request)
+
+    def client():
+        return httpx.AsyncClient(transport=httpx.MockTransport(forward))
+
+    monkeypatch.setattr(gateway, "httpx", SimpleNamespace(AsyncClient=client))
+    headers = {k: api.headers[k] for k in ("Cookie", "Origin", "X-Story-Account", "X-Story-Project")}
+    with TestClient(gateway.app, base_url=ORIGIN, headers=headers) as g:
+        reply = g.post("/v1/audio/speech", headers=KEY, json={"input": "one", "provider": story.voice.id})
+        assert rejected == [401, 401]
+        assert reply.status_code == 200 and reply.json()["request_id"] == REQUEST
+        assert len(story.voice.generate_calls) == 1
+
+
+def test_durable_dispatch_failure_records_no_worker_and_replay_does_not_restart(api, story, monkeypatch):
+    from app import main
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("private submit error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(main.queue, "submit", unavailable)
+        rejected = api.post("/v1/audio/sfx", headers=KEY, json={"prompt": "door"})
+        assert rejected.status_code == 503 and "private submit error" not in rejected.text
+    job, = api.get("/v1/jobs").json()["jobs"]
+    assert job["request_id"] == REQUEST and job["status"] == "error"
+    assert api.post("/v1/audio/sfx", headers=KEY, json={"prompt": "door"}).json() == job
+    assert not story.sfx.generate_calls and api.get("/health").json()["jobs"]["tracked"] == 0
+
+
+def test_durable_unconfirmed_inline_never_returns_a_success(api, story, monkeypatch):
+    from app import generation_records
+
+    with monkeypatch.context() as patch:
+        patch.setattr(generation_records, "finish", lambda *args: False)
+        patch.setattr(generation_records, "fail", lambda *args: False)
+        rejected = api.post("/v1/audio/speech", headers=KEY, json={"prompt": "test"})
+    assert rejected.status_code == 503 and "audio_id" not in rejected.text
+    assert api.get("/health").json()["jobs"]["tracked"] == 0
+    job, = api.get("/v1/jobs").json()["jobs"]
+    assert job["status"] == "running" and job["audio_id"] is None
+    assert api.post("/v1/audio/speech", headers=KEY, json={"prompt": "test"}).json() == job
+    assert len(story.voice.generate_calls) == 1
+
+
+async def test_durable_losing_the_waiter_during_admission_still_dispatches_once(story, monkeypatch):
+    import asyncio
+
+    from app import generation_records, main, media_access
+    from app.jobs import JobQueue
+    from app.providers.base import GenerateRequest
+
+    actor = media_access.Actor(story.path, story.ids["editor"], story.project)
+    req = GenerateRequest(prompt="door", capability=Capability.SFX)
+    monkeypatch.setattr(media_access, "current", lambda: actor)
+    monkeypatch.setattr(media_access, "job_scope", lambda: ("", REQUEST))
+    monkeypatch.setattr(main, "queue", JobQueue())
+    claimed, release, submitted = threading.Event(), threading.Event(), asyncio.Event()
+    claim, submit = generation_records.claim, main.queue.submit
+
+    def hold(*args):
+        result = claim(*args)
+        if result[1]:
+            claimed.set()
+            assert release.wait(5)
+        return result
+
+    def dispatch(*args, **kwargs):
+        job = submit(*args, **kwargs)
+        submitted.set()
+        return job
+
+    monkeypatch.setattr(generation_records, "claim", hold)
+    monkeypatch.setattr(main.queue, "submit", dispatch)
+    caller = asyncio.create_task(main._submit(story.sfx, req, "sfx"))
+    try:
+        assert await asyncio.to_thread(claimed.wait, 3)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        duplicate = await main._submit(story.sfx, req, "sfx")
+        assert duplicate.public()["status"] == "queued" and not submitted.is_set()
+    finally:
+        release.set()
+    await asyncio.wait_for(submitted.wait(), 3)
+    running = main.queue.get(duplicate.id)
+    await main.queue.wait_for(running, timeout=3)
+    assert running.public()["status"] == "done"
+    assert generation_records.get(actor, "", duplicate.id).public() == running.public()
+    assert len(story.sfx.generate_calls) == 1

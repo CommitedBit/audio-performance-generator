@@ -142,9 +142,32 @@ _DRAFTS = {
         FOREIGN KEY (author_id, project_id, kind, id)
             REFERENCES "{drafts}drafts"(author_id, project_id, kind, id) ON DELETE CASCADE""",
 }
+# Membership may end while a job runs. Keep both the request and the private
+# result tied to its original account and project across role changes.
+_GENERATION = {
+    "generation_jobs": """id TEXT PRIMARY KEY NOT NULL,
+        project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id),
+        account_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        request_id TEXT NOT NULL CHECK (length(request_id) = 36 AND request_id = lower(request_id)),
+        service TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('speech', 'music', 'sfx')),
+        provider TEXT NOT NULL,
+        digest BLOB NOT NULL CHECK (typeof(digest) = 'blob' AND length(digest) = 32),
+        status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'done', 'error', 'cancelled')),
+        created_at REAL NOT NULL, started_at REAL, finished_at REAL,
+        media_id TEXT UNIQUE REFERENCES "{prefix}media"(id),
+        audio_id TEXT UNIQUE, duration REAL, sample_rate INTEGER, mime TEXT,
+        UNIQUE (project_id, account_id, request_id),
+        CHECK ((status IN ('done', 'error', 'cancelled')) = (finished_at IS NOT NULL)),
+        CHECK (status = 'error' OR (status IN ('running', 'done')) = (started_at IS NOT NULL)),
+        CHECK ((status = 'done' AND media_id IS NOT NULL AND audio_id IS NOT NULL
+                AND duration IS NOT NULL AND sample_rate IS NOT NULL AND mime IS NOT NULL)
+            OR (status != 'done' AND media_id IS NULL AND audio_id IS NULL
+                AND duration IS NULL AND sample_rate IS NULL AND mime IS NULL))""",
+}
 _GROUPS = (
     _TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY, _ACTIVITY, _RECORDINGS,
-    _DRAFTS,
+    _DRAFTS, _GENERATION,
 )
 
 

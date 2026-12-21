@@ -15,14 +15,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import logging
 import math
+import time
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import __version__, media_access, storage
+from . import __version__, catalog, generation_records, media_access, roles, storage
 from . import health as health_status
 from .config import get_settings
 from .gpu_lock import gpu_slot
@@ -222,17 +225,21 @@ def _run_generation(provider, req: GenerateRequest, kind: str):
                 "mime": result.mime,
             },
         )
-        if job._actor is not None:
-            media_access.record_audio(job._actor, audio_id)
-        return {
-            "audio_id": audio_id,
-            "meta": {
-                "duration": duration,
-                "sample_rate": result.sample_rate,
-                "mime": result.mime,
-                "provider": result.provider_id,
-            },
+        meta = {
+            "duration": duration,
+            "sample_rate": result.sample_rate,
+            "mime": result.mime,
+            "provider": result.provider_id,
         }
+        if job._request_id is not None:
+            # The private take and its receipt must become visible together.
+            at = time.time()
+            if not generation_records.finish(job, audio_id, meta, at):
+                raise catalog.CatalogError("Generation record changed")
+            job.finished_at = at
+        elif job._actor is not None:
+            media_access.record_audio(job._actor, audio_id)
+        return {"audio_id": audio_id, "meta": meta}
     return _work
 
 
@@ -280,15 +287,59 @@ def _validated_seconds(provider, seconds: float | None, params: dict) -> float |
 
 
 def _job_payload(job: Job) -> dict:
+    if job._record_failed:
+        raise HTTPException(503, "Job receipt unavailable")
     payload = job.public()
     payload["audio_url"] = f"/v1/audio/{job.audio_id}" if job.audio_id else None
     return payload
+
+
+def _live(record: Job) -> Job:
+    # Progress and queue position exist only on the process doing the work.
+    # Never reinsert history into the live queue or its health counters.
+    if record.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+        job = queue.get(record.id)
+        if (job and job._actor == record._actor and job._service == record._service
+                and job._request_id == record._request_id):
+            return job
+    return record
+
+
+async def _reserve(actor: media_access.Actor, provider, req: GenerateRequest, kind: str) -> Job:
+    service, key = media_access.job_scope()
+    if key is None:
+        raise HTTPException(400, "Missing project request ID")
+    # Hash the resolved inputs, including aliases and duration normalization.
+    # Polling versus waiting inline must not change the requested recording.
+    try:
+        data = json.dumps([req.prompt, req.voice_id, req.seconds, req.seed, req.params],
+                          sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    except ValueError:
+        raise HTTPException(422, "Invalid project generation parameters") from None
+    try:
+        job, new = await asyncio.to_thread(
+            generation_records.claim, actor, key, service, kind, provider.id, hashlib.sha256(data).digest(),
+        )
+    except roles.ConflictError:
+        raise HTTPException(409, "Request ID already used for another generation") from None
+    if not new:
+        return _live(job)
+    try:
+        return queue.submit(kind, _run_generation(provider, req, req.capability.value),
+                            remote=provider.remote, actor=actor, reserved=job)
+    except Exception:
+        await asyncio.to_thread(generation_records.fail, job, time.time())
+        raise HTTPException(503, "Job submission failed") from None
 
 
 async def _submit(provider, req: GenerateRequest, kind: str) -> Job:
     actor = media_access.current()
     if actor is not None:
         await asyncio.to_thread(media_access.authorize_generation, actor, req.voice_id, provider.id)
+        if actor.project_id is not None:
+            # Losing the HTTP waiter between the SQLite commit and submit
+            # must not strand an accepted request without a worker.
+            return await asyncio.shield(_reserve(actor, provider, req, kind))
     return queue.submit(
         kind, _run_generation(provider, req, req.capability.value),
         meta={"provider": provider.id}, remote=provider.remote, actor=actor,
@@ -354,34 +405,39 @@ async def generate_sfx(body: GenerateBody):
 def list_jobs(limit: int = Query(50, ge=1, le=200)):
     # Same shape as GET /v1/jobs/{id}, including audio_url, so a listed job
     # can be recovered without a second request.
+    actor = media_access.current()
+    if actor and actor.project_id:
+        records = generation_records.recent(actor, media_access.job_scope()[0], limit)
+        return {"jobs": [_job_payload(_live(record)) for record in records]}
     return {"jobs": [
         {**j, "audio_url": f"/v1/audio/{j['audio_id']}" if j.get("audio_id") else None}
-        for j in queue.list(limit, actor=media_access.current())
+        for j in queue.list(limit, actor=actor)
     ]}
 
 
-def _require_requester(job: Job) -> None:
-    if job._actor != media_access.current():
-        raise HTTPException(404, "unknown job")
+def _requesters_job(job_id: str) -> Job:
+    actor = media_access.current()
+    if actor and actor.project_id:
+        record = generation_records.get(actor, media_access.job_scope()[0], job_id)
+        if record is not None:
+            return _live(record)
+    else:
+        job = queue.get(job_id)
+        if job is not None and job._actor == actor:
+            return job
+    raise HTTPException(404, "unknown job")
 
 
 @app.get("/v1/jobs/{job_id}")
 def get_job(job_id: str):
-    job = queue.get(job_id)
-    if job is None:
-        raise HTTPException(404, "unknown job")
-    _require_requester(job)
-    return _job_payload(job)
+    return _job_payload(_requesters_job(job_id))
 
 
 @app.delete("/v1/jobs/{job_id}")
 async def cancel_job(job_id: str):
     # Task.cancel() must run on the queue's event loop, not a FastAPI worker.
-    job = queue.get(job_id)
-    if job is None:
-        raise HTTPException(404, "unknown job")
-    _require_requester(job)
-    cancelled = queue.cancel(job_id)
+    job = await asyncio.to_thread(_requesters_job, job_id)
+    cancelled = await queue.cancel_reserved(job_id) if job._request_id else queue.cancel(job_id)
     if not cancelled:
         # Be honest: work already inside torch cannot be interrupted.
         raise HTTPException(409, f"job is {job.status.value} and can no longer be cancelled")

@@ -13,6 +13,7 @@ from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import UUID, uuid4
 
 from fastapi import Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -39,6 +40,23 @@ class Actor:
 
 _actor: ContextVar[Actor | None] = ContextVar("actor", default=None)
 _session: ContextVar[bytes | None] = ContextVar("session_digest", default=None)
+_job_scope: ContextVar[tuple[str, str | None]] = ContextVar("job_scope", default=("", None))
+
+
+def job_scope() -> tuple[str, str | None]:
+    """The gateway's routing key and the caller's project request ID."""
+    return _job_scope.get()
+
+
+def _job_request(request: Request, internal: bool) -> str:
+    keys = request.headers.getlist("x-story-request")
+    if not keys and not internal:
+        # Existing clients can use the returned ID to repeat a known submission.
+        # To survive a lost first reply the caller must supply the ID up front.
+        return str(uuid4())
+    if len(keys) != 1 or len(keys[0]) != 36 or str(UUID(keys[0])) != keys[0].lower():
+        raise ValueError
+    return keys[0].lower()
 
 
 def current() -> Actor | None:
@@ -220,15 +238,29 @@ def _issue(path: Path, method: str, route: str) -> str:
     return token
 
 
-async def upstream_request(route: str, method: str = "GET") -> tuple[str, dict]:
+def _bound_route(route: str, service: str, request_id: str | None) -> str:
+    # A one-use relay must not be reusable for a different job or service.
+    return json.dumps([route, service, request_id]) if service or request_id else route
+
+
+async def upstream_request(route: str, method: str = "GET", *, service: str = "") -> tuple[str, dict]:
     """Forward only a one-use reference. Older workers won't route this prefix."""
     if not _enabled():
         return route, {}
     path = session_api.configured_catalog()
     if isinstance(path, Response):
         raise catalog.CatalogError("Account configuration unavailable")
-    token = await run_in_threadpool(_issue, path, method, route)
-    return _PREFIX + route, {"X-Story-Relay": token}
+    actor = current()
+    headers = {}
+    bound = route
+    if service and actor and actor.project_id and (route.startswith("/v1/jobs") or method == "POST"):
+        headers["X-Story-Service"] = service
+        request_id = job_scope()[1] if method == "POST" else None
+        if request_id:
+            headers["X-Story-Request"] = request_id
+        bound = _bound_route(route, service, request_id)
+    headers["X-Story-Relay"] = await run_in_threadpool(_issue, path, method, bound)
+    return _PREFIX + route, headers
 
 
 def _redeem(db: sqlite3.Connection, request: Request, path: Path) -> Actor | Response | None:
@@ -238,6 +270,10 @@ def _redeem(db: sqlite3.Connection, request: Request, path: Path) -> Actor | Res
     digest = hashlib.sha256(values[0].encode()).digest()
     query = request.scope["query_string"].decode("latin-1")
     route = get_route_path(request.scope) + ("?" + query if query else "")
+    for key in ("x-story-service", "x-story-request"):
+        if len(request.headers.getlist(key)) > 1:
+            return error(401, "Invalid relay")
+    route = _bound_route(route, request.headers.get("x-story-service", ""), request.headers.get("x-story-request"))
     now = int(time.time())
     row = db.execute(
         "SELECT r.session_digest, s.account_id, r.project_id FROM media_relays r "
@@ -322,6 +358,15 @@ async def middleware(request: Request, call_next, *, upstream: bool) -> Response
         if isinstance(result, Response):
             response = result
         else:
+            service = request.headers.get("x-story-service", "") if internal else ""
+            request_id = None
+            if (result and result.project_id and request.method == "POST"
+                    and route in ("/v1/audio/speech", "/v1/audio/music", "/v1/audio/sfx")):
+                try:
+                    request_id = _job_request(request, internal)
+                except ValueError:
+                    return error(400, "Expected a single request UUID")
+            job_token = _job_scope.set((service, request_id))
             actor_token = _actor.set(result)
             cookie = request.cookies.get(session_api.COOKIE)
             session_token = _session.set(hashlib.sha256(cookie.encode()).digest() if cookie and not internal else None)
@@ -332,6 +377,7 @@ async def middleware(request: Request, call_next, *, upstream: bool) -> Response
                         and not await run_in_threadpool(sessions.current, path, cookie)):
                     return error(401, "Sign in required")
             finally:
+                _job_scope.reset(job_token)
                 _session.reset(session_token)
                 _actor.reset(actor_token)
     except PermissionError:
