@@ -16,10 +16,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import io
 import json
 import re
+import struct
 import sys
 import types
+import wave
 from pathlib import Path
 
 import pytest
@@ -196,6 +199,101 @@ def _run(smoke, tmp_path, compose, vram, dev=False):
 
 def _fails(report) -> list[str]:
     return [line for line in report.lines if line.startswith("FAIL")]
+
+
+# -- the clip the stack returned ------------------------------------------------
+
+def _wav(high, low, *, width=2, rate=8000, seconds=1, trim=0):
+    """A square wave per channel, or DC where the two levels match."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(len(high))
+        wf.setsampwidth(width)
+        wf.setframerate(rate)
+        fmt = "<" + ("h" if width == 2 else "B") * len(high)
+        cycle = b"".join(struct.pack(fmt, *frame) * (rate // 500) for frame in (high, low))
+        frames = cycle * (250 * seconds)
+        wf.writeframes(frames[:len(frames) - trim])
+    return buf.getvalue()
+
+
+def _clip_case(smoke, tmp_path, audio, seconds=1, mime="audio/wav"):
+    job = {"id": "j", "status": "done", "audio_url": "/clip", "meta": {"provider": "fake", "mime": mime}}
+    compose = types.SimpleNamespace(api_json=lambda *a, **kw: (200, job), api=lambda *a, **kw: (200, audio))
+    vram = types.SimpleNamespace(peak=lambda start, end: None, latest=lambda: None)
+    report = smoke.Report(tmp_path)
+    case = ("music", "fake", {}, (seconds - 0.1, seconds + 0.1))
+    result = smoke.run_case(compose, report, vram, tmp_path, case, "first", 60)
+    assert (tmp_path / result["file"]).read_bytes() == audio
+    return result, report
+
+
+@pytest.mark.parametrize("audio", [
+    pytest.param(_wav((0,), (0,)), id="silence"),
+    pytest.param(_wav((5000,), (5000,)), id="mono-dc"),
+    pytest.param(_wav((5000, -3000), (5000, -3000)), id="unequal-stereo-dc"),
+    # Missing a whole frame keeps the bytes aligned and the declared duration plausible.
+    pytest.param(_wav((5000,), (-5000,))[:-2], id="truncated"),
+    pytest.param(b"not a WAV file", id="malformed"),
+    pytest.param(b"RIFF", id="incomplete-header"),
+    pytest.param(_wav((5000, 100), (-5000, -100), trim=2), id="partial-stereo-frame"),
+    pytest.param(_wav((8195,), (8189,)), id="tiny-variation-on-dc"),
+    # Rounds to 0.001, but the true RMS is just below the threshold.
+    pytest.param(_wav((32, 33), (-33, -33)), id="rms-before-rounding"),
+])
+def test_bad_wav_fails_the_case_and_keeps_the_clip(smoke, tmp_path, audio):
+    result, report = _clip_case(smoke, tmp_path, audio)
+    assert report.failed and _fails(report)
+    assert "invalid WAV ()" not in _fails(report)[0]
+    assert not result.get("ok")
+
+
+def test_unsupported_width_identifies_the_encoding_problem(smoke, tmp_path):
+    result, report = _clip_case(smoke, tmp_path, _wav((64,), (192,), width=1))
+    assert report.failed and not result.get("ok")
+    assert "16-bit PCM" in _fails(report)[0]
+
+
+def test_wav_report_counts_every_sample_and_keeps_the_full_negative_peak(smoke, tmp_path):
+    # One of the four interleaved samples per cycle is full-scale.
+    result, report = _clip_case(smoke, tmp_path, _wav((0, -32768), (0, 0)))
+    assert not report.failed
+    assert result["rms"] == result["max_channel_std"] == 0.5
+    assert result["peak"] == 1.0
+
+
+def test_zero_wave_rate_is_a_failed_case(smoke, tmp_path):
+    audio = bytearray(_wav((5000,), (-5000,)))
+    struct.pack_into("<I", audio, 24, 0)
+    result, report = _clip_case(smoke, tmp_path, bytes(audio))
+    assert report.failed and not result.get("ok")
+
+
+def test_duration_is_checked_before_rounding(smoke, tmp_path):
+    # One frame short of the 1 s minimum, even though it rounds to 1.000.
+    result, report = _clip_case(smoke, tmp_path, _wav((5000,), (-5000,), trim=2), seconds=1.1)
+    assert report.failed and not result.get("ok")
+
+
+@pytest.mark.parametrize("mime", ["audio/mpeg", "application/octet-stream"])
+def test_non_wav_mime_cannot_bypass_the_local_audio_check(smoke, tmp_path, mime):
+    result, report = _clip_case(smoke, tmp_path, _wav((5000,), (-5000,)), mime=mime)
+    assert report.failed and not result.get("ok")
+
+
+@pytest.mark.parametrize(("high", "low", "rate", "seconds"), [
+    pytest.param((5000,), (-5000,), 8000, 1, id="mono"),
+    pytest.param((8196,), (8188,), 8000, 1, id="above-variation-floor"),
+    pytest.param((33,), (-33,), 8000, 1, id="above-rms-floor"),
+    pytest.param((5000, -5000), (-5000, 5000), 8000, 1, id="anti-phase"),
+    # The old stride sampled every fourth interleaved sample, missing the right channel.
+    pytest.param((0, 5000), (0, -5000), 48000, 20, id="right-only"),
+])
+def test_wav_with_signal_in_either_channel_passes(smoke, tmp_path, high, low, rate, seconds):
+    audio = _wav(high, low, rate=rate, seconds=seconds)
+    result, report = _clip_case(smoke, tmp_path, audio, seconds)
+    assert not report.failed, report.lines
+    assert result["ok"] and result["duration"] == seconds and result["rms"] > 0
 
 
 # -- the gateway's cache --------------------------------------------------------
@@ -404,6 +502,133 @@ def test_out_names_the_run_directory(tmp_path):
     # scripts/check.sh gives its dev run a directory of its own, so it can
     # remove exactly that run and nothing else in smoke-results/.
     assert _smoke_gpu().output_dir(str(tmp_path / "run")) == tmp_path / "run"
+
+
+@pytest.mark.parametrize("interrupted", ["first", "warm", "cold", "final readiness"])
+def test_interrupted_run_keeps_completed_cases(smoke, tmp_path, monkeypatch, interrupted):
+    # A round built as a list comprehension lost even its completed cases
+    # when the next call raised. A later readiness failure lost every round.
+    out = tmp_path / "run"
+    compose = FakeCompose([[]])
+    monkeypatch.setattr(smoke, "Compose", lambda files: compose)
+    monkeypatch.setattr(sys, "argv", ["smoke_gpu.py", "--dev", "--out", str(out)])
+    completed = []
+
+    def run_case(compose, report, vram, out, case, round_name, timeout):
+        capability, provider = case[:2]
+        if round_name == interrupted and capability == "music":
+            raise RuntimeError("sensitive command text")
+        completed.append((round_name, provider))
+        return {"round": round_name, "provider": provider, "capability": capability, "ok": True, "seconds": 1.5}
+
+    def ready(compose, report, when, wait=180):
+        if interrupted == "final readiness" and wait == 0:
+            raise RuntimeError("sensitive command text")
+        return True
+
+    monkeypatch.setattr(smoke, "run_case", run_case)
+    monkeypatch.setattr(smoke, "check_ready", ready)
+    assert smoke.main() == 1
+    report = (out / "report.txt").read_text()
+    phase = "final readiness" if interrupted == "final readiness" else f"{interrupted} stub-music"
+    assert phase in report and "RuntimeError" in report and "sensitive command text" not in report
+    assert "FAIL" in report and "PASSED" not in report
+    results = json.loads((out / "results.json").read_text())["results"]
+    assert completed[-1] == (("cold", "stub-sfx") if interrupted == "final readiness" else (interrupted, "stub-voice"))
+    assert [(r["round"], r["provider"]) for r in results] == completed
+    assert all(r["ok"] and r["seconds"] == 1.5 for r in results)
+
+
+def test_interrupt_leaves_the_previous_case_on_disk(smoke, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    monkeypatch.setattr(smoke, "Compose", lambda files: FakeCompose([[]]))
+    monkeypatch.setattr(sys, "argv", ["smoke_gpu.py", "--dev", "--out", str(out)])
+    row = {"round": "first", "provider": "stub-voice", "seconds": 3, "ok": True}
+
+    def run_case(compose, report, vram, out, case, round_name, timeout):
+        if case[0] == "voice":
+            return row
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(smoke, "run_case", run_case)
+    with pytest.raises(KeyboardInterrupt):
+        smoke.main()
+    assert json.loads((out / "results.json").read_text()) == {"results": [row]}
+    assert "PASSED" not in (out / "report.txt").read_text()
+
+
+def test_rejected_settings_leave_empty_results_without_inspecting_a_stack(smoke, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    compose = FakeCompose([[]], timeout="0", probes={"stub": [probe()]}, clock=smoke.time)
+    monkeypatch.setattr(smoke, "Compose", lambda files: compose)
+    monkeypatch.setattr(sys, "argv", ["smoke_gpu.py", "--dev", "--idle-check", "--out", str(out)])
+    assert smoke.main() == 1
+    assert json.loads((out / "results.json").read_text()) == {"results": []}
+    assert smoke.time.names() == []
+
+
+@pytest.mark.parametrize("reply", [
+    None, (503, {"providers": []}), (200, {"upstreams_down": ["models"], "providers": []}),
+    (200, {"raw": "malformed"}), (200, {"providers": None}),
+    (200, {"providers": [{"loaded": True}]}),
+    (200, {"providers": [{"id": "music", "loaded": "false"}]}),
+])
+def test_bad_final_inventory_cannot_pass_or_hide_the_results(smoke, tmp_path, monkeypatch, reply):
+    compose = FakeCompose([[]])
+    report = smoke.Report(tmp_path)
+    rows = [{"round": "warm", "provider": "acestep", "ok": True, "seconds": 4}]
+
+    def inventory(*args, **kwargs):
+        if reply is None:
+            raise RuntimeError("private stderr")
+        return reply
+
+    monkeypatch.setattr(compose, "api_json", inventory)
+    assert smoke.finish(compose, report, tmp_path, rows, None) == 1
+    assert json.loads((tmp_path / "results.json").read_text()) == {"results": rows}
+    text = (tmp_path / "report.txt").read_text()
+    assert "FAIL" in text and "/v1/models" in text and "private stderr" not in text
+    assert "loaded at the end: none" not in text and "PASSED" not in text
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exit", "write"])
+def test_broken_logs_do_not_replace_the_primary_failure(smoke, tmp_path, monkeypatch, failure):
+    compose = FakeCompose([["acestep"]])
+    report = smoke.Report(tmp_path)
+    report.fail("first problem")
+    idle = smoke.IdleCheck(compose, report, FakeVram(), ["stub"], dev=True)
+    if failure == "write":
+        (tmp_path / "compose-logs.txt").mkdir()
+
+    def logs(*args, timeout=None, **kwargs):
+        assert args[0] == "logs" and timeout is not None and timeout > 0
+        if failure == "timeout":
+            raise smoke.subprocess.TimeoutExpired(["private command"], timeout or 0)
+        return types.SimpleNamespace(returncode=int(failure == "exit"), stdout=b"", stderr=b"private stderr")
+
+    monkeypatch.setattr(compose, "run", logs)
+    assert smoke.finish(compose, report, tmp_path, [], idle) == 1
+    assert json.loads((tmp_path / "results.json").read_text()) == {"results": [], "idle_check": idle.result}
+    text = (tmp_path / "report.txt").read_text()
+    assert text.startswith("FAIL  first problem") and "loaded at the end: acestep" in text
+    assert "logs unavailable" in text.lower() and "Logs saved" not in text and "private" not in text
+
+
+def test_failed_final_write_leaves_the_previous_checkpoint(smoke, tmp_path, monkeypatch):
+    previous = {"results": [{"round": "first", "provider": "acestep", "seconds": 8}]}
+    (tmp_path / "results.json").write_text(json.dumps(previous))
+    report = smoke.Report(tmp_path)
+    report.fail("gateway lost")
+
+    def write_failure(self, target):
+        raise OSError("private filesystem detail")
+
+    monkeypatch.setattr(Path, "replace", write_failure)
+    assert smoke.finish(FakeCompose([[]]), report, tmp_path, previous["results"], None) == 1
+    assert json.loads((tmp_path / "results.json").read_text()) == previous
+    text = (tmp_path / "report.txt").read_text()
+    assert text.startswith("FAIL  gateway lost") and "results.json" in text and "private filesystem detail" not in text
+    assert (tmp_path / "compose-logs.txt").exists()
 
 
 def test_out_refuses_a_directory_that_already_exists(tmp_path, monkeypatch, capsys):
