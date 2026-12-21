@@ -173,6 +173,30 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 - Switching accounts, signing out or detecting session expiry stops playback
   and clears the previous account's editor, decoded audio and voice lists.
   Returning tabs check the current session before showing private content.
+- Cancelling queued speech now returns the cancelled job and its finish time
+  to the waiting speech request instead of interrupting that request.
+- Reject generated WAVs with a different constant level in each channel.
+  A stereo clip can still carry sound on just one side.
+- Cancel interrupted timeline moves and trims without changing the clip.
+  A second pointer can no longer finish another pointer’s edit.
+- Stop cancels outstanding playback requests. Play can retry a stalled
+  clip immediately, and a late load cannot restart or replace the audio.
+- Smoke runs keep completed cases when a later step fails. An unavailable
+  final model inventory fails the run, and log collection errors leave the
+  original failure visible.
+- Smoke checks reject malformed, truncated and constant WAV output. They
+  measure every channel and compare duration and signal levels before rounding.
+- Let longer clips finish when a shorter overlapping clip sends more
+  than one end event.
+- Playback now uses the server's copy of a clip even when the browser
+  denies access to IndexedDB before a cache write can start.
+- Playback errors identify the clip, track and start time when audio
+  cannot load. A missing server file now includes instructions to retry.
+- Leaving the editor stops a pending audio download. A late download,
+  cache write or decode can no longer add a clip after you return.
+- A trimmed clip could start with one sample at full volume, even when
+  muted. Playback now starts at the clip's intended level, including
+  silence at the start of a fade-in.
 
 ## [0.3.2] - 2026-11-07
 
