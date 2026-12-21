@@ -348,8 +348,10 @@ with no server-side state and survives a gateway restart. Audio needs no
 routing — every service shares one data volume and the gateway reads it
 directly.
 
-A queued job can be cancelled; a running one cannot. Once work is inside torch
-it is uninterruptible, so `DELETE` returns `409` rather than pretending.
+`DELETE` returns the cancelled job with `200` while it is still queued. If a
+speech request is waiting for that job, it receives `202` with the same
+terminal `cancelled` status, a finish time and no audio. Stop polling there.
+Running or finished jobs return `409` on cancellation.
 
 ## Developing against the remote box
 
