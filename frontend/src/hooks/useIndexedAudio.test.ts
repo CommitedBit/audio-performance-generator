@@ -79,6 +79,30 @@ describe('loadClipAudio', () => {
     expect(set).toHaveBeenCalledWith('k1', blob);
   });
 
+  it('does not start a server fetch if Stop came during the cache lookup', async () => {
+    const asked = server();
+    const controller = new AbortController();
+    vi.mocked(get).mockResolvedValueOnce(undefined);
+    const loading = loadClipAudio({ blobId: 'k1', audioId: 'a1' }, controller.signal);
+    controller.abort();
+
+    await expect(loading).rejects.toMatchObject({ name: 'AbortError' });
+    expect(asked).toEqual([]);
+  });
+
+  it('ignores a response that arrives after Stop instead of caching it', async () => {
+    const controller = new AbortController();
+    vi.mocked(get).mockResolvedValueOnce(undefined);
+    vi.stubGlobal('fetch', async () => {
+      controller.abort();
+      return new Response(new Blob(['stale']));
+    });
+
+    await expect(loadClipAudio({ blobId: 'k1', audioId: 'a1' }, controller.signal))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(set).not.toHaveBeenCalled();
+  });
+
   it('treats a cache that cannot be opened as an empty one', async () => {
     server();
     vi.mocked(get).mockRejectedValueOnce(new DOMException('no IndexedDB here', 'InvalidStateError'));
