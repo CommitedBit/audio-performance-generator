@@ -48,8 +48,11 @@ export async function loadClipAudio(
   }
   const blob = await fetchAudioById(clip.audioId, signal);
   signal?.throwIfAborted();
-  // Cached again under the same key, so the next Play stays local. Best
-  // effort: the audio is in hand either way.
-  await set(clip.blobId, blob).catch(() => {});
+  try {
+    await set(clip.blobId, blob);
+  } catch {
+    // IndexedDB can throw before set returns a promise. The server audio
+    // is already in hand even if the next Play has to fetch it again.
+  }
   return blob;
 }

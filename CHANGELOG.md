@@ -24,6 +24,8 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   measure every channel and compare duration and signal levels before rounding.
 - Let longer clips finish when a shorter overlapping clip sends more
   than one end event.
+- Playback now uses the server's copy of a clip even when the browser
+  denies access to IndexedDB before a cache write can start.
 
 ## [0.3.2] - 2026-11-07
 

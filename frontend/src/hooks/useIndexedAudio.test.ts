@@ -111,6 +111,22 @@ describe('loadClipAudio', () => {
     expect(await blob.text()).toBe('from-server');
   });
 
+  it('returns the server audio when opening IndexedDB throws synchronously on read and write', async () => {
+    const asked = server();
+    const deny = () => {
+      throw new DOMException('IndexedDB access denied', 'SecurityError');
+    };
+    vi.mocked(get).mockImplementationOnce(deny);
+    vi.mocked(set).mockImplementationOnce(deny);
+
+    const blob = await loadClipAudio({ blobId: 'k1', audioId: 'a1' });
+
+    expect(await blob.text()).toBe('from-server');
+    expect(asked).toEqual(['/api/v1/audio/a1']);
+    expect(get).toHaveBeenCalledWith('k1');
+    expect(set).toHaveBeenCalledWith('k1', blob);
+  });
+
   it('still returns the audio when caching it again fails', async () => {
     server();
     vi.mocked(get).mockResolvedValueOnce(undefined);
