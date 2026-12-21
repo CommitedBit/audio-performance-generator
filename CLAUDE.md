@@ -89,6 +89,12 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   disconnects during the wait because a zero-time check can miss them
   through the gateway middleware. Only story changes wake this reader.
   Private drafts and unplaced takes must never appear in its response.
+- On `X-Story-Activity: 1` keep movement previews separate from live
+  saves. Share only an existing clip ID, start and duration for a clean
+  version. The gateway supplies the name and checks both users' current
+  editing access. A random visit ID and increasing sequence prevent a
+  delayed request from undoing cancellation. Only a completed release
+  can enter the edit queue. Never insert peer previews into the store.
 - Recheck the exact visit, clean timeline and gesture state after parsing
   a live response. Replace the clean baseline and project together so
   autosave cannot echo a remote edit. The live visit token survives

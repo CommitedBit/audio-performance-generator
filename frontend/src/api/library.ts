@@ -175,6 +175,7 @@ export async function openProject(item: LibraryProject, signal: AbortSignal): Pr
   const project = timeline(data, item.id);
   const server = { accountId: actor.id, id: item.id, clean: project, ...version(response),
     liveVisit: response.headers.get('X-Story-Live') === '1' ? Symbol() : undefined,
+    activity: response.headers.get('X-Story-Activity') === '1',
     editReceipts: response.headers.get('X-Story-Edits') === '1' };
   scope.throwIfAborted();
   signal.throwIfAborted();
@@ -207,7 +208,8 @@ export async function waitForProject(server: NonNullable<ProjectState['server']>
   if (next.revision < server.revision || (next.revision === server.revision &&
     (server.revision !== 0 || next.etag === server.etag))) invalid();
   const project = timeline(await response.json(), server.id);
-  return { project, server: { ...server, ...next, clean: project } };
+  return { project, server: { ...server, ...next, clean: project,
+    activity: response.headers.get('X-Story-Activity') === '1' } };
 }
 
 export async function renameProject(item: LibraryProject, name: string, signal: AbortSignal) {

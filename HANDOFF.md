@@ -243,9 +243,15 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     idle and renews the request after eight seconds. Multiple saves can
     arrive as one current snapshot. The client defers updates during
     active gestures and unconfirmed writes. A role change or incompatible
-    history stops the editor and requires reopening. Cross-device previews,
-    conflict resolution and automatic reconciliation of pending edits
-    remain open. Exercise them with two separate browser profiles.
+    history stops the editor and requires reopening. Conflict resolution
+    and automatic reconciliation of pending edits remain open.
+  - Activity and drag previews are advisory. Owners and Editors on one
+    gateway exchange account names and temporary geometry for their exact
+    saved revision. The browser samples movement every 160 ms and checks
+    every 640 ms when idle. A three-second lease covers a dropped leave.
+    The gateway keeps sequence numbers for 60 seconds and bounds the
+    table at 4,096 visits. Replicas do not share this state. Test larger
+    groups and background tab throttling before relying on these timings.
   - Catalog 16 records per-edit receipts in the same transaction as
     story history, audio links, activity and the current document. The
     receipt survives restart and contains no clip label or audio.

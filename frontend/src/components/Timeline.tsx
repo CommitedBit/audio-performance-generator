@@ -5,6 +5,7 @@ import type { Clip, Track, TrackType } from '../types/timeline';
 import { accountSignal, onAccessPaused, onAccountChange } from '../api/accountScope';
 import { currentSession } from '../api/accounts';
 import { loadClipAudio } from '../hooks/useIndexedAudio';
+import { useProjectActivity } from '../hooks/useProjectActivity';
 import { AudioEngine, runPlayback } from '../engine/AudioEngine';
 import { ClipAudioError } from '../engine/ClipAudioError';
 import { type TrimSide, trimClip } from '../lib/trim';
@@ -95,6 +96,7 @@ export default function Timeline() {
 
   const activeEdit = useRef<AbortController | null>(null);
   const [preview, setPreview] = useState<{ clip: Clip; patch: Partial<Clip> } | null>(null);
+  const peers = useProjectActivity(!readOnly && project === server?.clean ? server : undefined, preview);
 
   // A release after navigating away must never commit the abandoned edit.
   useLayoutEffect(() => () => activeEdit.current?.abort(), []);
@@ -191,6 +193,9 @@ export default function Timeline() {
     document.addEventListener('pointerup', finish, options);
     document.addEventListener('pointercancel', finish, options);
     document.addEventListener('lostpointercapture', finish, options);
+    document.addEventListener('keydown', ev => {
+      if (ev.key === 'Escape') cancel();
+    }, options);
     window.addEventListener('blur', cancel, options);
     window.addEventListener('pagehide', cancel, options);
   };
@@ -205,6 +210,11 @@ export default function Timeline() {
         <span className="muted small">
           {clips.length} clip{clips.length === 1 ? '' : 's'}
         </span>
+        {peers.length > 0 && (
+          <span className="editing-now small" role="status">
+            Editing now · {peers.map(p => p.name).join(', ')}
+          </span>
+        )}
       </div>
       {message && <p className="error playback-error" role="alert">{message}</p>}
       <div className="timeline" data-readonly={readOnly}>
@@ -266,6 +276,16 @@ export default function Timeline() {
                     onPointerDown={e => beginEdit(e, c, 'right')}
                   />
                   </>}
+                </div>
+              );
+            })}
+            {peers.map((peer, i) => {
+              if (!('clipId' in peer) || !project.clips.some(c =>
+                c.id === peer.clipId && c.trackId === track.id)) return null;
+              return (
+                <div key={i} className="peer-preview"
+                  style={{ left: peer.start * PIXELS_PER_SEC, width: peer.duration * PIXELS_PER_SEC }}>
+                  <span>{peer.name} · preview</span>
                 </div>
               );
             })}

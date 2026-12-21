@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners and Editors can see who else has the timeline open and preview
+  a move or trim as it happens. Escape cancels a drag. A closed tab's
+  preview expires without changing the saved clip.
 - Owners, Editors and Viewers now see committed timeline changes while
   a saved project is open. A dropped connection resumes from the last
   confirmed version. Private drafts stay with their authors.

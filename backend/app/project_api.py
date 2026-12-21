@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.routing import get_route_path
 
 from . import (
+    activity,
     catalog,
     drafts,
     invitations,
@@ -36,6 +37,7 @@ _STORY = PROJECTS + "/{project_id}"
 _DRAFTS = _STORY + "/drafts/{kind}"
 _PLACE = _STORY + "/takes/{audio_id}/place"
 _EDITS = _STORY + "/edits"
+_ACTIVITY = _STORY + "/activity"
 LIVE_WAIT = 8.0
 LIVE_INTERVAL = 0.3
 
@@ -95,7 +97,8 @@ def _command(
     path: Path, route: str, project_id: str | None, fields: dict | None, token: str | None, expected: list[str],
     match: list[str], resource: str | None,
 ) -> Response:
-    with catalog.connect(path) as db:
+    connection = catalog.connect(path, read_only=True) if route == _ACTIVITY else catalog.connect(path)
+    with connection as db:
         # A v2 catalog can still serve sessions, but must not accept new
         # projects until sharing and membership checks are installed.
         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -115,9 +118,17 @@ def _command(
             return JSONResponse(result, headers=NO_STORE)
         # The optional account header is only a stale-tab guard. The cookie
         # identifies the actor even when a client also has the service key.
-        if not identity or ((expected or route in (_PLACE, _EDITS)) and expected != [identity["id"]]):
+        if not identity or ((expected or route in (_PLACE, _EDITS, _ACTIVITY)) and expected != [identity["id"]]):
             return error(401, "Sign in required")
         actor = identity["id"]
+        if route == _ACTIVITY:
+            if version < 16:
+                raise catalog.CatalogError("Activity unavailable")
+            roles.require(db, actor, project_id, "editTimeline")
+            if not match:
+                return error(428, "Open the project before sharing activity.")
+            peers = activity.exchange(db, path, project_id, actor, token, fields, match)
+            return JSONResponse({"peers": peers}, headers=NO_STORE)
         if route == "copy":
             if not match:
                 return error(428, "Open the project before copying.")
@@ -164,6 +175,7 @@ def _command(
                 raw, tag = story_documents.open_story(db, actor, project_id)
                 if version >= 16:
                     headers["X-Story-Live"] = "1"
+                    headers["X-Story-Activity"] = "1"
             else:
                 if project_id is not None and not match:
                     return error(428, "Open the project before saving.")
@@ -293,7 +305,7 @@ def _live_read(request: Request, project: str) -> Response:
                 return Response(status_code=204, headers=headers)
             raw, tag = snapshot
             return Response(raw, media_type="application/json",
-                            headers={**headers, "X-Story-Edits": "1", "ETag": tag})
+                            headers={**headers, "X-Story-Edits": "1", "X-Story-Activity": "1", "ETag": tag})
     except PermissionError:
         return error(403, "Action unavailable")
     except story_documents.StaleRevision:
@@ -335,6 +347,15 @@ async def project_live(request: Request, project_id: str) -> Response:
         # Neither the SQLite transaction nor a worker thread spans this wait.
         if await _disconnected(request, min(remaining, LIVE_INTERVAL)):
             return reply
+
+
+@router.post(_ACTIVITY)
+async def project_activity(request: Request, project_id: str) -> Response:
+    if request.headers.getlist("x-story-project") != [project_id]:
+        return error(403, "Action unavailable")
+    if request.scope["query_string"]:
+        return error(400, "Invalid request")
+    return await _serve(request, _ACTIVITY, project_id)
 
 
 @router.post(_EDITS)
@@ -420,10 +441,19 @@ async def _serve(request: Request, route: str, project_id: str | None, resource:
             fields = await reader(request)
             if isinstance(fields, Response):
                 return fields
-        return await run_in_threadpool(
-            _command, path, route, project_id, fields, request.cookies.get(COOKIE),
-            request.headers.getlist("x-story-account"), request.headers.getlist("if-match"), resource,
-        )
+
+        def dispatch() -> Response:
+            result = _command(
+                path, route, project_id, fields, request.cookies.get(COOKIE),
+                request.headers.getlist("x-story-account"), request.headers.getlist("if-match"), resource,
+            )
+            # Only after COMMIT. Readers can still announce a drag under the
+            # old role until then, and a failed write must leave visits alone.
+            if route == "members" and fields and result.status_code == 200 and fields["role"] != fields["previousRole"]:
+                activity.forget(path, project_id, fields["accountId"])
+            return result
+
+        return await run_in_threadpool(dispatch)
     except drafts.ConflictError:
         return error(409, "Draft unavailable. Refresh before trying again.")
     except story_documents.StaleRevision:

@@ -42,6 +42,7 @@ beforeEach(async () => {
   request.mockClear();
 });
 afterEach(() => {
+  vi.useRealTimers();
   act(() => root.unmount());
   host.remove();
   vi.restoreAllMocks();
@@ -735,4 +736,226 @@ it('holds the confirmed cursor and blocks new requests during uncertain placemen
   await act(async () => receive(liveStory(2, 5)));
   expect(store.getState().server?.revision).toBe(1);
   expect(request).toHaveBeenCalledTimes(2);
+});
+
+const activity = vi.fn<typeof fetch>();
+const preview = { name: 'River Moss', clipId: 'c', start: 4, duration: 0.5 };
+
+async function together(role: 'editor' | 'owner' | 'viewer' = 'editor') {
+  const initial = liveStory(1, 0, role);
+  initial.headers.set('X-Story-Activity', '1');
+  request.mockResolvedValueOnce(initial);
+  const receive = suspend();
+  request.mockImplementation(() => new Promise(() => {}));
+  activity.mockReset().mockImplementation(async () => Response.json({ peers: [preview, { name: 'Kim' }] }));
+  const direct = fetch;
+  vi.stubGlobal('fetch', (path: string, options?: RequestInit) =>
+    path.endsWith('/activity') ? activity(path, options) : direct(path, options));
+  await openProject({ id: project.id, title: 'River', role, revision: 1, updatedAt: 17 }, new AbortController().signal);
+  vi.useFakeTimers();
+  await act(async () => root.render(<App />));
+  return receive;
+}
+
+function update(index: number) {
+  const [path, options] = activity.mock.calls.at(index)!;
+  expect(path).toBe('/api/v1/projects/river/activity');
+  expect(options).toMatchObject({ method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+  const headers = new Headers(options!.headers);
+  expect(headers.get('X-Story-Project')).toBe('river');
+  expect(headers.get('X-Story-Account')).toBe('ada');
+  expect(headers.has('X-API-Key')).toBe(false);
+  return { tag: headers.get('If-Match'), ...JSON.parse(String(options!.body)) };
+}
+
+async function tick(ms = 160) {
+  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+}
+
+function point(type: string, x: number, target: EventTarget = document) {
+  act(() => { target.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1, isPrimary: true, clientX: x })); });
+}
+
+it.each(['editor', 'owner'] as const)('shows temporary peer positions to an %s without moving the saved clip', async role => {
+  await together(role);
+  const names = host.querySelector('.editing-now');
+  expect(names?.textContent).toContain('River Moss');
+  expect(names?.textContent).toContain('Kim');
+  const ghost = host.querySelector<HTMLElement>('.story-track .peer-preview');
+  expect(ghost?.style.left).toBe('400px');
+  expect(ghost?.style.width).toBe('50px');
+  expect(ghost?.textContent).toContain('River Moss');
+  expect(host.querySelector<HTMLElement>('.clip')?.style.left).toBe('0px');
+  expect(store.getState().project).toBe(store.getState().server?.clean);
+  expect(store.getState().pendingEdits).toHaveLength(0);
+  const visit = update(0).visit;
+  expect(visit).toMatch(/^[a-f0-9-]{36}$/);
+  expect(update(0)).toEqual({ tag: tag(1), state: 'here', visit, seq: '1' });
+  activity.mockImplementation(async () => Response.json({ peers: [] }));
+  await tick(800);
+  expect(host.querySelector('.editing-now, .peer-preview')).toBeNull();
+  expect(request.mock.calls.every(([, o]) => o?.method === 'GET')).toBe(true);
+});
+
+it('excludes Viewers from the editing roster', async () => {
+  await together('viewer');
+  await tick(1200);
+  expect(activity).not.toHaveBeenCalled();
+});
+
+it.each(['pointercancel', 'escape', 'blur'])('coalesces pointer movement and withdraws the last preview on %s', async end => {
+  await together();
+  const original = store.getState().project;
+  const clip = host.querySelector<HTMLElement>('.clip')!;
+  point('pointerdown', 100, clip);
+  for (let i = 1; i <= 100; i++) point('pointermove', 100 + i);
+  await tick();
+  expect(activity).toHaveBeenCalledTimes(2);
+  const visit = update(0).visit;
+  expect(update(1)).toEqual({ tag: tag(1), state: 'preview', clipId: 'c', start: '1',
+    duration: '1', seq: '2', visit });
+  expect(clip.style.left).toBe('100px');
+  point('pointermove', 225);
+  await tick();
+  expect(update(2)).toMatchObject({ start: '1.25', seq: '3', visit });
+  if (end === 'escape') act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+  else if (end === 'blur') act(() => { window.dispatchEvent(new Event('blur')); });
+  else point('pointercancel', 225);
+  point('pointerup', 225);
+  await tick();
+  expect(update(3)).toEqual({ tag: tag(1), state: 'here', seq: '4', visit });
+  expect(clip.style.left).toBe('0px');
+  expect(store.getState().project).toBe(original);
+  expect(request.mock.calls.every(([, o]) => o?.method === 'GET')).toBe(true);
+});
+
+it('shares only trim geometry and leaves before an unmounted gesture can commit', async () => {
+  await together();
+  point('pointerdown', 100, host.querySelector('.right-handle')!);
+  point('pointermove', 75);
+  await tick();
+  const visit = update(0).visit;
+  expect(update(1)).toEqual({ state: 'preview', tag: tag(1), visit, seq: '2',
+    clipId: 'c', start: '0', duration: '0.75' });
+  act(() => button('Close project').click());
+  expect(update(-1)).toEqual({ state: 'leave', tag: tag(1), visit, seq: '3' });
+  point('pointerup', 75);
+  await tick(1800);
+  expect(activity).toHaveBeenCalledTimes(3);
+  expect(request.mock.calls.every(([, o]) => o?.method === 'GET')).toBe(true);
+});
+
+it('drops peer activity at pagehide and returns with a distinct visit', async () => {
+  await together();
+  act(() => { window.dispatchEvent(new Event('pagehide')); });
+  await tick(1600);
+  expect(host.querySelector('.peer-preview')).toBeNull();
+  expect(activity).toHaveBeenCalledTimes(2);
+  expect(update(1)).toMatchObject({ visit: update(0).visit, state: 'leave', seq: '2' });
+  await act(async () => { window.dispatchEvent(new Event('pageshow')); });
+  await tick(160);
+  expect(update(2).visit).not.toBe(update(0).visit);
+  expect(update(2).state).toBe('here');
+});
+
+it('cannot install a late activity reply from an older story revision', async () => {
+  const receive = await together();
+  let delayed!: (r: Response) => void;
+  activity.mockReturnValueOnce(new Promise(resolve => { delayed = resolve; }))
+    .mockImplementation(async () => Response.json({ peers: [] }));
+  await tick(800);
+  const pending = activity.mock.calls.at(-1)![1]?.signal;
+  const next = liveStory(2, 3);
+  next.headers.set('X-Story-Activity', '1');
+  await act(async () => receive(next));
+  expect(pending?.aborted).toBe(true);
+  expect(update(-1)).toMatchObject({ tag: tag(2), state: 'here' });
+  await act(async () => delayed(Response.json({ peers: [preview] })));
+  expect(host.querySelector('.editing-now, .peer-preview')).toBeNull();
+  expect(store.getState().project.clips[0].start).toBe(3);
+});
+
+it('clears activity on connection loss and can recover without touching autosave', async () => {
+  await together();
+  activity.mockRejectedValueOnce(new Error('offline'));
+  await tick();
+  expect(host.querySelector('.peer-preview')).toBeNull();
+  expect(store.getState().saveError).toBeUndefined();
+  await tick(640);
+  expect(host.querySelector('.peer-preview')).toBeTruthy();
+});
+
+it.each([{ ...preview, clipId: 'unknown' }, { ...preview, start: -1 }, { ...preview, duration: 0 },
+  { ...preview, text: 'private' }, { name: '   ' }, { name: 'Kai', start: 1 }])(
+  'clears a malformed peer response %o', async peer => {
+    await together();
+    activity.mockImplementation(async () => Response.json({ peers: [peer] }));
+    await tick(800);
+    expect(host.querySelector('.editing-now, .peer-preview')).toBeNull();
+  });
+
+it('samples moving peers more often than idle visitors', async () => {
+  await together();
+  activity.mockImplementation(async () => Response.json({ peers: [{ ...preview, start: 6 }] }));
+  await tick();
+  expect(host.querySelector<HTMLElement>('.peer-preview')?.style.left).toBe('600px');
+  activity.mockImplementation(async () => Response.json({ peers: [{ name: 'Kim' }] }));
+  await tick();
+  expect(host.querySelector('.peer-preview')).toBeNull();
+  const count = activity.mock.calls.length;
+  await tick(480);
+  expect(activity).toHaveBeenCalledTimes(count);
+  await tick();
+  expect(activity).toHaveBeenCalledTimes(count + 1);
+});
+
+it('hides peers if the next exchange stops responding', async () => {
+  await together();
+  activity.mockImplementation(() => new Promise(() => {}));
+  await tick(3001);
+  expect(host.querySelector('.editing-now, .peer-preview')).toBeNull();
+  expect(activity.mock.calls[1][1]?.signal?.aborted).toBe(true);
+});
+
+it('aborts a delayed preview on cancel and ignores the late reply', async () => {
+  await together();
+  let reply!: (r: Response) => void;
+  activity.mockReturnValueOnce(new Promise(resolve => { reply = resolve; }))
+    .mockImplementation(async () => Response.json({ peers: [] }));
+  point('pointerdown', 100, host.querySelector('.clip')!);
+  point('pointermove', 200);
+  await tick();
+  expect(update(1).state).toBe('preview');
+  point('pointercancel', 200);
+  await tick();
+  expect(activity.mock.calls[1][1]?.signal?.aborted).toBe(true);
+  expect(update(2).state).toBe('here');
+  await act(async () => reply(Response.json({ peers: [preview] })));
+  expect(host.querySelector('.editing-now, .peer-preview')).toBeNull();
+});
+
+it('does not republish an old drag on a fresh visit with the same clip ID', async () => {
+  await together();
+  point('pointerdown', 100, host.querySelector('.clip')!);
+  point('pointermove', 200);
+  await tick();
+  expect(update(1).state).toBe('preview');
+  const current = store.getState();
+  const clean = structuredClone(current.project);
+  await act(async () => store.setState({
+    project: clean, server: { ...current.server!, clean, liveVisit: Symbol() },
+  }));
+  expect(update(-1).visit).not.toBe(update(1).visit);
+  expect(update(-1).state).toBe('here');
+  point('pointerup', 200);
+  expect(store.getState().project).toBe(clean);
+});
+
+it('drops activity and stops posting on an account switch', async () => {
+  await together();
+  const count = activity.mock.calls.length;
+  act(() => resetAccountScope());
+  expect(host.querySelector('.editing-now, .peer-preview')).toBeNull();
+  await tick(1600);
+  expect(activity.mock.calls).toHaveLength(count);
 });

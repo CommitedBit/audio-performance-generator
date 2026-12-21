@@ -1,5 +1,33 @@
 .playback-error { overflow-wrap: anywhere; }
 
+.editing-now {
+  color: #82e4cd;
+  overflow-wrap: anywhere;
+}
+
+/* Leave the real clip and its handles available under a peer's preview. */
+.peer-preview {
+  position: absolute;
+  z-index: 1;
+  top: 24px;
+  height: 48px;
+  border: 2px dashed #82e4cd;
+  border-radius: 4px;
+  background: rgb(38 180 151 / 16%);
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.peer-preview span {
+  display: inline-block;
+  padding: 1px 5px;
+  background: #103a34;
+  color: #bdfff1;
+  font-size: 12px;
+}
+
 /* A take on an empty track begins at zero. Reserve a separate line above
    the handles so the track name cannot cover the shared prompt. */
 .story-track { min-height: 80px; }
