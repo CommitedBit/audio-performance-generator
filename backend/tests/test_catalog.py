@@ -27,7 +27,7 @@ def test_round_trip_preserves_ids_and_old_media(tmp_path):
     snapshot.write_bytes(b"old backup")
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     path = tmp_path / "catalog.db"
-    catalog.migrate(path)
+    catalog.migrate(path, target=1)
     rows = {
         "accounts": ("a", "Alice", "full"),
         "devices": ("d", "a"),
@@ -76,7 +76,7 @@ def test_reject_unknown_or_incomplete_schema(tmp_path):
 def test_interrupted_schema_change_is_atomic(tmp_path, monkeypatch, target):
     path = tmp_path / "catalog.db"
     if target == 0:
-        catalog.migrate(path)
+        catalog.migrate(path, target=1)
     real_connect = sqlite3.connect
 
     def interrupt(*args, **kwargs):
@@ -118,12 +118,12 @@ def test_repeated_installers_serialize(tmp_path):
     path = tmp_path / "catalog.db"
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(catalog.migrate, [path] * 8))
-    assert inspect(path) == (1, TABLES)
+    assert inspect(path) == (2, TABLES | {"credentials", "sessions"})
 
 
 def test_invalid_target_cannot_create_a_catalog(tmp_path):
     path = tmp_path / "catalog.db"
-    for target in (2, -1, True, 1.0):
+    for target in (3, -1, True, 1.0):
         with pytest.raises(ValueError):
             catalog.migrate(path, target=target)
     assert not path.exists()

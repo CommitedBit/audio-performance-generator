@@ -170,6 +170,9 @@ export default function GenerationPanel() {
         }
       }
 
+      // Cache and decode can finish after leaving the editor and switching accounts.
+      if (ac.signal.aborted) return;
+
       // audio_id is what the clip's audio is fetched back by once the browser
       // has dropped its cached copy.
       addClip(trackId, blobId, duration, { audioId: finished.audio_id ?? undefined, label: prompt });

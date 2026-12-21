@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Optional gateway accounts with installer-only first administrator setup,
+  sign-in, account switching, sign-out and expiring browser sessions.
+  Account changes close the current tab's timeline after confirmation when
+  it contains clips. Late generation results cannot repopulate that timeline.
 - An opt-in SQLite catalog gives accounts, devices, projects and media
   stable IDs. Rolling back the schema preserves its records and leaves
   existing audio and voice files untouched.

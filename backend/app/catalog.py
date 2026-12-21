@@ -29,19 +29,37 @@ _TABLES = {
         UNIQUE (kind, source_id)""",
 }
 _PARKED = "_saved_v1_"
+_AUTH = {
+    "credentials": """account_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}accounts"(id),
+        login TEXT UNIQUE NOT NULL COLLATE NOCASE,
+        salt BLOB NOT NULL,
+        verifier BLOB NOT NULL,
+        admin INTEGER NOT NULL DEFAULT 0 CHECK (admin IN (0, 1))""",
+    "sessions": """digest BLOB PRIMARY KEY NOT NULL,
+        account_id TEXT NOT NULL REFERENCES "{auth}credentials"(account_id),
+        expires_at INTEGER NOT NULL""",
+}
+_PARKED_AUTH = "_saved_v2_"
 
 
 class CatalogError(RuntimeError):
     """The selected database cannot safely be opened as a project catalog."""
 
 
-def _schema(prefix: str) -> dict[str, str]:
+def _schema(version: int, *, credentials: bool) -> dict[str, str]:
     # Quote names the same way as SQLite's ALTER TABLE RENAME. The schema
     # check also covers constraints, which a column-name check would miss.
-    return {
+    prefix = _PARKED if version == 0 else ""
+    tables = {
         prefix + name: f'CREATE TABLE "{prefix}{name}" ({columns.format(prefix=prefix)})'
         for name, columns in _TABLES.items()
     }
+    if credentials:
+        auth = "" if version == 2 else _PARKED_AUTH
+        for name, definition in _AUTH.items():
+            columns = definition.format(prefix=prefix, auth=auth)
+            tables[auth + name] = f'CREATE TABLE "{auth}{name}" ({columns})'
+    return tables
 
 
 def _version(db: sqlite3.Connection) -> int | None:
@@ -50,16 +68,22 @@ def _version(db: sqlite3.Connection) -> int | None:
     objects = dict(db.execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
     if not app and not version and not objects:
         return None
-    if app != _APPLICATION_ID or version not in (0, 1):
+    if app != _APPLICATION_ID or version not in (0, 1, 2):
         raise CatalogError("Unrecognized catalog or unsupported version")
-    if objects != _schema("" if version else _PARKED):
+    credentials = version == 2 or _PARKED_AUTH + "credentials" in objects
+    if objects != _schema(version, credentials=credentials):
         raise CatalogError("Catalog schema mismatch")
     return version
 
 
-def migrate(path: Path, target: int = 1) -> None:
-    """Install v1, park it at v0, or restore it. Repeating a step is safe."""
-    if type(target) is not int or target not in (0, 1):
+def _rename(db: sqlite3.Connection, tables: dict[str, str], old: str, new: str) -> None:
+    for name in tables:
+        db.execute(f'ALTER TABLE "{old}{name}" RENAME TO "{new}{name}"')
+
+
+def migrate(path: Path, target: int = 2) -> None:
+    """Install or park core records (v1) and sign-in tables (v2)."""
+    if type(target) is not int or target not in (0, 1, 2):
         raise ValueError("Unsupported catalog version")
     if target == 0 and not Path(path).exists():
         return
@@ -75,12 +99,24 @@ def migrate(path: Path, target: int = 1) -> None:
             return
         if current is None:
             db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
-            for statement in _schema("").values():
+            for statement in _schema(1, credentials=False).values():
                 db.execute(statement)
-        else:
-            old, new = ("", _PARKED) if target == 0 else (_PARKED, "")
-            for name in _TABLES:
-                db.execute(f'ALTER TABLE "{old}{name}" RENAME TO "{new}{name}"')
+        if current == 2:
+            # Downgrading must never make old cookies valid after a later upgrade.
+            db.execute("DELETE FROM sessions")
+            _rename(db, _AUTH, "", _PARKED_AUTH)
+        if current == 0:
+            _rename(db, _TABLES, _PARKED, "")
+        if target == 0:
+            _rename(db, _TABLES, "", _PARKED)
+        if target == 2:
+            parked = db.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (_PARKED_AUTH + "credentials",))
+            if parked.fetchone():
+                _rename(db, _AUTH, _PARKED_AUTH, "")
+            else:
+                schema = _schema(2, credentials=True)
+                for name in _AUTH:
+                    db.execute(schema[name])
         db.execute(f"PRAGMA user_version = {target}")
         if _version(db) != target or db.execute("PRAGMA foreign_key_check").fetchone():
             raise CatalogError("Incomplete catalog migration")
@@ -96,6 +132,6 @@ def connect(path: Path) -> Iterator[sqlite3.Connection]:
         # Reserve the writer before reading the schema. Two deferred readers
         # cannot both upgrade their locks when the same import is retried.
         db.execute("BEGIN IMMEDIATE")
-        if _version(db) != 1:
+        if _version(db) not in (1, 2):
             raise CatalogError("Project catalog is inactive")
         yield db

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   type CapabilityStatus,
   type HealthInfo,
@@ -23,8 +24,7 @@ const CAPABILITY_LABEL: Record<CapabilityStatus, string> = {
  * Server access, status, and voice-clone reference management.
  *
  * Model-provider credentials (ElevenLabs, HuggingFace) live in the server's
- * environment and never reach the browser. The one thing the browser holds is
- * this server's own access key, when the operator sets API_KEY.
+ * environment and never reach the browser.
  */
 export default function SettingsPage() {
   const { models, loading, error, refresh } = useModels();
@@ -92,10 +92,11 @@ export default function SettingsPage() {
 
   return (
     <div className="panel">
+      <Link to="/account">Account</Link>
       <h2>Access key</h2>
       <p className="muted small">
-        Only needed when the server sets <code>API_KEY</code>. Stored in this browser and sent
-        with every request.
+        Only needed when the server sets <code>API_KEY</code>. Stored in this browser for
+        editor and server requests. Account sign-in is separate.
       </p>
       <div className="row">
         <input

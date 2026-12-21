@@ -5,8 +5,8 @@ loopback-bound single-user box. Set API_KEY before exposing the service on a
 LAN or through a tunnel -- an open endpoint means anyone who can reach it can
 monopolise the GPU and read or upload voice-clone reference samples.
 
-Deliberately a static shared secret rather than user accounts: this is a
-single-user tool, and a login system would be more surface, not less.
+The gateway handles its optional account session endpoint separately.
+An account cookie never substitutes for the service key here.
 
 Implemented as middleware rather than an app-level dependency so /health can be
 exempt -- container healthchecks and orchestration probes must not need a key,
