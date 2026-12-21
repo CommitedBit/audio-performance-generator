@@ -1,7 +1,8 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError } from '../api/client';
 import useProjectStore, { orderedClips } from '../store/useProjectStore';
 import type { Clip, TrackType } from '../types/timeline';
+import { accountSignal, onAccessPaused, onAccountChange } from '../api/accountScope';
 import { currentSession } from '../api/accounts';
 import { loadClipAudio } from '../hooks/useIndexedAudio';
 import { AudioEngine, runPlayback } from '../engine/AudioEngine';
@@ -44,6 +45,14 @@ const engine = new AudioEngine(async (clip, ...options) => {
   }
 });
 
+// Decoded audio can remain in the page's engine even after leaving the editor.
+function stopPrivateAudio() {
+  engine.stop();
+  engine.clearDecodedAudio();
+}
+onAccountChange(stopPrivateAudio);
+onAccessPaused(stopPrivateAudio);
+
 export default function Timeline() {
   const project = useProjectStore(s => s.project);
   const rawClips = useProjectStore(s => s.project.clips);
@@ -60,16 +69,24 @@ export default function Timeline() {
   useLayoutEffect(() => () => activeEdit.current?.abort(), []);
 
   // The engine outlives this component; leaving the editor stops what it plays.
-  useEffect(() => () => engine.stop(), []);
+  // Bind to the mount so a late cleanup or completion cannot stop the next account.
+  const [scope] = useState(() => currentSession === 'disabled' ? undefined : accountSignal());
+  const stop = useCallback(() => {
+    if (!scope?.aborted) engine.stop();
+  }, [scope]);
+  useEffect(() => stop, [stop]);
 
   const play = () => {
-    if (playing) return;
+    if (playing || scope?.aborted) return;
     setError(null);
     // A previous decode cannot authorize another play after server revocation.
-    if (currentSession !== 'disabled') engine.clearDecodedAudio();
+    if (scope) engine.clearDecodedAudio();
     // Nothing is awaited before engine.play, so it runs inside this click
     // and can resume the AudioContext.
-    runPlayback(() => engine.play(clips), setPlaying).catch((err: unknown) => {
+    runPlayback(() => engine.play(clips), value => {
+      if (!scope?.aborted) setPlaying(value);
+    }).catch((err: unknown) => {
+      if (scope?.aborted) return;
       setError(err instanceof ApiError ? `${err.message} (HTTP ${err.status})` : String(err));
     });
   };
@@ -123,7 +140,7 @@ export default function Timeline() {
     <div className="panel">
       <div className="row">
         <button onClick={play} disabled={playing || clips.length === 0}>Play</button>
-        <button onClick={() => engine.stop()} disabled={!playing}>Stop</button>
+        <button onClick={stop} disabled={!playing}>Stop</button>
         <span className="muted small">
           {clips.length} clip{clips.length === 1 ? '' : 's'}
         </span>

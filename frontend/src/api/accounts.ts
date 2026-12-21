@@ -1,3 +1,5 @@
+import { accountSignal, resetAccountScope } from './accountScope';
+
 export type Session = 'disabled' | 'signed out' | {
   id: string; name: string; kind: 'full' | 'guest'; admin: boolean;
 };
@@ -12,7 +14,14 @@ export let mediaApiBase: string = import.meta.env.VITE_API_BASE ?? '/api';
 
 export class InvalidLogin extends Error {}
 
-export function accountRequest(
+export function expireAccount() {
+  if (typeof currentSession === 'object') {
+    currentSession = 'signed out';
+    resetAccountScope();
+  }
+}
+
+export async function accountRequest(
   path: 'session' | 'projects' | 'voice-permissions' | ProjectPath | 'invitations' | 'invitations/accept',
   method: Method, body?: string, signal?: AbortSignal, accountId?: string,
 ) {
@@ -23,16 +32,31 @@ export function accountRequest(
   if (body) headers.set('Content-Type', 'application/json');
   // Reject a mutation if another tab has switched the session cookie.
   if (accountId) headers.set('X-Story-Account', accountId);
-  return fetch('/api/v1/' + path, {
-    method, body, signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+  const scope = accountSignal();
+  const signals = signal ? [signal, deadline] : [deadline];
+  if (path !== 'session') signals.push(scope);
+  const response = await fetch('/api/v1/' + path, {
+    method, body, signal: AbortSignal.any(signals),
     headers,
     credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
   });
+  if (path !== 'session') {
+    scope.throwIfAborted();
+    if (response.status === 401) expireAccount();
+  }
+  return response;
 }
 
 export async function requestSession(method: Method, body?: string, signal?: AbortSignal): Promise<Session> {
+  const scope = accountSignal();
   const response = await accountRequest('session', method, body, signal);
-  if (response.status === 404) return 'disabled';
+  signal?.throwIfAborted();
+  if (method === 'GET') scope.throwIfAborted();
+  if (response.status === 404) {
+    // A later outage cannot turn an account tab back into a shared-key client.
+    expireAccount();
+    return 'disabled';
+  }
   if (method === 'POST' && response.status === 401) throw new InvalidLogin();
   let next: Session;
   if ((method === 'GET' && response.status === 401) || (method === 'DELETE' && response.status === 204)) {
@@ -48,7 +72,13 @@ export async function requestSession(method: Method, body?: string, signal?: Abo
     throw new Error('Session request failed');
   }
   signal?.throwIfAborted();
+  if (method === 'GET') scope.throwIfAborted();
+  const previous = currentSession;
   mediaApiBase = '/api';
   currentSession = next;
+  const changed = typeof previous === 'object' && typeof next === 'object'
+    ? previous.id !== next.id || previous.kind !== next.kind || previous.admin !== next.admin
+    : previous !== next;
+  if (changed || method !== 'GET') resetAccountScope(method !== 'GET');
   return next;
 }

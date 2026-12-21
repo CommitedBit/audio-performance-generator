@@ -27,7 +27,7 @@ function formatRange(lo: number, hi: number): string {
 export default function GenerationPanel() {
   const addClip = useProjectStore(s => s.addClip);
   const project = useProjectStore(s => s.project);
-  const { models, loading, error: modelsError, refresh } = useModels();
+  const { models, loading, error: modelsError, refresh, account, expired } = useModels();
 
   const [capability, setCapability] = useState<Capability>('voice');
   const [text, setText] = useState('');
@@ -43,10 +43,10 @@ export default function GenerationPanel() {
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!busy) return;
+    if (!busy || expired) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [busy]);
+  }, [busy, expired]);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -106,7 +106,7 @@ export default function GenerationPanel() {
 
   const handleGenerate = async () => {
     const prompt = text.trim();
-    if (!prompt || !provider) return;
+    if (account.aborted || !prompt || !provider) return;
 
     if (secondsSpec && !(Number.isFinite(seconds) && seconds >= minSeconds && seconds <= maxSeconds)) {
       // Checked here rather than left to the server so an out-of-range value
@@ -123,11 +123,12 @@ export default function GenerationPanel() {
 
     const ac = new AbortController();
     abortRef.current = ac;
+    const signal = AbortSignal.any([ac.signal, account]);
     // The store can change before React commits. A reopened project
     // can reuse every id, but it has a new set of tracks.
     const isCurrent = () => {
       const current = useProjectStore.getState().project;
-      return !ac.signal.aborted && current.id === project.id && current.tracks === project.tracks;
+      return !signal.aborted && current.id === project.id && current.tracks === project.tracks;
     };
     setStartedAt(Date.now());
     setNow(Date.now());
@@ -146,8 +147,8 @@ export default function GenerationPanel() {
           voiceId: capability === 'voice' ? voiceId : undefined,
           seconds: secondsSpec ? seconds : undefined,
         },
-        ac.signal,
-        setJob
+        signal,
+        update => { if (isCurrent()) setJob(update); }
       );
       if (!isCurrent()) return;
       // Neither IndexedDB nor decoding can be aborted once started.
@@ -171,7 +172,7 @@ export default function GenerationPanel() {
       }
 
       // Cache and decode can finish after leaving the editor and switching accounts.
-      if (ac.signal.aborted) return;
+      if (!isCurrent()) return;
 
       // audio_id is what the clip's audio is fetched back by once the browser
       // has dropped its cached copy.
@@ -184,12 +185,15 @@ export default function GenerationPanel() {
       // and no explanation. Put it on screen.
       setError(err instanceof ApiError ? `${err.message} (HTTP ${err.status})` : String(err));
     } finally {
-      if (!isCurrent()) setJob(null);
-      setBusy(false);
+      if (!account.aborted) {
+        if (!isCurrent()) setJob(null);
+        setBusy(false);
+      }
       abortRef.current = null;
     }
   };
 
+  if (expired) return null;
   const active = CAPABILITIES.find(c => c.id === capability)!;
   const blocked = busy || !provider?.available || !text.trim();
 

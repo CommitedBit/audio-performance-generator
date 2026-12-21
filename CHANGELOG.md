@@ -26,13 +26,16 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   works once, and existing accounts can join multiple projects.
 - Optional gateway accounts with installer-only first administrator setup,
   sign-in, account switching, sign-out and expiring browser sessions.
-  Account changes close the current tab's timeline after confirmation when
-  it contains clips. Late generation results cannot repopulate that timeline.
+  Account changes close unsaved timelines and prompts across the browser's
+  open tabs. Late generation results cannot repopulate a closed timeline.
 - An opt-in SQLite catalog gives accounts, devices, projects and media
   stable IDs. Rolling back the schema preserves its records and leaves
   existing audio and voice files untouched.
 
 ### Fixed
+- Switching accounts, signing out or detecting session expiry stops playback
+  and clears the previous account's editor, decoded audio and voice lists.
+  Returning tabs check the current session before showing private content.
 - Cancelling queued speech now returns the cancelled job and its finish time
   to the waiting speech request instead of interrupting that request.
 - Reject generated WAVs with a different constant level in each channel.

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { currentSession } from '../api/accounts';
 import {
@@ -28,7 +28,7 @@ const CAPABILITY_LABEL: Record<CapabilityStatus, string> = {
  * environment and never reach the browser.
  */
 export default function SettingsPage() {
-  const { models, loading, error, refresh } = useModels();
+  const { models, loading, error, refresh, account, expired } = useModels();
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [voices, setVoices] = useState<VoiceReference[]>([]);
   const [busy, setBusy] = useState(false);
@@ -41,38 +41,46 @@ export default function SettingsPage() {
 
   useEffect(() => {
     const ac = new AbortController();
-    fetchHealth(ac.signal).then(setHealth).catch(() => setHealth(null));
+    const signal = AbortSignal.any([ac.signal, account]);
+    if (signal.aborted) return;
+    fetchHealth(signal)
+      .then(result => { if (!signal.aborted) setHealth(result); })
+      .catch(() => { if (!signal.aborted) setHealth(null); });
     return () => ac.abort();
-  }, [models]);
+  }, [models, account]);
 
-  const reloadVoices = () =>
-    listVoiceReferences()
-      .then(r => setVoices(r.voices))
-      .catch(() => setVoices([]));
+  const reloadVoices = useCallback(() => {
+    if (account.aborted) return;
+    return listVoiceReferences()
+      .then(result => { if (!account.aborted) setVoices(result.voices); })
+      .catch(() => { if (!account.aborted) setVoices([]); });
+  }, [account]);
 
   useEffect(() => {
     void reloadVoices();
-  }, []);
+  }, [reloadVoices]);
 
   const onUpload = async () => {
     const file = fileRef.current?.files?.[0];
-    if (!file) return;
+    if (account.aborted || !file) return;
     setBusy(true);
     setNotice(null);
     try {
       const rec = await uploadVoiceReference(file, file.name.replace(/\.[^.]+$/, ''));
+      if (account.aborted) return;
       setNotice(`Added reference "${rec.name}"`);
       if (fileRef.current) fileRef.current.value = '';
       await reloadVoices();
       refresh();
     } catch (err: unknown) {
-      setNotice(err instanceof Error ? err.message : String(err));
+      if (!account.aborted) setNotice(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (!account.aborted) setBusy(false);
     }
   };
 
   const saveKey = (value: string) => {
+    if (account.aborted) return;
     setApiKey(value);
     setKeyInput(value.trim());
     setKeySaved(value.trim() !== '');
@@ -83,16 +91,18 @@ export default function SettingsPage() {
   };
 
   const onDelete = async (id: string) => {
+    if (account.aborted) return;
     setBusy(true);
     try {
       await deleteVoiceReference(id);
       await reloadVoices();
       refresh();
     } finally {
-      setBusy(false);
+      if (!account.aborted) setBusy(false);
     }
   };
 
+  if (expired) return null;
   return (
     <div className="panel">
       {legacy ? (

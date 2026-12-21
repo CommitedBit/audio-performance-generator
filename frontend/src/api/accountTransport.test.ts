@@ -68,8 +68,8 @@ it('updates the identity on sign-in, switch and sign-out and reports expired ses
   const { fetchModels, fetchAudioById } = await import('./client');
   reply(401);
   await requestSession('GET');
-  reply(401);
   await expect(fetchModels()).rejects.toThrow(/sign in/i);
+  expect(request).toHaveBeenCalledTimes(1);
   for (const id of ['first', 'second']) {
     reply(200, { ...account, id });
     await requestSession('POST', '{}');
@@ -79,8 +79,9 @@ it('updates the identity on sign-in, switch and sign-out and reports expired ses
   }
   reply(204);
   await requestSession('DELETE');
-  reply(401);
+  const count = request.mock.calls.length;
   await expect(fetchAudioById('result')).rejects.toThrow(/sign in/i);
+  expect(request).toHaveBeenCalledTimes(count);
   expect(new Headers(request.mock.calls.at(-1)?.[1]?.headers).has('X-Story-Account')).toBe(false);
   expect(keyRead).not.toHaveBeenCalled();
 });

@@ -25,7 +25,7 @@ export default function AccountPage({ onChanging }: { onChanging: (busy: boolean
     if (busy) return;
     form.current?.reset();
     if (method !== 'GET' && useProjectStore.getState().project.clips.length &&
-      !window.confirm('This will discard unsaved timeline changes in this tab. Existing audio will remain. Continue?')) {
+      !window.confirm('This will close unsaved timelines and prompts in other open tabs as well. Existing recordings will remain. Continue?')) {
       return;
     }
 
@@ -63,6 +63,7 @@ export default function AccountPage({ onChanging }: { onChanging: (busy: boolean
         On servers with accounts, sign in to access your recordings and invitations.
         A full account can generate personal audio. Shared projects have separate permissions.
       </p>
+      {signedIn && <p>Switching accounts or signing out closes unsaved timelines and prompts in all tabs of this browser.</p>}
       <p role="status">
         {busy ? 'Checking session…'
           : session === 'disabled' ? 'Accounts are not enabled on this server.'
