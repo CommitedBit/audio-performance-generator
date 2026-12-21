@@ -1,14 +1,14 @@
 import { useEffect, useState } from 'react';
-import { prepareEditor } from '../api/editorShell';
+import { prepareEditor, watchEditorStatus } from '../api/editorShell';
 
 export default function EditorAvailability() {
   const [status, setStatus] = useState<Awaited<ReturnType<typeof prepareEditor>>>();
   useEffect(() => {
-    if (status || !import.meta.env.PROD) return;
-    let current = true;
-    void prepareEditor().then(result => { if (current) setStatus(result); });
-    return () => { current = false; };
-  }, [status]);
+    if (!import.meta.env.PROD) return;
+    const stop = watchEditorStatus(setStatus);
+    void prepareEditor();
+    return stop;
+  }, []);
 
   if (!import.meta.env.PROD) return null;
   return (
@@ -21,7 +21,7 @@ export default function EditorAvailability() {
       {status === 'unsupported' && 'Offline setup needs a supported browser and a secure connection.'}
       {status === 'failed' && <>
         <span>Could not store the editor. Check your connection and browser storage.</span>
-        <button onClick={() => setStatus(undefined)}>Retry offline setup</button>
+        <button onClick={() => { setStatus(undefined); void prepareEditor(); }}>Retry offline setup</button>
       </>}
     </div>
   );

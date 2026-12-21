@@ -2,8 +2,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { accountSignal, resetAccountScope } from './accountScope';
 import { accountRequest, requestSession } from './accounts';
 import { prepareEditor } from './editorShell';
+import { sealPackage } from './packageIntegrity';
 import type { LibraryProject } from './library';
-import { downloadProject } from './downloads';
+import { downloadProject, inspectDownloads } from './downloads';
 
 vi.mock('./editorShell', () => ({ prepareEditor: vi.fn() }));
 const disk = vi.hoisted(() => ({
@@ -21,7 +22,7 @@ const tag = '"3-' + 'a'.repeat(64) + '"';
 const clip = { id: 'c', trackId: 't', label: 'Sea', audioId: 'a', start: 4, offset: 1, duration: 2,
   sourceDuration: 7, gain: .7, fadeIn: .1, fadeOut: .2 };
 const document = { schemaVersion: 1, project: { id: row.id, name: row.title,
-  tracks: [{ id: 't', name: 'Sea', type: 'sfx' }],
+  tracks: [{ id: 't', name: 'Sea', type: 'sfx' as const }],
   clips: [clip, { ...clip, id: 'd', start: 10, offset: 3 }, { ...clip, id: 'e', audioId: 'b' }] } };
 const draft = { id: 'line', revision: 2, text: 'My draft', settings: { model: 'voice', voice: '', seconds: null } };
 const drafts = { voice: [draft], music: [], sfx: [] };
@@ -47,7 +48,11 @@ function download(item: LibraryProject = row, signal = new AbortController().sig
 
 let destination: string[];
 let old: unknown;
+let pending: unknown;
 let onRead: () => void;
+let onWrite: () => void;
+let inspect: (value: unknown) => unknown;
+
 beforeEach(async () => {
   for (const fn of [disk.get, disk.put, disk.commit, disk.abort, vi.mocked(prepareEditor)]) fn.mockClear();
   vi.stubGlobal('fetch', send.mockReset().mockRejectedValue(new Error('unexpected request')));
@@ -55,22 +60,48 @@ beforeEach(async () => {
   await requestSession('GET');
   send.mockClear();
   vi.mocked(prepareEditor).mockResolvedValue('ready');
-  old = undefined;
-  onRead = () => {};
-  disk.get.mockImplementation(() => {
-    const request = { result: old, onsuccess: () => {} };
-    queueMicrotask(() => { onRead(); request.onsuccess(); });
-    return request;
-  });
-  disk.commit.mockImplementation(() => new Promise<void>((resolve, reject) => {
-    disk.put.mockImplementation(() => queueMicrotask(resolve));
-    disk.abort.mockImplementation(() => reject(new Error('Aborted')));
-  }));
+  old = pending = undefined;
+  onRead = onWrite = () => {};
+  inspect = value => value;
   disk.open.mockImplementation((db: string, name: string) => {
     destination = [db, name];
     return (mode: string, use: (store: unknown) => unknown) => {
-      expect(mode).toBe('readwrite');
-      return use({ get: disk.get, put: disk.put, transaction: { abort: disk.abort } });
+      const transaction = { abort: disk.abort };
+      const next = { old, pending };
+      let stopped = false;
+      disk.commit.mockImplementation(() => new Promise<void>((resolve, reject) => {
+        disk.abort.mockImplementation(() => { stopped = true; reject(new Error('Aborted')); });
+        // IndexedDB finishes reads in request order before committing any writes.
+        queueMicrotask(() => queueMicrotask(() => {
+          if (stopped) return;
+          if (mode === 'readwrite') {
+            old = next.old;
+            pending = next.pending;
+          }
+          resolve();
+        }));
+      }));
+      const get = (key: string[]) => {
+        disk.get(key);
+        const request = { result: undefined as unknown, onsuccess: () => {} };
+        queueMicrotask(() => {
+          if (stopped) return;
+          if (key.length === 2) onRead();
+          request.result = structuredClone(key.length === 2 ? old : inspect(pending));
+          request.onsuccess();
+        });
+        return request;
+      };
+      const put = (value: unknown, key: string[]) => {
+        if (key.length === 2) {
+          disk.put(value, key);
+          onWrite();
+          next.old = structuredClone(value);
+        } else {
+          next.pending = structuredClone(value);
+        }
+      };
+      return use({ get, put, transaction, delete: () => { next.pending = undefined; } });
     };
   });
 });
@@ -115,12 +146,13 @@ it.each(['owner', 'editor', 'guest'])('saves two full recordings once and the la
   expect(disk.put).toHaveBeenCalledTimes(1);
   const [stored, key] = disk.put.mock.calls[0];
   expect(key).toEqual(['ada', 'sea']);
-  expect(stored).toEqual({ ...manifest, role, drafts: fresh, checkedAt: 175, format: 1, projectId: row.id,
+  expect(stored).toEqual({ ...manifest, integrity: expect.stringMatching(/^[a-f0-9]{64}$/), role, drafts: fresh, checkedAt: 175, format: 1, projectId: row.id,
     audio: audio.map(a => ({ ...a, blob: expect.any(Blob) })) });
+  expect(pending).toBeUndefined();
   for (const source of stored.audio) expect(new Uint8Array(await source.blob.arrayBuffer())).toEqual(bytes);
 });
 
-it('stores empty projects without asking for any audio or publishing readiness', async () => {
+it('checks empty projects without asking for audio or storing a readiness flag', async () => {
   const empty = { document: { ...document, project: { ...document.project, clips: [] } }, audio: [] };
   queue(reply(empty), reply(empty));
   await expect(download()).resolves.toEqual({ revision: 3, recordings: 0 });
@@ -222,7 +254,7 @@ it.each([
     resetAccountScope();
     return new Blob([bytes], { type: 'audio/wav' });
   });
-  if (stage === 'transaction') onRead = () => resetAccountScope();
+  if (stage === 'transaction') onRead = () => { if (send.mock.calls.length === 4) resetAccountScope(); };
   queue(first, blob, recording(), last);
   await expect(download()).rejects.toThrow();
   expect(before.aborted).toBe(true);
@@ -232,7 +264,10 @@ it.each([
 
 it.each([{ revision: 4, checkedAt: 100 }, { revision: 3, checkedAt: 250 }])(
   'keeps a newer package committed by another window %#', async newer => {
-    old = { ...manifest, ...newer, projectId: row.id, format: 1 };
+    old = await sealPackage({ ...manifest, ...newer, projectId: row.id, role: 'owner', format: 1,
+      etag: tag.replace('3-', newer.revision + '-'),
+      audio: audio.map(a => ({ ...a, blob: new Blob([bytes], { type: 'audio/wav' }) })),
+    }, new AbortController().signal);
     queue(reply(), recording(), recording(), reply());
     await expect(download()).rejects.toThrow();
     expect(disk.put).not.toHaveBeenCalled();
@@ -240,25 +275,184 @@ it.each([{ revision: 4, checkedAt: 100 }, { revision: 3, checkedAt: 250 }])(
 
 it('aborts the pending write when the library closes', async () => {
   const controller = new AbortController();
-  disk.commit.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
-    disk.abort.mockImplementation(() => reject(new Error('aborted transaction')));
-    disk.put.mockImplementation(() => {
-      controller.abort();
-      resolve();
-    });
-  }));
+  onWrite = () => controller.abort();
   queue(reply(), recording(), recording(), reply());
   await expect(download(row, controller.signal)).rejects.toThrow(/stopped/);
   expect(disk.abort).toHaveBeenCalledTimes(1);
 });
 
 it('rejects storage failure even after a successful fetch', async () => {
-  disk.commit.mockImplementationOnce(() => {
-    return new Promise<void>((_, reject) => {
-      disk.put.mockImplementation(() => reject(new Error('private path')));
-    });
-  });
+  onWrite = () => { throw new Error('private path'); };
   queue(reply(), recording(), recording(), reply());
   await expect(download()).rejects.toThrow(/storage/i);
   expect(disk.put).toHaveBeenCalledTimes(1);
+});
+
+function status(items: LibraryProject[] = [row]) {
+  return inspectDownloads(items, new AbortController().signal);
+}
+
+async function complete() {
+  queue(reply(), recording(), recording(), reply());
+  await download();
+  return structuredClone(old) as typeof manifest & { integrity?: string };
+}
+
+it('publishes only a freshly inspected download for this account and role', async () => {
+  expect(await status()).toEqual(new Map());
+  await complete();
+  expect(await status()).toEqual(new Map([[row.id, 'verified']]));
+  expect(await status([{ ...row, role: 'editor' }, { ...row, role: 'viewer' }])).toEqual(new Map());
+  expect((await status([{ ...row, title: 'Updated' }])).get(row.id)).toBe('incomplete');
+  expect((await status([{ ...row, revision: 4 }])).get(row.id)).toBe('incomplete');
+  expect((await status([{ ...row, role: 'editor', canDownload: true }])).get(row.id)).toBe('incomplete');
+  expect(send).toHaveBeenCalledTimes(4);
+});
+
+it.each(['legacy', 'missing', 'foreign', 'same size damage', 'bad timeline', 'wrong draft', 'cleared'])(
+  'does not rely on earlier verification after %s', async reason => {
+    const copy = await complete();
+    if (reason === 'legacy') delete copy.integrity;
+    if (reason === 'missing') copy.audio.pop();
+    if (reason === 'foreign') copy.accountId = 'different';
+    if (reason === 'same size damage') Object.assign(copy.audio[0], { blob: new Blob(['xyz'], { type: 'audio/wav' }) });
+    if (reason === 'bad timeline') copy.document.project.clips[0].offset = 0;
+    if (reason === 'wrong draft') copy.drafts.voice[0].text = 'stale';
+    old = reason === 'cleared' ? undefined : { ...copy };
+    expect((await status()).get(row.id)).toBe(reason === 'cleared' ? undefined : 'incomplete');
+  });
+
+it.each([{ checkedAt: 900 }, { revision: 5 }])('can repair a broken seal with newer-looking metadata %#', async change => {
+  old = { ...await complete(), ...change };
+  expect((await status()).get(row.id)).toBe('incomplete');
+  await complete();
+  expect((await status()).get(row.id)).toBe('verified');
+});
+
+it('ends a failed storage check for the whole list and retries on refresh', async () => {
+  await complete();
+  disk.get.mockClear().mockImplementationOnce(() => { throw new DOMException('blocked', 'AbortError'); });
+  expect(await status([row, { ...row, id: 'second' }])).toEqual(
+    new Map([[row.id, 'unavailable'], ['second', 'unavailable']]));
+  expect(disk.get).toHaveBeenCalledTimes(1);
+  expect((await status()).get(row.id)).toBe('verified');
+});
+
+it('does not list a package replaced during inspection', async () => {
+  await complete();
+  let seen = false;
+  onRead = () => {
+    if (seen) pending = { token: 'new' };
+    seen = true;
+  };
+  expect((await status()).get(row.id)).toBe('incomplete');
+});
+
+it('ignores self-declared completion flags', async () => {
+  old = { accountId: user.id, projectId: row.id, complete: true, verified: true };
+  expect((await status()).get(row.id)).toBe('incomplete');
+});
+
+it('marks an interrupted transfer and accepts an explicit retry', async () => {
+  queue(reply(), recording());
+  await expect(download()).rejects.toMatchObject({ retryable: true });
+  expect(old).toBeUndefined();
+  expect((await status()).get(row.id)).toBe('incomplete');
+  await complete();
+  expect((await status()).get(row.id)).toBe('verified');
+});
+
+it('reads back the persisted candidate before replacing the previous package', async () => {
+  const previous = await complete();
+  inspect = value => {
+    const entry = structuredClone(value) as { candidate?: typeof previous } | undefined;
+    if (entry?.candidate) entry.candidate.audio.pop();
+    return entry;
+  };
+  queue(reply(), recording(), recording(), reply({ checkedAt: 180 }));
+  await expect(download()).rejects.toMatchObject({ retryable: true });
+  expect(old).toEqual(previous);
+  expect(disk.put).toHaveBeenCalledTimes(1);
+  vi.mocked(prepareEditor).mockClear();
+  expect((await status()).get(row.id)).toBe('incomplete');
+  expect(prepareEditor).not.toHaveBeenCalled();
+});
+
+it('keeps the winner visible when an earlier first response arrives late', async () => {
+  const first = reply();
+  let resume!: () => void;
+  const waiting = new Promise<void>(resolve => {
+    vi.spyOn(first, 'json').mockImplementation(() => new Promise(done => {
+      resume = () => done(manifest);
+      resolve();
+    }));
+  });
+  queue(first);
+  const late = download();
+  await waiting;
+  const winner = await complete();
+  resume();
+  await expect(late).rejects.toThrow();
+  expect(old).toEqual(winner);
+  expect((await status()).get(row.id)).toBe('verified');
+});
+
+it('rejects a different but intact package substituted during readback', async () => {
+  const previous = await complete();
+  inspect = value => {
+    const entry = value as { candidate?: unknown } | undefined;
+    return entry?.candidate ? { ...entry, candidate: previous } : value;
+  };
+  queue(reply(), recording(), recording(), reply({ checkedAt: 190 }));
+  await expect(download()).rejects.toThrow(/verify/);
+  expect(disk.put).toHaveBeenCalledTimes(1);
+});
+
+it.each([1, 2])('refuses promotion on a different token at candidate read %i', async read => {
+  const previous = await complete();
+  vi.mocked(prepareEditor).mockClear();
+  let seen = 0;
+  inspect = value => {
+    const entry = value as { candidate?: unknown; token?: string } | undefined;
+    return entry?.candidate && ++seen === read ? { ...entry, token: 'different' } : value;
+  };
+  queue(reply(), recording(), recording(), reply());
+  await expect(download()).rejects.toThrow(/another download/i);
+  expect(prepareEditor).toHaveBeenCalledTimes(read);
+  expect(old).toEqual(previous);
+  expect(disk.put).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the prior package when the final write exceeds quota', async () => {
+  const previous = await complete();
+  onWrite = () => { throw new DOMException('injected', 'QuotaExceededError'); };
+  queue(reply(), recording(), recording(), reply({ checkedAt: 190 }));
+  await expect(download()).rejects.toMatchObject({ retryable: true, message: expect.stringMatching(/space/i) });
+  expect(old).toEqual(previous);
+  expect((await status()).get(row.id)).toBe('incomplete');
+  onWrite = () => {};
+  await complete();
+  expect((await status()).get(row.id)).toBe('verified');
+});
+
+it('requires the public editor during verification and on reinspection', async () => {
+  const previous = await complete();
+  vi.mocked(prepareEditor).mockResolvedValueOnce('ready').mockResolvedValue('failed');
+  queue(reply(), recording(), recording(), reply({ checkedAt: 200 }));
+  await expect(download()).rejects.toMatchObject({ retryable: true });
+  expect(old).toEqual(previous);
+  pending = undefined;
+  expect((await status()).get(row.id)).toBe('unavailable');
+});
+
+it('does not offer a retry against stale project permissions', async () => {
+  queue(reply(), recording(), recording(), new Response(null, { status: 403 }));
+  await expect(download()).rejects.toMatchObject({ retryable: false });
+  expect(old).toBeUndefined();
+});
+
+it('discards an inspection from a previous account visit', async () => {
+  await complete();
+  onRead = () => resetAccountScope();
+  await expect(status()).rejects.toThrow();
 });

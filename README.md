@@ -892,10 +892,20 @@ that story. Signing out does not erase these files. People with direct
 access to this browser profile may be able to read them. Browser storage
 can be evicted. Keep a separate server backup.
 
-**Offline verification pending** means the files have been stored.
-Checking the stored contents and reopening the project offline are
-still pending. **Downloaded** requires a verified receipt and current
-access. This transfer and ordinary playback do not issue that receipt.
+Wait for **Download verified**. Projects reads back the saved timeline,
+drafts and full recordings, checks their counts and checksums, and
+checks that the offline editor is available. **Downloaded** checks the
+files again and shows only verified projects for this account, current
+role and saved revision. Opening a saved project still needs a connection.
+
+For **Download incomplete**, find the story in **Owned** or **Shared**
+and choose **Retry download** while connected. This repeats the full
+transfer. Older downloads without checksums also need a fresh download.
+Allow space for a temporary copy alongside the previous one. A failed
+replacement keeps the previous files but hides that story from
+**Downloaded** until verification succeeds. If the check is unavailable,
+allow browser storage, check the offline editor and choose **Refresh**.
+If the browser removed all the files, choose **Download** again.
 
 **Reopen the editor without a connection.** Use the packaged app on a
 server with accounts. Open **Projects** online in a browser that allows
@@ -978,7 +988,7 @@ If a save fails, keep the tab open. **Retry draft** checks the original
 submission and then saves any newer typing. Switching draft types leaves
 pending writes active. Closing a project with unsaved changes asks before
 discarding them. Unsynced text lives in memory and can be lost on reload,
-session expiry or sign-out. Offline storage is pending.
+session expiry or sign-out. Downloads include only synced draft variants.
 
 #### Generating a private take
 

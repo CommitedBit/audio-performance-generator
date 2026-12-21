@@ -1,4 +1,3 @@
-import { createStore, get } from 'idb-keyval';
 import { accountRequest, currentSession, type Project } from './accounts';
 import { accountSignal, pausePlayback } from './accountScope';
 import { newId } from '../lib/id';
@@ -93,28 +92,6 @@ export async function createProject(name: string, signal: AbortSignal): Promise<
   const { data } = await request('projects', 'POST', signal, { title: name.trim() });
   if (!project(data) || data.role !== 'owner') invalid();
   return data;
-}
-
-// Only the offline package verifier can publish a completed receipt.
-// Cached blobs and grant settings alone say nothing about local readiness.
-export function downloadedIds(accountId: string, receipts: unknown): ReadonlySet<string> {
-  const ids = new Set<string>();
-  if (Array.isArray(receipts)) {
-    for (const item of receipts) {
-      if (record(item) && item.accountId === accountId && id(item.projectId) &&
-        item.complete === true && item.verified === true) ids.add(item.projectId);
-    }
-  }
-  return ids;
-}
-
-export async function verifiedDownloads(accountId: string) {
-  try {
-    const receipts = await get<unknown>(accountId, createStore('story-downloads', 'receipts'));
-    return downloadedIds(accountId, receipts);
-  } catch {
-    return new Set<string>();
-  }
 }
 
 function parseVersion(etag: string | null) {

@@ -4,7 +4,7 @@ import { resetAccountScope } from './accountScope';
 import { loadClipAudio } from '../hooks/useIndexedAudio';
 import store from '../store/useProjectStore';
 import {
-  copyProject, CopyUnconfirmed, createProject, listProjects, openProject, renameProject, saveProject, downloadedIds,
+  copyProject, CopyUnconfirmed, createProject, listProjects, openProject, renameProject, saveProject,
   choosePosition, placeTake, projectAudio,
 } from './library';
 
@@ -205,14 +205,6 @@ it('ignores obsolete opens and closes a superseded save even for the same story'
   await saveProject(signal());
   expect(store.getState().server?.revision).toBe(3);
   expect(store.getState().project.clips[0].start).toBe(2);
-});
-
-it('limits the download index to completed, verified packages for this account', () => {
-  const receipt = { accountId: 'owner', projectId: row.id, verified: true, complete: true };
-  const grants = [receipt, { ...receipt, projectId: 'guest', accountId: 'other' },
-    { ...receipt, projectId: 'partial', complete: false }, { ...receipt, projectId: 'damaged', verified: false }];
-  expect([...downloadedIds('owner', grants)]).toEqual([row.id]);
-  expect([...downloadedIds('owner', null)]).toEqual([]);
 });
 
 async function lostReply() {

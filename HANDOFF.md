@@ -275,7 +275,7 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     the tab should hide unsaved work and delayed replies must stay hidden.
     Reopen as Viewer to play the shared story, then downgrade to Listener
     and remove access. Check full and range reads, including role changes
-    during verification. The library now filters verified receipts by
+    during verification. The library now filters verified files by
     role and current offline permission. Offline reopening, renewal
     and Listener mixes remain pending.
   - Download a saved story in Projects as Owner and as individually
@@ -285,8 +285,13 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     including repeated trims, and only this account's draft variants.
     Remove the grant during transfer and check the final read fails.
     In IndexedDB inspect `story-offline-projects`, store `packages`,
-    key `[accountId, projectId]`. A write reports the stored revision.
-    Verification on readback and publication of a receipt remain open.
+    key `[accountId, projectId]`. Interrupt a transfer, deny storage,
+    exhaust quota and alter a stored recording. Check the attempt at
+    `[accountId, projectId, 'attempt']` after interruption. Confirm
+    **Downloaded** omits incomplete stories and **Retry download** in
+    **Owned** or **Shared** replaces the files and clears the marker.
+    Confirm the revision and distinct recording count after readback.
+    Reopening the saved project offline still needs implementation.
   - In a persistent browser profile on a dedicated secure origin, load
     the production build with accounts. Wait for **Editor available
     offline** in Projects. Close all windows and stop the test server.

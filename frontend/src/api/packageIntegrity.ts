@@ -1,0 +1,109 @@
+import type { Package } from './downloads';
+import { validVariants, type Variant } from './drafts';
+import { documentFor, timeline } from './library';
+
+export type SealedPackage = Package & { integrity: string };
+
+function invalid(): never {
+  throw new Error('Could not verify the downloaded project.');
+}
+
+function record(value: unknown, fields: number): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === fields;
+}
+
+// Unlike JSON, IndexedDB accepts sparse arrays and extra properties on them.
+function list(value: unknown): value is unknown[] {
+  if (!Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  return keys.length === value.length && keys.every((key, i) => key === String(i));
+}
+
+function text(value: string) {
+  return !value.includes('\0') && !/[\uD800-\uDFFF]/u.test(value);
+}
+
+function drafts(value: unknown): Variant[] {
+  if (!list(value) || !validVariants(value)) invalid();
+  return value.map(item => {
+    if (!record(item, 4) || !record(item.settings, 3)) invalid();
+    const { id, revision, text: words, settings: { model, voice, seconds } } = item;
+    if (!text(words) || !text(model) || !text(voice)) invalid();
+    return { id, revision, text: words, settings: { model, voice, seconds } };
+  });
+}
+
+function id(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
+}
+
+function sha(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+}
+
+// Rebuild each object in a fixed order. A browser can reconstruct its keys in
+// a different order, but the order of clips and draft variants matters.
+function normalize(value: unknown): Package {
+  if (!record(value, 10)) invalid();
+  const { format, accountId, projectId, role, checkedAt, revision, etag, document, drafts: variants } = value;
+  if (format !== 1 || !id(accountId) || !id(projectId) || (role !== 'owner' && role !== 'editor') ||
+      typeof checkedAt !== 'number' || !Number.isSafeInteger(checkedAt) || checkedAt <= 0 || checkedAt > 8640000000000000 ||
+      typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0 ||
+      typeof etag !== 'string' || !/^"\d+-[a-f0-9]{64}"$/.test(etag) || !etag.startsWith('"' + revision + '-') ||
+      !record(variants, 3) || !list(value.audio) || !record(document, 2) || !record(document.project, 4) ||
+      !list(document.project.tracks) || !list(document.project.clips)) invalid();
+
+  const project = timeline(document, projectId);
+  if (!text(project.name) || project.tracks.some(t => !text(t.name) || [...t.name].length > 80) ||
+      project.clips.some(c => !text(c.label!)) || (revision === 0 && project.clips.length)) invalid();
+  const required = new Map(project.clips.map(c => [c.audioId, c.sourceDuration]));
+  const audio = value.audio.map(item => {
+    if (!record(item, 5)) invalid();
+    const { audioId, bytes, duration, sha256, blob } = item;
+    if (!id(audioId) || typeof duration !== 'number' || required.get(audioId) !== duration ||
+        typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes <= 0 || !sha(sha256) ||
+        !(blob instanceof Blob) || blob.size !== bytes || !['audio/wav', 'audio/mpeg'].includes(blob.type.split(';')[0])) invalid();
+    required.delete(audioId);
+    return { audioId, bytes, duration, sha256, blob };
+  });
+  if (required.size) invalid();
+  return { format, accountId, projectId, role, checkedAt, revision, etag, document: documentFor(project),
+    drafts: { voice: drafts(variants.voice), music: drafts(variants.music), sfx: drafts(variants.sfx) }, audio };
+}
+
+async function hash(data: ArrayBuffer, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  signal.throwIfAborted();
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// Transfer already verified each full source. Bind those digests and lengths
+// to the complete snapshot without copying all the recordings into memory.
+export async function sealPackage(value: Package, signal: AbortSignal): Promise<SealedPackage> {
+  signal.throwIfAborted();
+  const snapshot = normalize(value);
+  const audio = snapshot.audio.map(({ blob, ...file }) => ({ ...file, type: blob.type }));
+  const metadata = JSON.stringify({ ...snapshot, audio });
+  const integrity = await hash(new TextEncoder().encode(metadata).buffer, signal);
+  signal.throwIfAborted();
+  return { ...snapshot, integrity };
+}
+
+export async function verifyPackage(
+  value: unknown, accountId: string, projectId: string, signal: AbortSignal,
+): Promise<SealedPackage> {
+  signal.throwIfAborted();
+  if (!record(value, 11) || value.accountId !== accountId || value.projectId !== projectId ||
+      !sha(value.integrity)) invalid();
+  const { integrity, ...data } = value;
+  const snapshot = await sealPackage(data as Package, signal);
+  if (snapshot.integrity !== integrity) invalid();
+  for (const file of snapshot.audio) {
+    signal.throwIfAborted();
+    const bytes = await file.blob.arrayBuffer();
+    if (bytes.byteLength !== file.bytes || await hash(bytes, signal) !== file.sha256) invalid();
+  }
+  signal.throwIfAborted();
+  return snapshot;
+}
