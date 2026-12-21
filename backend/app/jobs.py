@@ -15,6 +15,7 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, BinaryIO
 
@@ -61,6 +62,8 @@ class Job:
     _transition: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
     def public(self) -> dict:
+        # Later queue updates must not change an already constructed reply.
+        meta = self.meta.copy()
         return {
             "id": self.id,
             **({"request_id": self._request_id} if self._request_id is not None else {}),
@@ -73,8 +76,8 @@ class Job:
             "finished_at": self.finished_at,
             "audio_id": self.audio_id,
             "error": self.error,
-            "meta": self.meta,
-            "queue_position": self.meta.get("queue_position"),
+            "meta": meta,
+            "queue_position": meta.get("queue_position"),
         }
 
 
@@ -107,22 +110,46 @@ class JobQueue:
             or reserved._actor.project_id is None or (actor is not None and reserved._actor != actor)
         ):
             raise ValueError("invalid job reservation")
-        job = reserved or Job(id=uuid.uuid4().hex, kind=kind, meta=meta or {}, _actor=actor)
+        job = reserved or Job(id=uuid.uuid4().hex, kind=kind, meta=dict(meta or {}), _actor=actor)
         job.lane = "remote" if remote else "local"
         self._jobs[job.id] = job
         self._order.append(job.id)
         self._evict()
+        self._positions(job)
         job._future = asyncio.ensure_future(self._run(job, fn))
+        job._future.add_done_callback(lambda task: self._on_exit(job, task))
         return job
 
+    def _on_exit(self, job: Job, task: asyncio.Future) -> None:
+        # A task can be torn down before _run even enters its first try,
+        # or while SQLite commits. A successful DELETE already set CANCELLED.
+        if task.cancelled() and job.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+            if job._request_id is not None:
+                # A surviving thread still owns the job and its recovery lock.
+                self._discard(job)
+            else:
+                job.status = JobStatus.CANCELLED
+                job.finished_at = time.time()
+                self._positions(job)
+
+    def _positions(self, changed: Job) -> None:
+        # Use admission order, not task startup order. A burst can be fully
+        # queued before its first task runs. Only count earlier requests
+        # visible to this requester on this service in the same lane.
+        ahead = 0
+        for item in self._jobs.values():
+            if (item.status is JobStatus.QUEUED and item.lane == changed.lane
+                    and item._actor == changed._actor and item._service == changed._service):
+                item.meta["queue_position"] = ahead
+                ahead += 1
+        if changed.status is not JobStatus.QUEUED:
+            changed.meta["queue_position"] = 0
+
     async def _run(self, job: Job, fn: Callable[[Job], dict]) -> dict:
-        # Another account's or project's pending work is private too.
-        waiting = [
-            j for j in self._jobs.values()
-            if j.status is JobStatus.QUEUED and j.lane == job.lane and j._actor == job._actor
-        ]
-        job.meta["queue_position"] = max(0, len(waiting) - 1)
-        async with self._sem if job.lane == "local" else self._remote_sem:
+        lane = self._sem if job.lane == "local" else self._remote_sem
+        worker = None
+        await lane.acquire()
+        try:
             if job.status is JobStatus.CANCELLED:
                 return {}
             if job._request_id is not None:
@@ -132,11 +159,13 @@ class JobQueue:
             else:
                 job.started_at = time.time()
             job.status = JobStatus.RUNNING
-            job.meta["queue_position"] = 0
+            self._positions(job)
             try:
-                # Providers are synchronous and release the GIL inside torch,
-                # so a thread is the right place for them.
-                result = await asyncio.to_thread(fn, job)
+                # Keep the underlying future alive if the queue task is torn
+                # down. Cancelling the waiter cannot interrupt a model thread.
+                loop = asyncio.get_running_loop()
+                worker = loop.run_in_executor(None, copy_context().run, fn, job)
+                result = await asyncio.shield(worker)
                 if job._request_id is not None:
                     # The worker sets this timestamp only after the transaction
                     # registering the recording and its job has committed.
@@ -149,18 +178,22 @@ class JobQueue:
                 job.progress = 1.0
                 job.status = JobStatus.DONE
                 return result
-            except asyncio.CancelledError:
-                # Losing the task cannot interrupt a provider thread.
-                if job._request_id is None:
-                    job.status = JobStatus.CANCELLED
-                    job.finished_at = time.time()
-                else:
-                    self._discard(job)
-                raise
             except Exception as exc:                     # noqa: BLE001
                 log.exception("job %s (%s) failed", job.id, job.kind)
                 await self._fail(job, exc)
                 return {}
+        finally:
+            if worker is None or worker.done():
+                lane.release()
+            else:
+                # Only the actual provider exit frees capacity. Consume an
+                # abandoned exception without exposing private model details.
+                def release(future: asyncio.Future) -> None:
+                    lane.release()
+                    if not future.cancelled():
+                        future.exception()
+
+                worker.add_done_callback(release)
 
     async def _start_reserved(self, job: Job) -> bool:
         from . import generation_records
@@ -198,6 +231,7 @@ class JobQueue:
             job.error = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
         job.finished_at = at
         job.status = JobStatus.ERROR
+        self._positions(job)
 
     def _discard(self, job: Job) -> None:
         # No truthful local outcome. Inline replies must report unavailability,
@@ -205,6 +239,7 @@ class JobQueue:
         job._record_failed = True
         self._jobs.pop(job.id)
         self._order.remove(job.id)
+        self._positions(job)
 
     async def cancel_reserved(self, job_id: str) -> bool:
         job = self._jobs.get(job_id)
@@ -222,9 +257,12 @@ class JobQueue:
             at = time.time()
             if not await asyncio.to_thread(generation_records.cancel, job, at):
                 return False
+            # The worker could have exited during the write. This commit
+            # supplies a definitive receipt even if _on_exit discarded it.
+            job._record_failed = False
             job.finished_at = at
-            job.meta["queue_position"] = 0
             job.status = JobStatus.CANCELLED
+            self._positions(job)
             job._future.cancel()
             return True
 
@@ -258,6 +296,7 @@ class JobQueue:
             # A queued task can be cancelled before it enters _run's finally.
             job.finished_at = time.time()
             job.status = JobStatus.CANCELLED
+            self._positions(job)
             job._future.cancel()
             return True
         return False

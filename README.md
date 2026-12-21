@@ -836,6 +836,14 @@ take continues privately in the original project. Completion leaves the
 timeline and newer text alone. To inspect earlier jobs, use the scoped
 API below.
 
+While you wait, **Queued** can show how many of your earlier requests
+are still queued for this project on the same worker, service and
+local or cloud queue. Running requests and other people's work are
+excluded. The count updates as requests start or leave the queue.
+It disappears at zero or when the worker cannot report it. The GPU
+may still be busy. The editor shows GPU wait, model loading, generation
+and saving as the worker reports them.
+
 Choose **Cancel generation** to stop a queued take. The editor sends one
 cancellation and checks the job if the server says it is too late. A
 running take finishes normally. An unconfirmed submission or cancellation

@@ -77,6 +77,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   existing audio and voice files untouched.
 
 ### Fixed
+- Private generation shows how many of your earlier requests are still
+  queued and updates when they start or are cancelled. A worker keeps
+  its generation slot until its provider thread exits.
 - After a model service restarts, project jobs that lost their worker
   now report an interruption. Completed private recordings remain
   available. A restart never resubmits the request. Requires catalog 15.

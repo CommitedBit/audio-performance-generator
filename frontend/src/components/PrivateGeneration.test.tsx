@@ -333,3 +333,30 @@ it('reports a restart without automatically resubmitting or changing the timelin
   expect(host.querySelector('textarea')!.value).toBe(value);
   expect(projects.getState().project.clips).toEqual([]);
 });
+
+it('shows the requester’s current wait count and only known generation phases', async () => {
+  await mount();
+  await click(generate);
+  const position = (n: number) => ({ ...queued, queue_position: n });
+  const phase = (message: string) => ({ ...running, message, queue_position: 0 });
+  update(position(2));
+  expect(host.textContent).toContain('Queued · Dialogue · 2 of your requests ahead');
+  update(position(1));
+  expect(host.textContent).toContain('Queued · Dialogue · 1 of your requests ahead');
+  update(position(0));
+  expect(host.textContent).toContain('Queued · Dialogue');
+  expect(host.textContent).not.toContain('of your requests ahead');
+  for (const [message, label] of [
+    ['waiting for the GPU', 'Waiting for the GPU'], ['loading model', 'Loading model'],
+    ['generating', 'Generating'], ['private path', 'Generating'], ['saving', 'Saving'],
+  ]) {
+    update(phase(message));
+    expect(host.textContent).toContain(label + ' · Dialogue');
+    expect(host.textContent).not.toContain('private path');
+    expect(host.textContent).not.toContain('of your requests ahead');
+  }
+  await act(async () => resolve(done));
+  expect(host.textContent).toContain('Private take ready.');
+  expect(start).toHaveBeenCalledOnce();
+  expect(cancel).not.toHaveBeenCalled();
+});
