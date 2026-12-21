@@ -270,6 +270,13 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     The history scan holds the writer while reconstructing revisions.
     Check long gaps across expiry. A missing comparison must stop a merge.
     Older catalogs still support snapshot saves.
+  - Rehearse `python -m app.restore` on an empty, disconnected machine
+    with a separate receipt and a synthetic recovery identity. Check
+    that a wrong identity, damaged file and occupied directory fail.
+    Test account isolation, voice grants, drafts, finished takes,
+    Archive, Trash, a named version and approved playback on a temporary
+    review copy. Ordinary opens must refuse the held catalog. Reconcile
+    later deletions, withdrawals and access changes before any live use.
   - Use a disposable catalog and a separate private volume to rehearse
     `python -m app.backup alice --create` from backend. Verify that
     omitting the flag only shows status. During collection, save another

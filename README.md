@@ -1199,6 +1199,51 @@ Verify recovery in isolation, including the saved receipt and private
 key, before relying on a backup. Keep shared access disabled until
 later deletions, grant changes and withdrawn mixes have been reconciled.
 
+### Restore a backup in isolation
+
+Use an empty, disconnected recovery machine with the same release and
+the backup extra installed. Keep all services stopped. As the recovery
+operator, copy the encrypted archive to the machine. Obtain its SHA-256
+from the separately protected success receipt. Anyone who holds the
+recovery identity and archive can read the private data in the backup.
+
+Create a private directory owned by your OS account with mode 0700.
+Use absolute paths without symlinks. The final destination must be
+absent. Keep it separate from the live catalog and media directories.
+Allow space for the encrypted input, temporary copies of the encrypted
+and decrypted archive, extracted files and a working catalog. From
+`backend`, substitute the actual paths and digest.
+
+```sh
+python -m app.restore /mnt/copy/story-example.tar.age /srv/recovery/trial --sha256 DIGEST
+```
+
+Enter the matching age X25519 identity only at the hidden terminal
+prompt. A successful run reports `isolated`, the cutoff `snapshotAt`
+in UTC milliseconds, the archive digest and the file count. Compare
+these with your records. Preserve the archive and receipt separately.
+
+The recovery directory contains plaintext. Protect it as carefully as
+the live server. The command checks a format 1 archive, catalog version
+20, account and permission records, history and recording links before
+installing a held catalog. Normal services reject this catalog. The
+local checksum in `recovery.json` detects accidental changes. It cannot
+establish the origin of the backup.
+
+For a disconnected rehearsal, `with app.restore.review(target) as
+(catalog_path, data_dir):` supplies a disposable verified copy using a
+`pathlib.Path` target. Check each account's drafts and takes, voice
+permissions, Archive, Trash, a named version and approved playback.
+Close test connections before leaving the block. Review changes are
+discarded. Keep shared access disabled pending reconciliation of later
+revocations, withdrawn mixes and permanent deletions.
+
+On failure check the receipt, identity, storage, permissions and free
+space. Interruption or a failed final sync can leave private working
+files or an unconfirmed destination, even with a completion marker.
+Keep those protected and retry with a new destination. Never point a
+running service at recovery files or change the catalog ID by hand.
+
 ### Delete a project permanently
 
 While online, open **Projects → Trash** as the Owner. Choose **Delete
