@@ -454,7 +454,8 @@ The schema and its version change together. Version two adds credentials
 and sessions. Version three adds invitations and project memberships.
 Version four adds shared track names. Version five adds individual Editor
 permissions. Version six adds private takes, project audio references and
-one-use worker tickets. A downgrade to five parks the audio references,
+one-use worker tickets. Version seven adds a private import receipt.
+A downgrade to five parks the audio references,
 discards tickets and disables account media requests until re-upgrade.
 **Downgrading below five revokes all individual grants.**
 Earlier versions cannot keep grants synchronized with role changes.
@@ -468,9 +469,60 @@ binaries may reject a catalog containing parked tables. Keep the database
 private even while rolled back.
 Rollback preserves new records and cannot recover a lost database.
 
-The recording and voice directories remain separate. Registration links
-an existing source ID and its directory to an explicit account. It never
-scans, moves or grants access to files.
+### Import a private copy of earlier recordings and voice samples
+
+This is a one-time local operation before the first media write in account
+mode. A catalog can already contain accounts and projects. The recipient
+must be an enrolled full account. No administrator, project member or
+Editor receives access by default. Sample sharing still requires the
+sample owner's permission for that Editor and project.
+
+1. Confirm the designated login. Stop the gateway, workers and any other
+   writers. Preserve the original media, the prior application and its
+   configuration. Make a consistent offline backup of the catalog including
+   any SQLite state, or use SQLite's backup API. Work on separate copies.
+2. In a private location on the server, make an independent copy of just
+   the legacy `audio/` and `voices/` directories with their JSON sidecars.
+   Keep both directories even if one is empty. Do not use hard links,
+   symlinks, extra files or a directory served by an old installation.
+   Keep the copied database outside this directory.
+3. From `backend/` set absolute, resolved local paths. Substitute the copied
+   catalog, copied media and actual login. With this version of the code,
+   migrate the copied catalog to version seven before previewing.
+
+   ```sh
+   export STORY_CATALOG=/private/story/copy.db
+   export DATA_DIR=/private/story/copied-media
+   python -c 'import os; from pathlib import Path; from app import catalog; p = Path(os.environ["STORY_CATALOG"]).resolve(strict=True); catalog.migrate(p)'
+   python -m app.import_media --owner alice
+   ```
+
+4. Keep the JSON report private. Compare the account ID, counts, source
+   IDs, byte sizes and SHA-256 hashes of both payloads and sidecars against
+   the originals. A blocked run exits 1 and registers nothing. The report
+   includes issues and any valid items it could inventory. Recover missing
+   or unreadable files on a fresh copy and preview again. Never drop an
+   entry just to finish the import. The scan checks file integrity and
+   metadata, not decodability. Check playback separately.
+5. For a reviewed `ready` report, replace `DIGEST` with its `manifest` value.
+   Run `python -m app.import_media --owner alice --apply DIGEST`. This
+   verifies the owner and bytes again, registers the files in place and
+   records the mapping in one transaction. Check for `imported` and a
+   catalog ID for each item. Repeating the command immediately should
+   return `unchanged` and identical IDs. Changes to the files, mappings,
+   attachments or sample grants block replay. There is no incremental
+   import. Leave writers stopped throughout verification.
+6. Use the copied volume and matching catalog together on all services
+   in account mode. Check the recipient's voice list and recording playback,
+   then verify an unrelated account has neither. Keep the report to map
+   each old source ID to its new catalog ID. A recording browser is pending.
+
+To roll back **before accepting new writes**, stop all services and switch
+to a separate restore of the prior catalog, application, configuration and
+matching prior media. Keep the attempted import isolated. Never give a
+legacy service the private volume. Downgrading to six parks the import
+receipt and leaves the media registrations in place. After new writes,
+reconcile them before restoring an earlier snapshot.
 
 ### Optional gateway sign-in
 

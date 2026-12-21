@@ -9,6 +9,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- An offline import command previews a private copy of legacy recordings
+  and voice samples and registers it to one full account. Reviewing and
+  applying the same inventory twice preserves the original IDs and
+  creates no shares or duplicate entries.
 - In account mode the gateway and model services restrict recordings,
   voice libraries, job lists and cancellation to the signed-in account
   and current project permissions. The editor uses the session instead
