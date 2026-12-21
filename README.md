@@ -424,6 +424,41 @@ replacement's weights terms, and note that at least one model in this space
 
 Voice cloning: only clone a voice you have permission to use.
 
+## Project catalog
+
+The backend has an opt-in SQLite catalog for account, device, project and
+media identities. The running services do not initialize it or import existing
+files. Sign-in, permissions and saving the timeline still need integration.
+
+For a disposable rehearsal, run this from `backend/` in the development environment.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from app import catalog, records
+
+with TemporaryDirectory() as folder:
+    path = Path(folder) / "catalog.db"
+    catalog.migrate(path)
+    with catalog.connect(path) as db:
+        owner = records.create_account(db, "Example")
+        story = records.create_project(db, owner, "Harbor")
+    catalog.migrate(path, target=0)
+    catalog.migrate(path)
+    with catalog.connect(path) as db:
+        assert db.execute("SELECT id FROM projects").fetchone()["id"] == story
+```
+
+Use a dedicated database on local storage. Keep writer transactions short.
+The schema and its version change together. Version zero parks the four
+tables inside the same file and disables catalog access. Reapplying version
+one restores them. Keep the database private even while rolled back.
+Rollback preserves new records and cannot recover a lost database.
+
+The recording and voice directories remain separate. Registration links
+an existing source ID and its directory to an explicit account. It never
+scans, moves or grants access to files.
+
 ## Status
 
 The latest release is the newest versioned section of

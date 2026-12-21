@@ -1,0 +1,101 @@
+"""Explicit, reversible SQLite schema for server projects.
+
+The catalog is a separate file. Migrations never inventory media or choose an
+owner. Rolling back hides the new tables from active use without dropping rows.
+"""
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+_APPLICATION_ID = 0x53544331  # STC1 identifies this sidecar, independent of schema version.
+_TABLES = {
+    "accounts": """id TEXT PRIMARY KEY NOT NULL,
+        name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+        kind TEXT NOT NULL CHECK (kind IN ('full', 'guest'))""",
+    "devices": """id TEXT PRIMARY KEY NOT NULL,
+        account_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id)""",
+    "projects": """id TEXT PRIMARY KEY NOT NULL,
+        owner_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        title TEXT NOT NULL CHECK (length(trim(title)) > 0)""",
+    "media": """id TEXT PRIMARY KEY NOT NULL,
+        owner_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        kind TEXT NOT NULL CHECK (kind IN ('audio', 'voice')),
+        source_id TEXT NOT NULL CHECK (instr(source_id, char(0)) = 0
+            AND length(source_id) BETWEEN 1 AND 64
+            AND source_id NOT GLOB '*[^A-Za-z0-9_-]*'),
+        UNIQUE (kind, source_id)""",
+}
+_PARKED = "_saved_v1_"
+
+
+class CatalogError(RuntimeError):
+    """The selected database cannot safely be opened as a project catalog."""
+
+
+def _schema(prefix: str) -> dict[str, str]:
+    # Quote names the same way as SQLite's ALTER TABLE RENAME. The schema
+    # check also covers constraints, which a column-name check would miss.
+    return {
+        prefix + name: f'CREATE TABLE "{prefix}{name}" ({columns.format(prefix=prefix)})'
+        for name, columns in _TABLES.items()
+    }
+
+
+def _version(db: sqlite3.Connection) -> int | None:
+    app = db.execute("PRAGMA application_id").fetchone()[0]
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    objects = dict(db.execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
+    if not app and not version and not objects:
+        return None
+    if app != _APPLICATION_ID or version not in (0, 1):
+        raise CatalogError("Unrecognized catalog or unsupported version")
+    if objects != _schema("" if version else _PARKED):
+        raise CatalogError("Catalog schema mismatch")
+    return version
+
+
+def migrate(path: Path, target: int = 1) -> None:
+    """Install v1, park it at v0, or restore it. Repeating a step is safe."""
+    if type(target) is not int or target not in (0, 1):
+        raise ValueError("Unsupported catalog version")
+    if target == 0 and not Path(path).exists():
+        return
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA foreign_keys = ON")
+        # DDL does not start a transaction implicitly. Take the write lock
+        # before checking the version so two installers cannot race.
+        db.execute("BEGIN IMMEDIATE")
+        current = _version(db)
+        if db.execute("PRAGMA foreign_key_check").fetchone():
+            raise CatalogError("Catalog contains an unknown owner")
+        if current == target or (current is None and target == 0):
+            return
+        if current is None:
+            db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
+            for statement in _schema("").values():
+                db.execute(statement)
+        else:
+            old, new = ("", _PARKED) if target == 0 else (_PARKED, "")
+            for name in _TABLES:
+                db.execute(f'ALTER TABLE "{old}{name}" RENAME TO "{new}{name}"')
+        db.execute(f"PRAGMA user_version = {target}")
+        if _version(db) != target or db.execute("PRAGMA foreign_key_check").fetchone():
+            raise CatalogError("Incomplete catalog migration")
+
+
+@contextmanager
+def connect(path: Path) -> Iterator[sqlite3.Connection]:
+    """Open only an active catalog. Commit together or roll back on error."""
+    uri = Path(path).resolve().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        # Reserve the writer before reading the schema. Two deferred readers
+        # cannot both upgrade their locks when the same import is retried.
+        db.execute("BEGIN IMMEDIATE")
+        if _version(db) != 1:
+            raise CatalogError("Project catalog is inactive")
+        yield db
