@@ -333,6 +333,10 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     an earlier library response in a second tab, withdraw access,
     then release the reply and restart offline. The old story must
     stay locked, even after signing out and back in before withdrawal.
+    Repeat in one tab by retaining the old rows, refreshing after
+    withdrawal and inspecting the old rows again. Also interrupt an
+    inspection during readback. Verify a cold restart stays locked
+    until a fresh grant arrives.
   - For full and guest Editors, check the displayed deadline, warning
     in the last 24 hours and access one millisecond before seven days.
     Require silence and a hidden timeline and drafts at expiry, including
