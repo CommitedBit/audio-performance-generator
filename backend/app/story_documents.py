@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import time
 
 from . import catalog, records, roles, story_audio, story_format
 
@@ -21,6 +22,16 @@ def _legacy_tracks(db: sqlite3.Connection, project: str) -> list[dict]:
     ]
 
 
+def _check_no_history(db: sqlite3.Connection, project: str) -> None:
+    # A missing document may have lost its last current clip before it
+    # disappeared. Starting over at revision zero would reuse its history.
+    prefix = catalog.history_prefix(db)
+    if prefix is not None and db.execute(
+        f"SELECT 1 FROM {prefix}story_versions WHERE project_id=? LIMIT 1", (project,),
+    ).fetchone():
+        raise catalog.CatalogError("Missing project document")
+
+
 def _saved(db: sqlite3.Connection, project: str) -> tuple[dict, int] | None:
     if db.execute("PRAGMA user_version").fetchone()[0] < 8:
         # A legacy rename must not silently diverge from a parked snapshot.
@@ -28,6 +39,7 @@ def _saved(db: sqlite3.Connection, project: str) -> tuple[dict, int] | None:
             db.execute("SELECT 1 FROM _saved_v8_story_documents WHERE project_id=?", (project,)).fetchone()
         ):
             raise catalog.CatalogError("Project document parked")
+        _check_no_history(db, project)
         return None
     row = db.execute(
         "SELECT d.body, d.revision, p.title FROM story_documents d JOIN projects p ON d.project_id=p.id "
@@ -38,6 +50,7 @@ def _saved(db: sqlite3.Connection, project: str) -> tuple[dict, int] | None:
         # editable default tracks for a missing timeline.
         if not story_audio.linked(db, project, []):
             raise catalog.CatalogError("Missing project document")
+        _check_no_history(db, project)
         return None
     try:
         document = story_format.decode(row["body"])
@@ -48,6 +61,27 @@ def _saved(db: sqlite3.Connection, project: str) -> tuple[dict, int] | None:
             or not story_audio.linked(db, project, data["clips"])):
         raise catalog.CatalogError("Inconsistent saved story")
     return document, row["revision"]
+
+
+def _retain(db: sqlite3.Connection, project: str, revision: int) -> None:
+    # The caller verified this exact body and its current playback links.
+    # Copy both under the same write lock before either can be replaced.
+    # Historical links protect media but never authorize a playback request.
+    if db.execute("PRAGMA user_version").fetchone()[0] < 9:
+        raise catalog.CatalogError("Upgrade story storage before editing")
+    if revision == 0:
+        return
+    saved = db.execute(
+        "INSERT INTO story_versions (project_id, revision, body, superseded_at) "
+        "SELECT project_id, revision, body, ? FROM story_documents WHERE project_id=? AND revision=?",
+        (int(time.time()), project, revision),
+    )
+    if saved.rowcount != 1:
+        raise catalog.CatalogError("Missing story revision")
+    db.execute(
+        "INSERT INTO version_audio (project_id, revision, media_id) "
+        "SELECT project_id, ?, media_id FROM project_audio WHERE project_id=?", (revision, project),
+    )
 
 
 def tracks(db: sqlite3.Connection, project: str) -> list[dict]:
@@ -70,6 +104,7 @@ def rename_track(db: sqlite3.Connection, project: str, fields: dict[str, str]) -
     if target["name"] != fields["previousName"]:
         raise roles.ConflictError("track name changed")
     if saved:
+        _retain(db, project, saved[1])
         target["name"] = name
         db.execute("UPDATE story_documents SET body=?, revision=revision+1 WHERE project_id=?",
                    (story_format.encode(saved[0]), project))
@@ -129,6 +164,7 @@ def save(
     # source by first inserting the link that would grant access to it.
     media = story_audio.resolve(db, actor, project, data["clips"])
     raw, etag = _snapshot(document, revision + 1)
+    _retain(db, project, revision)
     db.execute("UPDATE projects SET title=? WHERE id=?", (data["name"], project))
     db.execute("DELETE FROM project_audio WHERE project_id=?", (project,))
     db.executemany("INSERT INTO project_audio (project_id, media_id) VALUES (?,?)",

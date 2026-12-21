@@ -265,3 +265,135 @@ def test_owner_can_still_revoke_when_timeline_unavailable(studio, failure):
     catalog.migrate(s.path)
     assert s.send("editor").status_code == 403
     assert s.send("owner").status_code == (200 if failure == "parked" else 503)
+
+
+def test_retained_audio_protects_files_without_extending_access(studio):
+    s = studio
+    tag = s.create()
+    other = copy.deepcopy(s.doc)
+    other["project"]["id"] = "second"
+    second = s.send("owner", "POST", BASE, other)
+    assert second.status_code == 201
+    original = s.send("owner").content
+    # Two clips use the same recording. Losing the last one must end
+    # access here without breaking the other story or the older edit.
+    source = s.sources["owner"]
+    audio = "/api/v1/audio/" + source
+    scoped = {"X-Story-Project": ID}
+    edit = copy.deepcopy(s.doc)
+    for count in (1, 0):
+        edit["project"]["clips"].pop()
+        result = s.send("editor", "PUT", URL, edit, tag)
+        assert result.status_code == 200
+        tag = {"If-Match": result.headers["etag"]}
+        assert s.send("viewer", url=audio, headers=scoped).status_code == (200 if count else 404)
+    assert s.send("editor", "PUT", URL, s.doc, tag).status_code == 403
+    assert s.send("owner", "DELETE", audio).status_code == 403
+    assert s.send("owner", url=audio, headers={"X-Story-Project": "second"}).content == s.audio.getvalue()
+    with catalog.connect(s.path) as db:
+        mid = db.execute("SELECT id FROM media WHERE source_id=?", (source,)).fetchone()[0]
+        assert [tuple(r) for r in db.execute("SELECT * FROM project_audio")] == [("second", mid)]
+        assert db.execute("SELECT body FROM story_versions WHERE revision=1").fetchone()[0] == original
+        assert [tuple(r) for r in db.execute("SELECT * FROM version_audio ORDER BY revision")] == [
+            (ID, 1, mid), (ID, 2, mid),
+        ]
+
+    other["project"]["clips"] = []
+    assert s.send("owner", "PUT", BASE + "/second", other, {"If-Match": second.headers["etag"]}).status_code == 200
+    assert s.send("owner", "DELETE", audio).status_code == 403
+    for level in (9, 8, 1, 9):
+        catalog.migrate(s.path, level)
+        with catalog.connect(s.path) as db, pytest.raises(sqlite3.IntegrityError):
+            db.execute("DELETE FROM media WHERE id=?", (mid,))
+    with catalog.connect(s.path) as db:
+        assert not db.execute("SELECT * FROM project_audio").fetchall()
+        assert db.execute("SELECT count(*) FROM version_audio WHERE media_id=?", (mid,)).fetchone()[0] == 3
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    # Downgrading to one intentionally ends sessions, even after upgrade.
+    assert s.send("owner", url=audio).status_code == 401
+    assert storage.audio_path(source).read_bytes() == s.audio.getvalue()
+
+
+def test_track_rename_preserves_prior_audio_and_body(studio):
+    s = studio
+    first_tag = s.create()
+    original = s.send("owner").content
+    before = int(time.time())
+    rename = {"trackId": "voice-2", "previousName": "Chorus", "name": "Quartet"}
+    assert s.send("editor", "POST", URL + "/tracks", rename).status_code == 200
+    assert s.send("owner", "PUT", URL, s.doc, first_tag).status_code == 412
+    renamed = s.send("owner")
+    assert renamed.json()["project"]["tracks"][1]["name"] == "Quartet"
+    with catalog.connect(s.path) as db:
+        row, = db.execute("SELECT project_id, revision, body, superseded_at FROM story_versions")
+        assert tuple(row)[:3] == (ID, 1, original)
+        assert before <= row["superseded_at"] <= int(time.time())
+        mid = db.execute("SELECT media_id FROM project_audio").fetchone()[0]
+        assert [tuple(r) for r in db.execute("SELECT * FROM version_audio")] == [(ID, 1, mid)]
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("INSERT INTO version_audio VALUES (?,2,?)", (ID, mid))
+
+
+def test_version_storage_required_before_replacing_document(studio):
+    s = studio
+    match = s.create()
+    catalog.migrate(s.path, 8)
+    assert s.send("owner").json() == s.doc
+    assert s.send("owner", "PUT", URL, s.doc, match).status_code == 503
+    assert s.send("owner", "POST", URL + "/tracks", {
+        "trackId": "voice-2", "previousName": "Chorus", "name": "Quartet",
+    }).status_code == 503
+    other = copy.deepcopy(s.doc)
+    other["project"]["id"] = "new"
+    assert s.send("owner", "POST", BASE, other).status_code == 503
+    catalog.migrate(s.path)
+    assert s.send("owner", "PUT", URL, s.doc, match).status_code == 200
+
+
+def test_missing_current_document_with_only_history_never_looks_new(studio):
+    s = studio
+    match = s.create()
+    s.doc["project"]["clips"] = []
+    assert s.send("owner", "PUT", URL, s.doc, match).status_code == 200
+    with catalog.connect(s.path) as db:
+        db.execute("DELETE FROM story_documents")
+    for level in (9, 8, 7, 9):
+        catalog.migrate(s.path, level)
+        assert s.send("owner").status_code == 503
+        assert s.send("owner", url=URL + "/access").json()["timelineUnavailable"]
+
+
+def test_empty_revision_and_every_distinct_source_survive_replacement(studio):
+    s = studio
+    clips = s.doc["project"]["clips"]
+    second = storage.save_audio(s.audio.getvalue())
+    with catalog.connect(s.path) as db:
+        records.register_media(db, s.ids["owner"], "audio", second)
+    clips[1]["audioId"] = second
+    tag = s.create()
+    empty = copy.deepcopy(s.doc)
+    empty["project"]["clips"] = []
+    cleared = s.send("owner", "PUT", URL, empty, tag)
+    assert cleared.status_code == 200
+    with catalog.connect(s.path) as db, pytest.raises(sqlite3.IntegrityError):
+        db.execute("DELETE FROM media WHERE source_id=?", (second,))
+    assert s.send("owner", "PUT", URL, s.doc, {"If-Match": cleared.headers["etag"]}).status_code == 200
+    with catalog.connect(s.path) as db:
+        assert db.execute("SELECT body FROM story_versions WHERE revision=2").fetchone()[0] == cleared.content
+        refs = db.execute("SELECT revision, source_id FROM version_audio JOIN media ON media_id=id")
+        assert {tuple(row) for row in refs} == {(1, second), (1, s.sources["owner"])}
+
+
+@pytest.mark.parametrize("missing", [None, "STORY_CATALOG", "STORY_ORIGIN"])
+def test_legacy_file_deletion_cannot_unlink_account_media(studio, monkeypatch, missing):
+    s = studio
+    tag = s.create()
+    s.doc["project"]["clips"] = []
+    assert s.send("owner", "PUT", URL, s.doc, tag).status_code == 200
+    source = s.sources["owner"]
+    metadata = storage.audio_meta(source)
+    if missing:
+        monkeypatch.delenv(missing)
+    assert not storage.delete_audio(source)
+    assert storage.audio_path(source).read_bytes() == s.audio.getvalue()
+    assert storage.audio_meta(source) == metadata

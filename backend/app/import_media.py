@@ -57,7 +57,11 @@ def _existing(db: sqlite3.Connection, owner: str, manifest: str, items: list[Ite
         raise _Blocked("changed_library")
     if receipt["mapping"] != _mapping(items, ids):
         raise _Blocked("changed_library")
-    for table in ("private_takes", "project_audio", "voice_grants"):
+    tables = ["private_takes", "project_audio", "voice_grants"]
+    prefix = catalog.history_prefix(db)
+    if prefix is not None:
+        tables.append(prefix + "version_audio")
+    for table in tables:
         if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
             raise _Blocked("changed_library")
     return ids

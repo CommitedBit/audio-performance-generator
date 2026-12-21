@@ -9,6 +9,11 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- The account gateway keeps earlier story revisions and their recording
+  references on every full save and saved track rename. Removing a clip
+  ends access through that timeline when its last use ends. Other stories
+  and earlier revisions keep the recording. Upgrade the catalog to nine
+  before editing saved stories.
 - The account gateway can create, reopen and update a complete story.
   Track order, trims, gain and fades survive restart. Saves verify recording
   access and duration and reject stale revisions. The editor still needs

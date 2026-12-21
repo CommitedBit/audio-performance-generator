@@ -177,6 +177,23 @@ def test_retry_refuses_changed_library(library, change):
         assert db.execute("SELECT count(*) FROM media").fetchone()[0] == (0 if change == "missing" else 2)
 
 
+def test_retry_refuses_import_attached_only_to_history(library):
+    from app.import_media import run
+
+    preview = run("target")
+    original = run("target", preview["manifest"])
+    assert original["status"] == "imported"
+    with catalog.connect(library) as db:
+        project = records.create_project(db, original["owner_id"], "Harbor")
+        db.execute("INSERT INTO story_versions VALUES (?,1,?,100)", (project, b"{}"))
+        db.execute("INSERT INTO version_audio SELECT ?,1,id FROM media WHERE kind='audio'", (project,))
+    for version in (9, 8, 7, 9):
+        catalog.migrate(library, version)
+        for manifest in (None, preview["manifest"]):
+            result = run("target", manifest)
+            assert result["status"] == "blocked" and result["issues"][0]["reason"] == "changed_library"
+
+
 def test_version_six_requires_upgrade_and_parks_receipt(library):
     from app.import_media import run
 

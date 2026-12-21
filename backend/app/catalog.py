@@ -98,7 +98,19 @@ _DOCUMENTS = {
         revision INTEGER NOT NULL CHECK (revision > 0),
         body BLOB NOT NULL CHECK (typeof(body) = 'blob' AND length(body) BETWEEN 1 AND 1048576)""",
 }
-_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS)
+_HISTORY = {
+    "story_versions": """project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id),
+        revision INTEGER NOT NULL CHECK (revision > 0),
+        body BLOB NOT NULL CHECK (typeof(body) = 'blob' AND length(body) BETWEEN 1 AND 1048576),
+        superseded_at INTEGER NOT NULL,
+        PRIMARY KEY (project_id, revision)""",
+    "version_audio": """project_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        media_id TEXT NOT NULL REFERENCES "{prefix}media"(id),
+        PRIMARY KEY (project_id, revision, media_id),
+        FOREIGN KEY (project_id, revision) REFERENCES "{history}story_versions"(project_id, revision)""",
+}
+_GROUPS = (_TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY)
 
 
 class CatalogError(RuntimeError):
@@ -107,6 +119,14 @@ class CatalogError(RuntimeError):
 
 def _prefix(group: int, version: int) -> str:
     return "" if group <= version else f"_saved_v{group}_"
+
+
+def history_prefix(db: sqlite3.Connection) -> str | None:
+    """Parked versions still protect their recordings. Older installations may have none."""
+    prefix = _prefix(9, db.execute("PRAGMA user_version").fetchone()[0])
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (prefix + "story_versions",)).fetchone():
+        return prefix
+    return None
 
 
 def _schema(version: int, installed: int) -> dict[str, str]:
@@ -118,6 +138,7 @@ def _schema(version: int, installed: int) -> dict[str, str]:
             table = _prefix(i, version) + name
             columns = definition.format(
                 prefix=_prefix(1, version), auth=_prefix(2, version), sharing=_prefix(3, version),
+                history=_prefix(9, version),
             )
             tables[table] = f'CREATE TABLE "{table}" ({columns})'
     return tables
@@ -147,7 +168,7 @@ def _rename(db: sqlite3.Connection, tables: dict[str, str], old: str, new: str) 
 
 
 def migrate(path: Path, target: int = len(_GROUPS)) -> None:
-    """Install or park records, sign-in, sharing, track names, permissions, recording access, import receipt and stories."""
+    """Install or park the catalog, including saved stories and their recording references."""
     if type(target) is not int or not 0 <= target <= len(_GROUPS):
         raise ValueError("Unsupported catalog version")
     if target == 0 and not Path(path).exists():
