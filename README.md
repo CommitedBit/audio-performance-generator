@@ -82,8 +82,11 @@ request goes through `docker compose exec`. The steps:
 Everything lands in `smoke-results/<timestamp>/` (or the new directory
 `--out DIR` names): the clips, `report.txt`, and
 `results.json`, which holds the timings and VRAM peaks used for model sizing.
-On failure the compose logs are saved there too. Listen to the clips:
-automated checks can tell sound from silence, but not good from bad.
+The script updates `results.json` after each completed case, so an interrupted
+run can leave partial results. Check the exit status and `report.txt` before
+using them. An unavailable final model inventory fails the run. After a
+failure on a started stack, the script also tries to save the compose logs.
+Listen to the clips to judge their quality.
 
 `--quick` skips the restart round. `--dev` runs the same flow against the local
 placeholder stack, to test the script itself.
@@ -274,9 +277,10 @@ read or upload voice-clone reference samples.
 
 Several failure modes here produce a clean exit code and unusable audio: an
 amplitude-collapsed decode, a deprecated TensorRT engine, a model on the wrong
-device. Every generated clip is checked for an RMS floor and for being a
-constant signal, and the job **fails** rather than storing silence and
-reporting success.
+device. The service checks each generated WAV for a minimum overall RMS
+level and variation over time in at least one channel. If both stereo
+channels are stuck at different constant levels, the job **fails** before
+the service stores the clip.
 
 The same rule applies to the stack as a whole:
 
@@ -348,8 +352,10 @@ with no server-side state and survives a gateway restart. Audio needs no
 routing — every service shares one data volume and the gateway reads it
 directly.
 
-A queued job can be cancelled; a running one cannot. Once work is inside torch
-it is uninterruptible, so `DELETE` returns `409` rather than pretending.
+`DELETE` returns the cancelled job with `200` while it is still queued. If a
+speech request is waiting for that job, it receives `202` with the same
+terminal `cancelled` status, a finish time and no audio. Stop polling there.
+Running or finished jobs return `409` on cancellation.
 
 ## Developing against the remote box
 

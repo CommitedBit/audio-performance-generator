@@ -504,6 +504,133 @@ def test_out_names_the_run_directory(tmp_path):
     assert _smoke_gpu().output_dir(str(tmp_path / "run")) == tmp_path / "run"
 
 
+@pytest.mark.parametrize("interrupted", ["first", "warm", "cold", "final readiness"])
+def test_interrupted_run_keeps_completed_cases(smoke, tmp_path, monkeypatch, interrupted):
+    # A round built as a list comprehension lost even its completed cases
+    # when the next call raised. A later readiness failure lost every round.
+    out = tmp_path / "run"
+    compose = FakeCompose([[]])
+    monkeypatch.setattr(smoke, "Compose", lambda files: compose)
+    monkeypatch.setattr(sys, "argv", ["smoke_gpu.py", "--dev", "--out", str(out)])
+    completed = []
+
+    def run_case(compose, report, vram, out, case, round_name, timeout):
+        capability, provider = case[:2]
+        if round_name == interrupted and capability == "music":
+            raise RuntimeError("sensitive command text")
+        completed.append((round_name, provider))
+        return {"round": round_name, "provider": provider, "capability": capability, "ok": True, "seconds": 1.5}
+
+    def ready(compose, report, when, wait=180):
+        if interrupted == "final readiness" and wait == 0:
+            raise RuntimeError("sensitive command text")
+        return True
+
+    monkeypatch.setattr(smoke, "run_case", run_case)
+    monkeypatch.setattr(smoke, "check_ready", ready)
+    assert smoke.main() == 1
+    report = (out / "report.txt").read_text()
+    phase = "final readiness" if interrupted == "final readiness" else f"{interrupted} stub-music"
+    assert phase in report and "RuntimeError" in report and "sensitive command text" not in report
+    assert "FAIL" in report and "PASSED" not in report
+    results = json.loads((out / "results.json").read_text())["results"]
+    assert completed[-1] == (("cold", "stub-sfx") if interrupted == "final readiness" else (interrupted, "stub-voice"))
+    assert [(r["round"], r["provider"]) for r in results] == completed
+    assert all(r["ok"] and r["seconds"] == 1.5 for r in results)
+
+
+def test_interrupt_leaves_the_previous_case_on_disk(smoke, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    monkeypatch.setattr(smoke, "Compose", lambda files: FakeCompose([[]]))
+    monkeypatch.setattr(sys, "argv", ["smoke_gpu.py", "--dev", "--out", str(out)])
+    row = {"round": "first", "provider": "stub-voice", "seconds": 3, "ok": True}
+
+    def run_case(compose, report, vram, out, case, round_name, timeout):
+        if case[0] == "voice":
+            return row
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(smoke, "run_case", run_case)
+    with pytest.raises(KeyboardInterrupt):
+        smoke.main()
+    assert json.loads((out / "results.json").read_text()) == {"results": [row]}
+    assert "PASSED" not in (out / "report.txt").read_text()
+
+
+def test_rejected_settings_leave_empty_results_without_inspecting_a_stack(smoke, tmp_path, monkeypatch):
+    out = tmp_path / "run"
+    compose = FakeCompose([[]], timeout="0", probes={"stub": [probe()]}, clock=smoke.time)
+    monkeypatch.setattr(smoke, "Compose", lambda files: compose)
+    monkeypatch.setattr(sys, "argv", ["smoke_gpu.py", "--dev", "--idle-check", "--out", str(out)])
+    assert smoke.main() == 1
+    assert json.loads((out / "results.json").read_text()) == {"results": []}
+    assert smoke.time.names() == []
+
+
+@pytest.mark.parametrize("reply", [
+    None, (503, {"providers": []}), (200, {"upstreams_down": ["models"], "providers": []}),
+    (200, {"raw": "malformed"}), (200, {"providers": None}),
+    (200, {"providers": [{"loaded": True}]}),
+    (200, {"providers": [{"id": "music", "loaded": "false"}]}),
+])
+def test_bad_final_inventory_cannot_pass_or_hide_the_results(smoke, tmp_path, monkeypatch, reply):
+    compose = FakeCompose([[]])
+    report = smoke.Report(tmp_path)
+    rows = [{"round": "warm", "provider": "acestep", "ok": True, "seconds": 4}]
+
+    def inventory(*args, **kwargs):
+        if reply is None:
+            raise RuntimeError("private stderr")
+        return reply
+
+    monkeypatch.setattr(compose, "api_json", inventory)
+    assert smoke.finish(compose, report, tmp_path, rows, None) == 1
+    assert json.loads((tmp_path / "results.json").read_text()) == {"results": rows}
+    text = (tmp_path / "report.txt").read_text()
+    assert "FAIL" in text and "/v1/models" in text and "private stderr" not in text
+    assert "loaded at the end: none" not in text and "PASSED" not in text
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exit", "write"])
+def test_broken_logs_do_not_replace_the_primary_failure(smoke, tmp_path, monkeypatch, failure):
+    compose = FakeCompose([["acestep"]])
+    report = smoke.Report(tmp_path)
+    report.fail("first problem")
+    idle = smoke.IdleCheck(compose, report, FakeVram(), ["stub"], dev=True)
+    if failure == "write":
+        (tmp_path / "compose-logs.txt").mkdir()
+
+    def logs(*args, timeout=None, **kwargs):
+        assert args[0] == "logs" and timeout is not None and timeout > 0
+        if failure == "timeout":
+            raise smoke.subprocess.TimeoutExpired(["private command"], timeout or 0)
+        return types.SimpleNamespace(returncode=int(failure == "exit"), stdout=b"", stderr=b"private stderr")
+
+    monkeypatch.setattr(compose, "run", logs)
+    assert smoke.finish(compose, report, tmp_path, [], idle) == 1
+    assert json.loads((tmp_path / "results.json").read_text()) == {"results": [], "idle_check": idle.result}
+    text = (tmp_path / "report.txt").read_text()
+    assert text.startswith("FAIL  first problem") and "loaded at the end: acestep" in text
+    assert "logs unavailable" in text.lower() and "Logs saved" not in text and "private" not in text
+
+
+def test_failed_final_write_leaves_the_previous_checkpoint(smoke, tmp_path, monkeypatch):
+    previous = {"results": [{"round": "first", "provider": "acestep", "seconds": 8}]}
+    (tmp_path / "results.json").write_text(json.dumps(previous))
+    report = smoke.Report(tmp_path)
+    report.fail("gateway lost")
+
+    def write_failure(self, target):
+        raise OSError("private filesystem detail")
+
+    monkeypatch.setattr(Path, "replace", write_failure)
+    assert smoke.finish(FakeCompose([[]]), report, tmp_path, previous["results"], None) == 1
+    assert json.loads((tmp_path / "results.json").read_text()) == previous
+    text = (tmp_path / "report.txt").read_text()
+    assert text.startswith("FAIL  gateway lost") and "results.json" in text and "private filesystem detail" not in text
+    assert (tmp_path / "compose-logs.txt").exists()
+
+
 def test_out_refuses_a_directory_that_already_exists(tmp_path, monkeypatch, capsys):
     # check.sh deletes a passing dev run's --out directory, so a run must never
     # adopt one that already holds results.
