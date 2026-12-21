@@ -22,6 +22,8 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   original failure visible.
 - Smoke checks reject malformed, truncated and constant WAV output. They
   measure every channel and compare duration and signal levels before rounding.
+- Let longer clips finish when a shorter overlapping clip sends more
+  than one end event.
 
 ## [0.3.2] - 2026-11-07
 
