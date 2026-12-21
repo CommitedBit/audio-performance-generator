@@ -530,6 +530,17 @@ Finish pending saves before either change. For older executables, restore
 the matching pre-upgrade backup separately. Parked tables are still part
 of the new schema.
 
+Version seventeen adds private previews and approved mixes. Drain work
+and stop writers, back up the catalog and media together, run
+`catalog.migrate(path)` and upgrade the gateway, workers and editor
+together. Each project can have one approved WAV and one pending WAV
+per approver, each up to 105,840,044 bytes. Allow additional space for
+transactions and backups. With this code, `catalog.migrate(path, target=16)`
+discards pending previews and parks approved mixes. Reapplying seventeen
+recovers the approved mixes. Stop writers and take a matching backup
+before either change. Use a separate matching pre-upgrade backup with
+older binaries.
+
 Downgrading to eight parks the history. The current gateway can still
 open documents but refuses full saves and track renames on saved stories
 until version nine is active again. Downgrading to seven also parks
@@ -1377,6 +1388,43 @@ decoded audio. A mix can span up to ten minutes, with at most 2,048
 clips, one hour of summed clip durations, 256 distinct recordings and
 512 MiB of total source data. MP3 decoding has a 60-second timeout
 per recording and a 256 MiB decoded file limit.
+
+### Preview and approve a Listener mix
+
+Open a saved project online as the Owner or an Editor with the
+individual **mix approval** grant. In **Listener mix**, choose
+**Preview version** and listen using the audio controls. Check the
+version on the approval button. If the timeline changes, the player
+keeps the audio you previewed and the editor shows the newer version.
+Choose **Approve version** to approve those exact bytes, or preview
+the newer saved version instead. Previewing alone leaves the previous
+approval in place. Listener playback and withdrawal are still pending.
+
+The panel shows the approved version. A newer preview by the same
+account on another device supersedes its previous preview for that
+project. Approval invalidates all pending previews for that project.
+If another approver acts first, check the approved version and preview
+again. After an interrupted approval, use **Refresh approval** if shown
+or reopen the project to check the result.
+
+The following requests use the same session and project headers as the
+private render. Both POST requests require the configured Origin and
+an empty body. Prefix paths with `/api` through the proxy.
+
+- `GET /v1/projects/{id}/mix/approval` returns `approved` as null or
+  a receipt containing the quoted `version` and the WAV's `sha256`.
+  Only approvers can read it. This checks approval metadata only.
+- `POST /v1/projects/{id}/mix/preview` takes the saved tag in
+  `If-Match` and returns the complete private WAV, `X-Story-Version`,
+  `X-Story-Mix-SHA256` and `X-Story-Mix-Preview`. When a mix is already
+  approved, `X-Story-Approved-Version` gives its tag. Verify the returned
+  version and WAV digest before allowing approval.
+- `POST /v1/projects/{id}/mix/approve` takes the previewed version in
+  `If-Match` plus the preview ID and SHA-256 in their original headers.
+  The gateway checks the current grant, session, selected version and
+  stored audio, then saves the approved WAV and returns its receipt in
+  `approved`. It never renders again. A superseded, mismatched or consumed
+  preview returns 409. A lost grant returns 403.
 
 ### Project roles
 

@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom';
 import { currentSession } from '../api/accounts';
 import { pausePlayback } from '../api/accountScope';
 import { choosePosition } from '../api/library';
+import ListenerMix from '../components/ListenerMix';
 import ClipSettings from '../components/ClipSettings';
 import useProjectStore, { timelineLocked } from '../store/useProjectStore';
 import GenerationPanel from '../components/GenerationPanel';
@@ -121,6 +122,8 @@ function StoryEditor({ reconnecting }: { reconnecting: boolean }) {
       )}
       <Timeline />
       {!timelineLocked(server) && <ClipSettings />}
+      {!viewer && <ListenerMix key={server.accountId + ':' + server.id + ':' + server.role} server={server}
+        canPreview={!saving && !dirty && !failure && !timelineLocked(server) && project.clips.length > 0} />}
       {!viewer && <PrivateDrafts key={server.id} />}
     </>
   );

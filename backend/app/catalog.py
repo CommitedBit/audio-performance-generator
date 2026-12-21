@@ -188,9 +188,27 @@ _TIMELINE_EDITS = {
         PRIMARY KEY (project_id, actor_id, edit_id),
         UNIQUE (project_id, revision)""",
 }
+# Both stages store the actual two-channel PCM16 render. The 600-second
+# limit includes one canonical WAV header. Neither depends on source history.
+_MIX_AUDIO = """id TEXT UNIQUE NOT NULL CHECK (length(id) = 32 AND id NOT GLOB '*[^a-f0-9]*'),
+        version TEXT NOT NULL,
+        sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^a-f0-9]*'),
+        wav BLOB NOT NULL CHECK (typeof(wav) = 'blob' AND length(wav) BETWEEN 48 AND 105840044
+            AND length(wav) % 4 = 0)"""
+_MIXES = {
+    "mix_previews": """project_id TEXT NOT NULL REFERENCES "{prefix}projects"(id) ON DELETE CASCADE,
+        actor_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        session_digest BLOB NOT NULL REFERENCES "{auth}sessions"(digest) ON DELETE CASCADE,
+        """ + _MIX_AUDIO + """,
+        baseline_id TEXT,
+        PRIMARY KEY (project_id, actor_id)""",
+    "approved_mixes": """project_id TEXT PRIMARY KEY NOT NULL REFERENCES "{prefix}projects"(id) ON DELETE CASCADE,
+        actor_id TEXT NOT NULL REFERENCES "{prefix}accounts"(id),
+        """ + _MIX_AUDIO,
+}
 _GROUPS = (
     _TABLES, _AUTH, _SHARING, _TRACKS, _GRANTS, _MEDIA, _IMPORT, _DOCUMENTS, _HISTORY, _ACTIVITY, _RECORDINGS,
-    _DRAFTS, _GENERATION, _PLACEMENTS, _INTERRUPTIONS, _TIMELINE_EDITS,
+    _DRAFTS, _GENERATION, _PLACEMENTS, _INTERRUPTIONS, _TIMELINE_EDITS, _MIXES,
 )
 
 
@@ -276,6 +294,10 @@ def migrate(path: Path, target: int = len(_GROUPS)) -> None:
         if not installed:
             db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
         for i in range(current, target, -1):
+            # An older server cannot preserve the authority behind a pending
+            # choice. Keep the already approved performance through rollback.
+            if i == 17:
+                db.execute("DELETE FROM mix_previews")
             if i == 6:
                 db.execute("DELETE FROM media_relays")
             # Older versions can change a role without invalidating its grants.

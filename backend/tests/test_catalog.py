@@ -118,7 +118,8 @@ def test_repeated_installers_serialize(tmp_path):
     path = tmp_path / "catalog.db"
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(catalog.migrate, [path] * 8))
-    assert inspect(path) == (16, TABLES | {
+    assert inspect(path) == (17, TABLES | {
+        "mix_previews", "approved_mixes",
         "timeline_edits", "generation_interruptions",
         "take_placements",
         "generation_jobs", "project_activity", "recording_hashes", "drafts", "draft_requests",
@@ -130,7 +131,7 @@ def test_repeated_installers_serialize(tmp_path):
 
 def test_invalid_target_cannot_create_a_catalog(tmp_path):
     path = tmp_path / "catalog.db"
-    for target in (17, -1, True, 1.0):
+    for target in (18, -1, True, 1.0):
         with pytest.raises(ValueError):
             catalog.migrate(path, target=target)
     assert not path.exists()
@@ -223,3 +224,29 @@ def test_edit_receipts_survive_parking_and_outlive_membership_and_history(tmp_pa
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
     with catalog.connect(path) as db:
         assert tuple(db.execute("SELECT revision, body FROM story_documents").fetchone()) == (2, b"edited")
+
+
+def test_failed_mix_upgrade_leaves_the_previous_catalog_intact(tmp_path, monkeypatch):
+    path = tmp_path / "catalog.db"
+    catalog.migrate(path, target=16)
+    before = inspect(path)
+    connect = sqlite3.connect
+
+    def interrupt(*args, **kwargs):
+        db = connect(*args, **kwargs)
+
+        def deny_approval(action, name, *unused):
+            if action == sqlite3.SQLITE_CREATE_TABLE and name == "approved_mixes":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(deny_approval)
+        return db
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", interrupt)
+        with pytest.raises(sqlite3.DatabaseError):
+            catalog.migrate(path)
+    assert inspect(path) == before
+    catalog.migrate(path)
+    assert inspect(path) == (17, before[1] | {"mix_previews", "approved_mixes"})
