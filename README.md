@@ -945,9 +945,27 @@ Without an eligible download the editor opens with an empty timeline.
 
 Wait for **Saved on this device** before closing. This confirms the
 browser finished saving. **Waiting to sync with server** means that
-other devices still see the server version. This build has no upload
-step for offline changes yet. Reopen offline in the same browser to
-resume. **Retry** checks the session and returns to Projects when available.
+other devices still see the server version. Reopen in the same browser
+to continue offline.
+
+**Sync after reconnecting.** Choose **Retry** or open **Projects** online
+with the same account. Sign in again if asked. If Projects is already
+open, choose **Refresh**. Keep this page open while it checks your access
+and syncs saved changes. Close any other window editing that download.
+Owners and Editors with a current download grant can sync here.
+
+Look for **Timeline synced to server** and **Private drafts synced to
+server** beside the story in Owned or Shared. Each appears only for the
+kind of work you changed. Open the story to check the result. If another
+Editor moved your clip while you shortened its end, you should see both
+changes. Your draft stays private and does not start an audio job.
+
+A lost reply can leave a change waiting for confirmation. **Refresh**
+retries the original requests. A timeline conflict keeps local work on
+this device. Choosing between competing changes is still pending for
+downloads. Keep the browser data. After a successful sync, wait for
+**Download verified** before disconnecting. If the recordings have
+changed, you may need to download the story again.
 
 If a save fails, keep the window open, check browser storage and choose
 **Retry save**. Locking after a failed save asks before dropping unsaved
@@ -1460,7 +1478,7 @@ loads, VRAM use and audio quality are unverified until
 
 **Not built yet:**
 - Mixdown and export.
-- Offline editing and synchronization of downloaded projects.
+- Resolving offline conflicts and repairing downloads with pending edits.
 - Undo.
 - The planned LLM director (see [docs/plan.md](docs/plan.md)).
 

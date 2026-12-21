@@ -108,19 +108,22 @@ async function transaction<T>(
   const open = database ??= createStore('story-offline-work', 'work');
   const limit = new AbortController();
   const stop = AbortSignal.any([signal, limit.signal]);
-  // A blocked open need not fire an error. Retrying must get a new connection.
-  const timer = setTimeout(() => {
-    if (database === open) database = undefined;
-    limit.abort();
-  }, 30_000);
+  const timer = setTimeout(() => limit.abort(), 30_000);
+  let opened = false;
   let cancel!: () => void;
   const cancelled = new Promise<never>((_, reject) => {
-    cancel = () => reject(stop.reason);
+    cancel = () => {
+      // Sync may cancel before our timeout. Retrying a blocked open must
+      // get a fresh promise without discarding another caller’s connection.
+      if (database === open && (!opened || limit.signal.aborted)) database = undefined;
+      reject(stop.reason);
+    };
     stop.addEventListener('abort', cancel, { once: true });
   });
   try {
     const result = open(mode, async store => {
       stop.throwIfAborted();
+      opened = true;
       const tx = store.transaction;
       const abort = () => {
         try { tx.abort(); } catch { /* Already complete. */ }
@@ -130,7 +133,7 @@ async function transaction<T>(
       let value!: T;
       try {
         // Cursor distinguishes a corrupt undefined value from an absent key.
-        // Compare and put in this callback while the transaction is active.
+        // Compare and write in this callback while the transaction is active.
         const request = store.openCursor(key);
         request.onsuccess = () => {
           if (stop.aborted) return;
@@ -186,5 +189,17 @@ export async function writeWork(
     const generation = newId();
     store.put({ format: 1, accountId, projectId, revision, integrity, etag, generation, work: snapshot }, key);
     return generation;
+  });
+}
+
+// A newer edit can land while a server reply is in flight. Validate and
+// remove the confirmed generation in the same transaction as the read.
+export async function acknowledgeWork(base: WorkBase, generation: string, signal: AbortSignal): Promise<void> {
+  const key = [base.accountId, base.ref.id];
+  return transaction(key, signal, 'readwrite', (cursor, store) => {
+    if (!cursor || read(base, cursor).generation !== generation) {
+      throw new OfflineWorkError('The saved work changed. Reopen Projects to check what still needs syncing.');
+    }
+    store.delete(key);
   });
 }

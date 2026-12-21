@@ -57,8 +57,10 @@ export async function accountRequest(
   if (path !== 'session') {
     scope.throwIfAborted();
     if (response.status === 401) expireAccount();
-    if (response.status === 403 && method === 'GET' &&
-        (options?.projectId || path.startsWith('projects/') || path === 'projects?view=library')) {
+    // A project write can be the first response to reveal a lost role.
+    if (response.status === 403 && (
+      (method === 'GET' && (options?.projectId || path.startsWith('projects/') || path === 'projects?view=library')) ||
+      /^projects\/[\w-]+\/(edits|drafts\/(voice|music|sfx))$/.test(path))) {
       lockDownloads();
     }
   }

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { newId } from '../lib/id';
 import { submission } from './drafts';
-import { hasWork, OfflineWorkError, readWork, writeWork, type OfflineWork, type WorkBase } from './offlineWork';
+import { acknowledgeWork, hasWork, OfflineWorkError, readWork, writeWork, type OfflineWork, type WorkBase } from './offlineWork';
 
 const disk = vi.hoisted(() => ({ open: vi.fn(), put: vi.fn() }));
 vi.mock('idb-keyval', async importOriginal => ({ ...await importOriginal(), createStore: disk.open }));
@@ -74,7 +74,11 @@ beforeEach(() => {
         const copy = structuredClone(value);
         pending = () => rows.set(JSON.stringify(parts), copy);
       }
-      return use({ transaction, openCursor, put });
+      function remove(parts: string[]) {
+        if (mode !== 'readwrite') throw new Error();
+        pending = () => rows.delete(JSON.stringify(parts));
+      }
+      return use({ transaction, openCursor, put, delete: remove });
     });
     tail = run.catch(() => {});
     return run;
@@ -238,4 +242,96 @@ it('rejects a late read after sign out and exposes only a storage instruction on
   await expect(readWork(base, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
   opening = async () => { throw new Error('private details'); };
   await expect(hasWork('ada', 'sea', signal)).rejects.toThrow('Browser storage is unavailable. Allow storage and try again.');
+});
+
+it('acknowledges only this account and project, after the removal commits', async () => {
+  const generation = await writeWork(base, work, undefined, signal);
+  const other = { ...base, accountId: 'bea' };
+  const theirs = await writeWork(other, work, undefined, signal);
+  const staged = gate();
+  const commit = gate();
+  beforeCommit = () => { staged.resolve(); return commit.promise; };
+  const done = vi.fn();
+  const removing = acknowledgeWork(base, generation, signal).then(done);
+  await staged.promise;
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(rows.has(key)).toBe(true);
+  expect(done).not.toHaveBeenCalled();
+  commit.resolve();
+  await removing;
+  expect(await hasWork('ada', 'sea', signal)).toBe(false);
+  expect(await readWork(other, signal)).toMatchObject({ generation: theirs, work });
+  await expect(acknowledgeWork(base, generation, signal)).rejects.toThrow(OfflineWorkError);
+});
+
+it('preserves local work if the package or stored submissions no longer match', async () => {
+  const generation = await writeWork(base, work, undefined, signal);
+  const saved = rows.get(key) as object;
+  await expect(acknowledgeWork({ ...base, etag: '"other"' }, generation, signal)).rejects.toThrow(OfflineWorkError);
+  expect(rows.get(key)).toBe(saved);
+  for (const row of [{ ...saved, integrity: 'c'.repeat(64) }, { ...saved, accountId: 'bea' },
+    { ...saved, work: { ...work, drafts: { voice: [{ ...voice, revision: 1 }] } } }]) {
+    rows.set(key, row);
+    await expect(acknowledgeWork(base, generation, signal)).rejects.toThrow(OfflineWorkError);
+    expect(rows.get(key)).toBe(row);
+  }
+});
+
+it('serializes a replacement and its prior acknowledgment in either order', async () => {
+  const generation = await writeWork(base, work, undefined, signal);
+  const next = { ...work, drafts: { voice: [voice] } };
+  const replacement = writeWork(base, next, generation, signal);
+  const stale = acknowledgeWork(base, generation, signal);
+  const updated = await replacement;
+  await expect(stale).rejects.toThrow(OfflineWorkError);
+  expect(await readWork(base, signal)).toMatchObject({ generation: updated, work: next });
+
+  const confirmed = acknowledgeWork(base, updated, signal);
+  const late = writeWork(base, work, updated, signal);
+  await confirmed;
+  await expect(late).rejects.toThrow(OfflineWorkError);
+  expect(rows.has(key)).toBe(false);
+});
+
+it('keeps the same generation after abort during open, abort before commit and failed removal', async () => {
+  const generation = await writeWork(base, work, undefined, signal);
+  const saved = rows.get(key);
+  const queued = new AbortController();
+  const blocked = gate();
+  opening = () => blocked.promise;
+  const waiting = acknowledgeWork(base, generation, queued.signal);
+  queued.abort();
+  blocked.resolve();
+  await expect(waiting).rejects.toBe(queued.signal.reason);
+  await tail;
+  expect(rows.get(key)).toBe(saved);
+
+  const active = new AbortController();
+  beforeCommit = async () => active.abort();
+  await expect(acknowledgeWork(base, generation, active.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  await tail;
+  expect(rows.get(key)).toBe(saved);
+  beforeCommit = async () => { throw new Error('private details'); };
+  await expect(acknowledgeWork(base, generation, signal)).rejects.toThrow(OfflineWorkError);
+  expect(rows.get(key)).toBe(saved);
+  beforeCommit = async () => {};
+  await acknowledgeWork(base, generation, signal);
+  expect(rows.has(key)).toBe(false);
+});
+
+it('reopens storage on Refresh after the shorter sync deadline cancels a blocked first open', async () => {
+  vi.resetModules();
+  const { hasWork } = await import('./offlineWork');
+  vi.useFakeTimers();
+  // createStore caches a single pending database promise across calls.
+  disk.open.mockImplementationOnce(() => () => new Promise(() => {}));
+  async function inspect() {
+    const visit = new AbortController();
+    setTimeout(() => visit.abort(), 2500);
+    const result = hasWork('ada', 'sea', visit.signal).catch(() => 'unavailable');
+    await vi.advanceTimersByTimeAsync(2500);
+    return result;
+  }
+  expect(await inspect()).toBe('unavailable');
+  expect(await inspect()).toBe(false);
 });

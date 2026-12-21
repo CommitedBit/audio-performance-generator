@@ -303,14 +303,22 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     compare playback, edit IDs, drafts and preferences. Check another
     account on the same device and switch back. Exercise a full store,
     retry and a competing window. Pending work prevents replacement.
-    Upload and repairing a changed download with pending edits remain open.
+  - With two browsers, move a clip online and shorten its end offline.
+    Save a private draft offline. Return to Projects on the original
+    device. Check access before either upload. Verify both changes
+    arrive on the open timeline, only the writer sees the private
+    text and repeated Refresh does not add revisions. Reopen offline
+    to confirm the updated copy. Check a lost response, competing
+    windows and withdrawal during a sync. Offline conflict resolution,
+    syncing after loss of download permission alone and repair with
+    pending edits remain open.
   - For full and guest Editors, check the displayed deadline, warning
     in the last 24 hours and access one millisecond before seven days.
     Require silence and a hidden timeline and drafts at expiry, including
     after a restart. A failed library check must leave the old time
     unchanged. With the grant still active, reopen Projects online,
-    verify the new deadline and resume offline with the same pending
-    edits and private drafts. Also check removal of the grant while
+    verify the new deadline and resume offline with the same edits
+    and private drafts after sync. Also check removal of the grant while
     other recordings await inspection. Owners have no expiry.
   - In a persistent browser profile on a dedicated secure origin, load
     the production build with accounts. Wait for **Editor available

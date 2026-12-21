@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type Keyboard
 import { Link, useNavigate } from 'react-router-dom';
 import { currentSession, projectLabels, type Session } from '../api/accounts';
 import { inspectionSignal } from '../api/accountScope';
+import { syncOffline, type SyncResult } from '../api/offlineSync';
 import { DownloadError, downloadProject, inspectDownloads } from '../api/downloads';
 import { hasPendingDrafts } from '../store/useDrafts';
 import EditorAvailability from '../components/EditorAvailability';
@@ -71,6 +72,31 @@ function eligible(row: LibraryProject, stopped?: string) {
   return row.id !== stopped && (row.role === 'owner' || (row.role === 'editor' && row.canDownload === true));
 }
 
+function SyncNotice({ result }: { result?: SyncResult }) {
+  if (!result) return null;
+  const advice = {
+    busy: 'Close other editors for this project and refresh to sync.',
+    pending: 'Offline changes kept. Refresh to retry sync.',
+    conflict: 'Timeline conflict. Your changes are still on this device.',
+    refresh: 'Download again to update the offline copy.',
+    unavailable: 'Could not check for offline changes. Allow browser storage and refresh.',
+    synced: '',
+  };
+  return <div role="status" className="small">
+    {result.timeline && <div>Timeline synced to server.</div>}
+    {result.drafts && <div>Private drafts synced to server.</div>}
+    {advice[result.state] && <div className="warn">{advice[result.state]}</div>}
+  </div>;
+}
+
+function editorBusy(accountId: string, id: string) {
+  const state = useProjectStore.getState();
+  const open = state.server;
+  return open?.accountId === accountId && open.id === id &&
+    !!(pendingTimeline(state, accountId) || hasPendingDrafts() || open.liveStopped ||
+      open.placement?.phase === 'pending' || open.placement?.phase === 'retry');
+}
+
 function Library({ account }: { account: Account }) {
   const navigate = useNavigate();
   const server = useProjectStore(s => s.server);
@@ -91,6 +117,7 @@ function Library({ account }: { account: Account }) {
   const inspection = useRef<AbortController>(null);
   const authorization = useRef<AbortSignal>(null);
   const [downloads, setDownloads] = useState<Checks>();
+  const [reports, setReports] = useState<Map<string, SyncResult>>();
   const [receipt, setReceipt] = useState<{ id: string; message: string }>();
   const stopped = server?.liveStopped ? server.id : undefined;
 
@@ -136,24 +163,37 @@ function Library({ account }: { account: Account }) {
     setError(reason instanceof Error ? reason.message : 'Could not check projects. Please refresh.');
   }
 
+  const load = useCallback(async (items: LibraryProject[], signal: AbortSignal) => {
+    if (signal.aborted) return;
+    const results = await syncOffline(items, account.id, signal, id => editorBusy(account.id, id),
+      () => { if (!signal.aborted) setProgress('Syncing offline changes…'); });
+    if (signal.aborted) return;
+    // Even a lost response may have changed the revision or our access.
+    // Never re-publish the pre-sync library after an attempted write.
+    if ([...results.values()].some(r => r.state !== 'busy' && r.state !== 'unavailable')) {
+      authorization.current = inspectionSignal();
+      items = await listProjects(signal);
+      if (signal.aborted) return;
+    }
+    setReports(results);
+    setRows(items);
+    checkDownloads(items);
+  }, [account.id, checkDownloads]);
+
   useEffect(() => {
     const controller = new AbortController();
     scope.current = controller;
     const { signal } = controller;
     authorization.current = inspectionSignal();
     listProjects(signal)
-      .then(result => {
-        if (signal.aborted) return;
-        setRows(result);
-        checkDownloads(result);
-      })
+      .then(items => load(items, signal))
       .catch(reason => { if (!signal.aborted) failure(reason); })
       .finally(() => { if (!signal.aborted) setProgress(''); });
     return () => {
       controller.abort();
       inspection.current?.abort();
     };
-  }, [checkDownloads]);
+  }, [load]);
 
   // A tab can remain open for a week, or return from sleep with the
   // Downloaded list still visible. Only a new library check can renew.
@@ -212,21 +252,14 @@ function Library({ account }: { account: Account }) {
     inspection.current?.abort();
     setRows(undefined);
     authorization.current = inspectionSignal();
-    const result = await listProjects(signal);
-    if (signal.aborted) return;
-    setRows(result);
-    checkDownloads(result);
+    await load(await listProjects(signal), signal);
   }
 
   function download(row: LibraryProject) {
     if (typeof currentSession === 'string' || currentSession.id !== account.id || !rows || !eligible(row, stopped)) return;
     // Drafts can finish saving while Projects is open. Check at the click
     // so a completed save doesn't leave the download blocked until reload.
-    const state = useProjectStore.getState();
-    const open = state.server;
-    if (open?.accountId === account.id && open.id === row.id &&
-        (pendingTimeline(state, account.id) || hasPendingDrafts() || open.liveStopped ||
-         open.placement?.phase === 'pending' || open.placement?.phase === 'retry')) {
+    if (editorBusy(account.id, row.id)) {
       setReceipt(undefined);
       setNotice('');
       setError('Save the timeline and private drafts in Editor before downloading this project.');
@@ -242,6 +275,11 @@ function Library({ account }: { account: Account }) {
       try {
         const { revision, recordings } = await downloadProject(row, signal);
         if (signal.aborted || typeof currentSession === 'string' || currentSession.id !== account.id) return;
+        setReports(previous => {
+          const next = new Map(previous);
+          next.delete(row.id);
+          return next;
+        });
         const count = recordings === 1 ? '1 recording' : recordings + ' recordings';
         setReceipt({ id: row.id, message: `Download verified. Revision ${revision} and ${count} on this device.` });
         checkDownloads(rows, row);
@@ -329,8 +367,13 @@ function Library({ account }: { account: Account }) {
 
   const outcome = receipt && receipt.id !== stopped ? statusOf(downloads?.get(receipt.id)) : undefined;
   const alert = error || (outcome === 'incomplete' ? 'Could not verify the stored files. Retry the download.' : '');
+  function canReplace(row: LibraryProject) {
+    const report = reports?.get(row.id);
+    return !report || report.state === 'synced' || report.state === 'refresh';
+  }
   const hasStatus = (status: keyof typeof downloadStatus) =>
-    rows?.some(row => eligible(row, stopped) && downloads?.get(row.id) === status);
+    rows?.some(row => eligible(row, stopped) && downloads?.get(row.id) === status &&
+      (status !== 'incomplete' || canReplace(row)));
   const unavailable = hasStatus('unavailable');
   const label = projectLabels(rows ?? []);
   const query = search.trim().toLocaleLowerCase();
@@ -434,7 +477,7 @@ function Library({ account }: { account: Account }) {
                   const blocked = copyable && pending === row.id;
                   const allowed = eligible(row, stopped);
                   const result = allowed ? downloads?.get(row.id) : undefined;
-                  const status = statusOf(result);
+                  const status = result === 'incomplete' && !canReplace(row) ? undefined : statusOf(result);
                   const retry = status === 'incomplete';
                   return (
                     <li key={row.id}>
@@ -453,6 +496,7 @@ function Library({ account }: { account: Account }) {
                             </>
                           )}
                         </div>
+                        {allowed && <SyncNotice result={reports?.get(row.id)} />}
                         {blocked && <span id="copy-blocked" className="small warn">
                           Save the timeline in Editor before copying.
                         </span>}
@@ -468,7 +512,7 @@ function Library({ account }: { account: Account }) {
                               aria-describedby={blocked ? 'copy-blocked' : undefined}
                               onClick={() => edit({ action: 'copy', row })}>Copy project</button>
                           )}
-                          {allowed && (
+                          {allowed && canReplace(row) && (
                             <button disabled={busy} aria-label={(retry ? 'Retry download ' : 'Download project ') + name}
                               onClick={() => download(row)}>{retry ? 'Retry download' : 'Download'}</button>
                           )}

@@ -5,7 +5,7 @@ import { prepareEditor } from './editorShell';
 import { rememberDownloads } from './offlineLibrary';
 import { sealPackage } from './packageIntegrity';
 import { listProjects, type LibraryProject } from './library';
-import { downloadProject, inspectDownloads } from './downloads';
+import { downloadProject, inspectDownloads, refreshSyncedDownload, type Package } from './downloads';
 
 vi.mock('./editorShell', () => ({ prepareEditor: vi.fn() }));
 const pendingWork = vi.hoisted(() => vi.fn(async () => false));
@@ -146,6 +146,56 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
+
+async function synced() {
+  queue(reply(), recording(), recording(), reply());
+  await download();
+  const original = old as Package;
+  const etag = '"5-' + 'b'.repeat(64) + '"';
+  const changes = { ...document, project: { ...document.project, clips:
+    document.project.clips.map(c => c.id === 'c' ? { ...c, start: 12, duration: 1.5 } : c) } };
+  const latest = { ...drafts, voice: [{ ...draft, revision: 3, text: 'New words' }] };
+  const response = reply({ revision: 5, etag, checkedAt: 500, document: changes, drafts: latest });
+  response.headers.set('ETag', etag);
+  pending = { token: 'sync/gen' };
+  send.mockClear();
+  disk.put.mockClear();
+  return { original, response, latest, changes };
+}
+
+it('rebuilds the download from the confirmed timeline, private variants and existing recordings', async () => {
+  const { original, response, changes, latest } = await synced();
+  queue(response);
+  await refreshSyncedDownload(row, original, 4, 'sync/gen', accountSignal());
+  expect(send.mock.calls.map(([url]) => url)).toEqual(['/api/v1/projects/sea/download']);
+  expect(old).toMatchObject({ revision: 5, checkedAt: 500, document: changes, drafts: latest });
+  expect(pending).toBeUndefined();
+  expect(await status([{ ...row, revision: 5 }])).toEqual(new Map([['sea', 'verified']]));
+});
+
+it.each(['revision', 'audio', 'bytes', 'digest', 'token', 'permission', 'role', 'changed'])(
+  'does not publish a suspect refreshed package after a %s mismatch', async fault => {
+    const { original, response } = await synced();
+    const before = structuredClone(original);
+    if (fault === 'audio') original.audio.pop();
+    if (fault === 'bytes') original.audio[0].bytes++;
+    if (fault === 'digest') original.audio[0].sha256 = '0'.repeat(64);
+    if (fault === 'token') pending = { token: 'other' };
+    if (fault === 'changed') original.projectId = 'other';
+    const item: LibraryProject = fault === 'permission' ? { ...row, role: 'editor', canDownload: false } : row;
+    if (fault === 'role' || fault === 'permission') original.role = 'editor';
+    if (fault === 'permission') {
+      const body = await response.json();
+      queue(Response.json({ ...body, role: 'editor' }, { headers: {
+        'Cache-Control': 'no-store', ETag: body.etag, 'X-Story-Role': 'editor' } }));
+    } else queue(response);
+    await expect(refreshSyncedDownload(item, original, fault === 'revision' ? 6 : 4,
+      'sync/gen', accountSignal())).rejects.toThrow();
+    expect(disk.put).not.toHaveBeenCalled();
+    expect(pending).toBeDefined();
+    expect((old as Package).document).toEqual(before.document);
+    if (['permission', 'role', 'changed'].includes(fault)) expect(send).not.toHaveBeenCalled();
+  });
 
 it('extends only the download deadline, including when an ordinary recording is named download', async () => {
   const deadline = vi.spyOn(AbortSignal, 'timeout');

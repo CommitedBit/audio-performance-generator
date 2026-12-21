@@ -6,6 +6,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Session } from '../api/accounts';
 import { invalidateInspection } from '../api/accountScope';
+import { syncOffline } from '../api/offlineSync';
 import { DownloadError, downloadProject, inspectDownloads } from '../api/downloads';
 import { hasPendingDrafts } from '../store/useDrafts';
 import { CopyUnconfirmed, copyProject, createProject, listProjects, openProject, renameProject, type LibraryProject } from '../api/library';
@@ -26,6 +27,7 @@ vi.mock('../api/downloads', () => ({
   },
 }));
 vi.mock('../store/useDrafts', () => ({ hasPendingDrafts: vi.fn() }));
+vi.mock('../api/offlineSync', () => ({ syncOffline: vi.fn() }));
 vi.mock('../api/library', () => ({
   CopyUnconfirmed: class extends Error {
     constructor() { super('Copy unconfirmed. Refresh projects and check Owned before trying again.'); }
@@ -47,6 +49,7 @@ let host: HTMLElement;
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(inspectDownloads).mockResolvedValue(new Map());
+  vi.mocked(syncOffline).mockResolvedValue(new Map());
   auth.session = account;
   useProjectStore.setState(useProjectStore.getInitialState(), true);
   host = document.body.appendChild(document.createElement('div'));
@@ -85,6 +88,72 @@ async function search(value: string) {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
   await act(async () => input.dispatchEvent(new Event('input', { bubbles: true })));
 }
+
+it('syncs before showing Projects, refreshes the changed story and keeps local checks read only', async () => {
+  const after = { ...harbor, revision: 8 };
+  const report = new Map([[harbor.id, { state: 'synced' as const, timeline: true, drafts: true }]]);
+  let finish!: (result: typeof report) => void;
+  vi.mocked(syncOffline).mockImplementationOnce((_rows, _actor, _signal, _busy, start) => {
+    start();
+    return new Promise(resolve => { finish = resolve; });
+  });
+  vi.mocked(listProjects).mockResolvedValueOnce([harbor]).mockResolvedValueOnce([after]);
+  vi.mocked(inspectDownloads).mockResolvedValue(verified(harbor.id));
+  await mount([after]);
+  expect(host.textContent).toContain('Syncing offline changes');
+  expect(button('Refresh projects')!.disabled).toBe(true);
+  expect(titles()).toEqual([]);
+  expect(inspectDownloads).not.toHaveBeenCalled();
+  await act(async () => finish(report));
+  expect(syncOffline).toHaveBeenCalledWith([harbor], account.id, expect.any(AbortSignal),
+    expect.any(Function), expect.any(Function));
+  expect(inspectDownloads).toHaveBeenCalledWith([after], expect.any(AbortSignal));
+  expect(host.textContent).toContain('Timeline synced to server.');
+  expect(host.textContent).toContain('Private drafts synced to server.');
+  await click('Downloaded');
+  expect(syncOffline).toHaveBeenCalledTimes(1);
+  await click('Refresh projects');
+  expect(syncOffline).toHaveBeenCalledTimes(2);
+  expect(host.textContent).not.toContain('Private drafts synced');
+});
+
+it.each(['busy', 'pending', 'conflict', 'refresh', 'unavailable'] as const)(
+  'gives a specific recovery action for %s and never claims unconfirmed work was synced', async state => {
+    vi.mocked(syncOffline).mockResolvedValueOnce(new Map([[harbor.id,
+      { state, timeline: false, drafts: state === 'conflict' }]]));
+    await mount([harbor]);
+    const advice = { busy: 'Close other editors', pending: 'Refresh to retry sync', conflict: 'Timeline conflict',
+      refresh: 'Download again', unavailable: 'check for offline changes' };
+    expect(host.textContent).toContain(advice[state]);
+    expect(host.textContent).not.toContain('Timeline synced to server.');
+    expect(host.textContent?.includes('Private drafts synced to server.')).toBe(state === 'conflict');
+  });
+
+it.each(['conflict', 'pending', 'busy'] as const)(
+  'does not offer a replacement for a stale download while sync is %s', async state => {
+    vi.mocked(syncOffline).mockResolvedValueOnce(new Map([[harbor.id, { state, timeline: false, drafts: false }]]));
+    vi.mocked(inspectDownloads).mockResolvedValue(new Map([[harbor.id, 'incomplete']]));
+    await mount([harbor]);
+    expect(button('Open Harbor')).toBeDefined();
+    expect(button('Retry download Harbor')).toBeUndefined();
+    expect(button('Download project Harbor')).toBeUndefined();
+    expect(host.textContent).not.toContain('Download incomplete');
+    await click('Downloaded');
+    expect(host.textContent).not.toContain('choose Retry download');
+  });
+
+it('keeps a late sync report out of a subsequent visit', async () => {
+  let finish!: (value: Awaited<ReturnType<typeof syncOffline>>) => void;
+  vi.mocked(syncOffline).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await mount([harbor]);
+  const signal = vi.mocked(syncOffline).mock.calls[0][2];
+  await act(async () => root.render(<p>Signed out</p>));
+  expect(signal.aborted).toBe(true);
+  await act(async () => finish(new Map([[harbor.id, { state: 'synced', timeline: true, drafts: true }]])));
+  expect(listProjects).toHaveBeenCalledTimes(1);
+  expect(inspectDownloads).not.toHaveBeenCalled();
+  expect(host.textContent).toBe('Signed out');
+});
 
 it('sorts actual edit dates newest first with unknown last, searches by title and supports keyboard tabs', async () => {
   await mount([{ ...beacon, id: 'x', title: 'Ashore', updatedAt: null }, beacon, harbor, viewer]);
