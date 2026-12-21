@@ -30,7 +30,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import __version__, session_api, storage
+from . import __version__, project_api, session_api, storage
 from . import health as health_status
 from .auth import api_key_middleware
 from .config import get_settings
@@ -90,13 +90,14 @@ app = FastAPI(
     version=__version__,
 )
 app.include_router(session_api.router)
+app.include_router(project_api.router)
 
 
 @app.middleware("http")
 async def gateway_auth(request, call_next):
-    # Only the account endpoint authenticates independently. A browser
+    # Only these exact routes authenticate independently. A browser
     # session never substitutes for the model services' existing key.
-    if request.url.path == session_api.PATH:
+    if request.scope["path"] in {session_api.PATH, *project_api.PATHS}:
         return await call_next(request)
     return await api_key_middleware(request, call_next)
 

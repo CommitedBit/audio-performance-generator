@@ -16,12 +16,12 @@ def test_upgrade_legacy_account_and_park_without_reviving_sessions(tmp_path):
         assert db.execute("PRAGMA user_version").fetchone()[0] == 1
         db.execute("INSERT INTO accounts VALUES ('a', 'Alice', 'full')")
 
-    catalog.migrate(path)
+    catalog.migrate(path, target=2)
     with catalog.connect(path) as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == 2
         db.execute("INSERT INTO credentials VALUES ('a', 'alice', ?, ?, 1)", (b"s" * 16, b"h" * 32))
         db.execute("INSERT INTO sessions VALUES (?, 'a', 500)", (b"t" * 32,))
-    catalog.migrate(path)
+    catalog.migrate(path, target=2)
     with catalog.connect(path) as db:
         assert db.execute("SELECT count(*) FROM sessions").fetchone()[0] == 1
     for target in (1, 0, 1, 2):

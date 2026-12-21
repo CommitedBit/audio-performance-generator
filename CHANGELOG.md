@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Administrators can invite full accounts. Full accounts can create private
+  project records and invite guests to individual stories. Each invitation
+  works once, and existing accounts can join multiple projects.
 - Optional gateway accounts with installer-only first administrator setup,
   sign-in, account switching, sign-out and expiring browser sessions.
   Account changes close the current tab's timeline after confirmation when

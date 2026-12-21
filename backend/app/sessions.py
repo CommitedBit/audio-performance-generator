@@ -28,12 +28,17 @@ def _identity(row: sqlite3.Row) -> Identity:
     return {"id": row["id"], "name": row["name"], "kind": row["kind"], "admin": bool(row["admin"])}
 
 
-def _validate(login: str, password: str) -> tuple[str, bytes]:
+def normalize_login(login: str) -> str:
     if not isinstance(login, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", login):
         raise ValueError("login must contain 1–64 ASCII letters, digits, dots, underscores or hyphens")
+    return login.lower()
+
+
+def _validate(login: str, password: str) -> tuple[str, bytes]:
+    login = normalize_login(login)
     if not isinstance(password, str) or not 15 <= len(password) <= 128:
         raise ValueError("password must contain 15–128 characters")
-    return login.lower(), password.encode("utf-8")
+    return login, password.encode("utf-8")
 
 
 def _derive(secret: bytes, salt: bytes) -> bytes:
@@ -113,15 +118,22 @@ def sign_in(
 
 
 def current(path: Path, raw_token: str | None) -> Identity | None:
+    if raw_token is None:
+        return None
+    with connect(path) as db:
+        return current_in(db, raw_token)
+
+
+def current_in(db: sqlite3.Connection, raw_token: str | None) -> Identity | None:
+    """Check a cookie under the same writer lock as the operation it authorizes."""
     digest = _digest(raw_token)
     if digest is None:
         return None
-    with connect(path) as db:
-        row = db.execute(
-            "SELECT a.id, a.name, a.kind, c.admin FROM sessions s "
-            "JOIN credentials c ON c.account_id = s.account_id JOIN accounts a ON a.id = s.account_id "
-            "WHERE s.digest = ? AND s.expires_at > ?", (digest, int(time.time()))
-        ).fetchone()
+    row = db.execute(
+        "SELECT a.id, a.name, a.kind, c.admin FROM sessions s "
+        "JOIN credentials c ON c.account_id = s.account_id JOIN accounts a ON a.id = s.account_id "
+        "WHERE s.digest = ? AND s.expires_at > ?", (digest, int(time.time()))
+    ).fetchone()
     return _identity(row) if row else None
 
 
