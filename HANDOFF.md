@@ -276,8 +276,17 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     Reopen as Viewer to play the shared story, then downgrade to Listener
     and remove access. Check full and range reads, including role changes
     during verification. The library now filters verified receipts by
-    role and current offline permission. Project downloads, renewal
+    role and current offline permission. Offline reopening, renewal
     and Listener mixes remain pending.
+  - Download a saved story in Projects as Owner and as individually
+    granted full and guest Editors. Check the manifest at
+    `GET /v1/projects/{project_id}/download` with both account and
+    project headers. Verify one full recording per distinct source,
+    including repeated trims, and only this account's draft variants.
+    Remove the grant during transfer and check the final read fails.
+    In IndexedDB inspect `story-offline-projects`, store `packages`,
+    key `[accountId, projectId]`. A write reports the stored revision.
+    Verification on readback and publication of a receipt remain open.
   - In a persistent browser profile on a dedicated secure origin, load
     the production build with accounts. Wait for **Editor available
     offline** in Projects. Close all windows and stop the test server.

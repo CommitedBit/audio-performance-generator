@@ -14,6 +14,7 @@ from starlette.routing import get_route_path
 from . import (
     activity,
     catalog,
+    downloads,
     drafts,
     invitations,
     media_access,
@@ -300,6 +301,11 @@ def _takes(request: Request, project: str, source: str | None) -> Response:
         return error(400, "Invalid request")
     except (sqlite3.Error, catalog.CatalogError, OSError):
         return error(503, "Private takes unavailable")
+
+
+@router.get(_STORY + "/download")
+def download_project(request: Request, project_id: str) -> Response:
+    return downloads.manifest(request, project_id)
 
 
 @router.get(_STORY + "/takes")

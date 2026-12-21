@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { currentSession, projectLabels, type Session } from '../api/accounts';
+import { downloadProject } from '../api/downloads';
+import { hasPendingDrafts } from '../store/useDrafts';
 import EditorAvailability from '../components/EditorAvailability';
 import {
   CopyUnconfirmed, copyProject, createProject, listProjects, openProject, renameProject, type LibraryProject,
@@ -63,7 +65,8 @@ function Library({ account, downloaded }: Downloads & { account: Account }) {
   const [editing, setEditing] = useState<Editing>();
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [busy, setBusy] = useState(true);
+  const [progress, setProgress] = useState('Checking projects…');
+  const busy = !!progress;
   const scope = useRef<AbortController>(null);
   const running = useRef(false);
 
@@ -87,16 +90,16 @@ function Library({ account, downloaded }: Downloads & { account: Account }) {
     listProjects(signal)
       .then(result => { if (!signal.aborted) setRows(result); })
       .catch(reason => { if (!signal.aborted) failure(reason); })
-      .finally(() => { if (!signal.aborted) setBusy(false); });
+      .finally(() => { if (!signal.aborted) setProgress(''); });
     return () => controller.abort();
   }, []);
 
-  async function run(action: (signal: AbortSignal) => Promise<void>) {
+  async function run(action: (signal: AbortSignal) => Promise<void>, message = 'Checking projects…') {
     const signal = scope.current?.signal;
     // Two submits can arrive before React disables the button.
     if (busy || running.current || !signal || signal.aborted) return;
     running.current = true;
-    setBusy(true);
+    setProgress(message);
     setNotice('');
     setError('');
     try {
@@ -105,7 +108,7 @@ function Library({ account, downloaded }: Downloads & { account: Account }) {
       if (!signal.aborted) failure(reason);
     } finally {
       running.current = false;
-      if (!signal.aborted) setBusy(false);
+      if (!signal.aborted) setProgress('');
     }
   }
 
@@ -114,6 +117,32 @@ function Library({ account, downloaded }: Downloads & { account: Account }) {
     setRows(undefined);
     const result = await listProjects(signal);
     if (!signal.aborted) setRows(result);
+  }
+
+  function canDownload(row: LibraryProject) {
+    if (server?.id === row.id && server.liveStopped) return false;
+    return row.role === 'owner' || (row.role === 'editor' && row.canDownload === true);
+  }
+
+  function download(row: LibraryProject) {
+    if (typeof currentSession === 'string' || currentSession.id !== account.id || !canDownload(row)) return;
+    // Drafts can finish saving while Projects is open. Check at the click
+    // so a completed save doesn't leave the download blocked until reload.
+    const state = useProjectStore.getState();
+    const open = state.server;
+    if (open?.accountId === account.id && open.id === row.id &&
+        (pendingTimeline(state, account.id) || hasPendingDrafts() || open.liveStopped ||
+         open.placement?.phase === 'pending' || open.placement?.phase === 'retry')) {
+      setNotice('');
+      setError('Save the timeline and private drafts in Editor before downloading this project.');
+      return;
+    }
+    void run(async signal => {
+      const { revision, recordings } = await downloadProject(row, signal);
+      if (signal.aborted || typeof currentSession === 'string' || currentSession.id !== account.id) return;
+      const count = recordings === 1 ? '1 recording' : recordings + ' recordings';
+      setNotice(`Stored revision ${revision} and ${count} on this device. Offline verification pending.`);
+    }, 'Downloading ' + label(row) + '…');
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -188,8 +217,7 @@ function Library({ account, downloaded }: Downloads & { account: Account }) {
   const query = search.trim().toLocaleLowerCase();
   const visible = (rows ?? []).filter(row => {
     if (tab === 'Downloaded') {
-      if (server?.id === row.id && server.liveStopped) return false;
-      return downloaded?.has(row.id) && (row.role === 'owner' || (row.role === 'editor' && row.canDownload));
+      return downloaded?.has(row.id) && canDownload(row);
     }
     return tab === 'Owned' ? row.role === 'owner' : row.role !== 'owner';
   }).filter(row => row.title.toLocaleLowerCase().includes(query)).sort((a, b) => {
@@ -239,7 +267,7 @@ function Library({ account, downloaded }: Downloads & { account: Account }) {
         </form>
       )}
       {error && <p className="error" role="alert">{error}</p>}
-      <div role="status">{busy ? 'Checking projects…' : notice}</div>
+      <div role="status">{progress || notice}</div>
       {rows && (
         <div className="panel projects-library">
           <div role="tablist" aria-label="Project categories">
@@ -302,6 +330,10 @@ function Library({ account, downloaded }: Downloads & { account: Account }) {
                             <button disabled={busy || blocked} aria-label={'Copy project ' + name}
                               aria-describedby={blocked ? 'copy-blocked' : undefined}
                               onClick={() => edit({ action: 'copy', row })}>Copy project</button>
+                          )}
+                          {canDownload(row) && (
+                            <button disabled={busy} aria-label={'Download project ' + name}
+                              onClick={() => download(row)}>Download</button>
                           )}
                           <button disabled={busy} aria-label={'Open ' + name} onClick={() => run(async signal => {
                             if (await openProject(row, signal) && !signal.aborted) navigate('/');

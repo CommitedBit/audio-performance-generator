@@ -31,6 +31,10 @@ function variant(item: unknown): item is Variant {
     (seconds === null || (positive(seconds) && seconds <= 600));
 }
 
+export function validVariants(value: unknown): value is Variant[] {
+  return Array.isArray(value) && value.every(variant) && new Set(value.map(d => d.id)).size === value.length;
+}
+
 export class AccessDenied extends Error {}
 
 export function sameValue(a: DraftValue, b: DraftValue) {
@@ -51,8 +55,7 @@ export async function requestDrafts(
   if (response.status !== 200) throw new Error('Draft request failed');
   const result: unknown = await response.json();
   signal.throwIfAborted();
-  if (!record(result) || !Array.isArray(result.drafts) || !result.drafts.every(variant) ||
-      new Set(result.drafts.map(d => d.id)).size !== result.drafts.length) throw new Error('Invalid drafts');
+  if (!record(result) || !validVariants(result.drafts)) throw new Error('Invalid drafts');
   const variants: Variant[] = result.drafts;
   if (!sent) return { variants };
 

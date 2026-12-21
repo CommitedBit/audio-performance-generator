@@ -5,6 +5,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Session } from '../api/accounts';
+import { downloadProject } from '../api/downloads';
+import { hasPendingDrafts } from '../store/useDrafts';
 import { CopyUnconfirmed, copyProject, createProject, listProjects, openProject, renameProject, type LibraryProject } from '../api/library';
 import useProjectStore from '../store/useProjectStore';
 import ProjectsPage from './ProjectsPage';
@@ -15,6 +17,8 @@ vi.mock('../api/accounts', async importOriginal => ({
   ...await importOriginal<typeof import('../api/accounts')>(),
   get currentSession() { return auth.session; },
 }));
+vi.mock('../api/downloads', () => ({ downloadProject: vi.fn() }));
+vi.mock('../store/useDrafts', () => ({ hasPendingDrafts: vi.fn() }));
 vi.mock('../api/library', () => ({
   CopyUnconfirmed: class extends Error {
     constructor() { super('Copy unconfirmed. Refresh projects and check Owned before trying again.'); }
@@ -390,4 +394,107 @@ it('blocks an unconfirmed timeline save without affecting another account’s pr
   expect(button('Copy project Harbor')?.disabled).toBe(true);
   act(() => useProjectStore.setState({ server: { ...server, accountId: 'not-ada' } }));
   expect(button('Copy project Harbor')?.disabled).toBe(false);
+});
+
+it.each(['full', 'guest'] as const)('requires an individual download grant for a %s Editor', async kind => {
+  auth.session = { ...account, kind };
+  const allowed = { ...editor, canDownload: true };
+  await mount([allowed, { ...editor, id: 'late', title: 'Late', canCopy: true },
+    { ...viewer, canDownload: true }, { ...listener, canDownload: true }]);
+  if (kind === 'full') await click('Shared');
+  for (const title of ['Late', 'Dawn', 'Dusk']) expect(button('Download project ' + title)).toBeUndefined();
+  expect(button('Download project Noon')).toBeDefined();
+  vi.mocked(downloadProject).mockResolvedValueOnce({ revision: 5, recordings: 1 });
+  await click('Download project Noon');
+  expect(downloadProject).toHaveBeenCalledExactlyOnceWith(allowed, expect.any(AbortSignal));
+  expect(host.textContent).toContain('Stored revision 5 and 1 recording on this device. Offline verification pending.');
+  vi.mocked(listProjects).mockResolvedValueOnce([editor]);
+  await click('Refresh projects');
+  expect(button('Download project Noon')).toBeUndefined();
+});
+
+it('reports storage only after one completed download, without claiming readiness or replacing the editor', async () => {
+  await mount([harbor, { ...beacon, title: 'Harbor' }]);
+  const before = useProjectStore.getState();
+  let finish!: (receipt: { revision: number; recordings: number }) => void;
+  vi.mocked(downloadProject).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const action = 'Download project 11111111 · Harbor';
+  expect(button(action)).toBeDefined();
+  await click(action);
+  await click(action);
+  expect(downloadProject).toHaveBeenCalledExactlyOnceWith(harbor, expect.any(AbortSignal));
+  expect(button(action)?.disabled).toBe(true);
+  expect(host.querySelector('[role=status]')?.textContent).toContain('Downloading 11111111 · Harbor');
+  expect(host.textContent).not.toContain('Stored revision');
+  await act(async () => finish({ revision: 7, recordings: 2 }));
+  expect(host.querySelector('[role=status]')?.textContent)
+    .toBe('Stored revision 7 and 2 recordings on this device. Offline verification pending.');
+  expect(button(action)?.disabled).toBe(false);
+  await click('Downloaded');
+  expect(host.textContent).toContain('No downloaded projects');
+  expect(useProjectStore.getState()).toBe(before);
+  expect(openProject).not.toHaveBeenCalled();
+});
+
+it('waits for the selected timeline and private drafts without blocking downloads of other stories', async () => {
+  const clean = { ...useProjectStore.getState().project, id: harbor.id };
+  const server = { accountId: account.id, id: harbor.id, role: 'owner' as const, revision: 3, etag: 'tag', clean };
+  useProjectStore.setState({ project: { ...clean }, server });
+  vi.mocked(downloadProject).mockResolvedValue({ revision: 3, recordings: 0 });
+  await mount([harbor, beacon]);
+  expect(button('Download project Harbor')).toBeDefined();
+  await click('Download project Harbor');
+  expect(downloadProject).not.toHaveBeenCalled();
+  act(() => useProjectStore.setState({ project: clean, saving: true }));
+  await click('Download project Harbor');
+  expect(downloadProject).not.toHaveBeenCalled();
+  act(() => useProjectStore.setState({ saving: false }));
+  vi.mocked(hasPendingDrafts).mockReturnValue(true);
+  await click('Download project Harbor');
+  expect(downloadProject).not.toHaveBeenCalled();
+  expect(host.textContent).toMatch(/save.*private drafts.*before downloading/i);
+  await click('Download project Beacon');
+  expect(downloadProject).toHaveBeenCalledExactlyOnceWith(beacon, expect.any(AbortSignal));
+  vi.mocked(hasPendingDrafts).mockReturnValue(false);
+  await click('Download project Harbor');
+  expect(downloadProject).toHaveBeenLastCalledWith(harbor, expect.any(AbortSignal));
+  expect(host.textContent).toContain('0 recordings');
+  act(() => useProjectStore.setState({ server: { ...server, liveStopped: 'denied' } }));
+  expect(button('Download project Harbor')).toBeUndefined();
+});
+
+it('reports a refused download without success or a stale grant', async () => {
+  await mount([{ ...editor, canDownload: true }]);
+  await click('Shared');
+  expect(button('Download project Noon')).toBeDefined();
+  vi.mocked(downloadProject).mockRejectedValueOnce(new Error('Offline permission ended.'));
+  await click('Download project Noon');
+  expect(host.querySelector('[role=alert]')?.textContent).toBe('Offline permission ended.');
+  expect(host.textContent).not.toContain('Stored revision');
+  expect(button('Download project Noon')).toBeUndefined();
+  vi.mocked(listProjects).mockResolvedValueOnce([editor]);
+  await click('Refresh projects');
+  expect(button('Download project Noon')).toBeUndefined();
+  expect(downloadProject).toHaveBeenCalledTimes(1);
+});
+
+it('never starts a download for a different account and retires a late receipt on switch', async () => {
+  await mount([harbor]);
+  expect(button('Download project Harbor')).toBeDefined();
+  const other = { ...account, id: 'other', name: 'Other' };
+  auth.session = other;
+  await click('Download project Harbor');
+  expect(downloadProject).not.toHaveBeenCalled();
+  auth.session = account;
+  let finish!: () => void;
+  vi.mocked(downloadProject).mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({ revision: 7, recordings: 2 });
+  }));
+  await click('Download project Harbor');
+  auth.session = other;
+  await mount([beacon]);
+  expect(vi.mocked(downloadProject).mock.calls[0][1].aborted).toBe(true);
+  await act(async () => finish());
+  expect(titles()).toEqual(['Beacon']);
+  expect(host.textContent).not.toContain('Stored revision');
 });

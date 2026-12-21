@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Owners and individually authorized Editors, including guests, can
+  download a saved project, full recordings and their own drafts to
+  this browser. Offline verification and reopening are still pending.
 - On servers with accounts, the packaged editor can reopen to an empty
   timeline without a connection. Projects shows when setup succeeds and
   lets you retry. Opening a saved story still needs a connection.

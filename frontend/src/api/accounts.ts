@@ -26,11 +26,12 @@ export async function accountRequest(
   path: 'session' | 'projects' | 'voice-permissions' | ProjectPath | 'invitations' | 'invitations/accept' | LibraryPath,
   method: Method | 'PUT', body?: string, signal?: AbortSignal, accountId?: string,
   options?: { ifMatch?: string; projectId?: string; requestId?: string; since?: string; editBase?: string;
-    recoverEdit?: boolean; watchRole?: string },
+    recoverEdit?: boolean; watchRole?: string; downloadTag?: string },
 ) {
-  // A legacy editor can target another host and attach the shared key.
-  // Passwords and the browser-managed session must stay on this origin.
-  const deadline = AbortSignal.timeout(15_000);
+  // A complete recording can be hundreds of MB. Keep interactive requests
+  // on their shorter deadline while the server checks a download's files.
+  const download = options?.downloadTag || /^projects\/[\w-]+\/download$/.test(path);
+  const deadline = AbortSignal.timeout(download ? 600_000 : 15_000);
   const headers = new Headers();
   if (body) headers.set('Content-Type', 'application/json');
   // Reject a mutation if another tab has switched the session cookie.
@@ -40,11 +41,14 @@ export async function accountRequest(
   if (options?.recoverEdit) headers.set('X-Story-Recover', '1');
   if (options?.since) headers.set('X-Story-Since', options.since);
   if (options?.watchRole) headers.set('X-Story-Watch', options.watchRole);
+  if (options?.downloadTag) headers.set('X-Story-Download', options.downloadTag);
   if (options?.projectId) headers.set('X-Story-Project', options.projectId);
   if (options?.requestId) headers.set('X-Story-Request', options.requestId);
   const scope = accountSignal();
   const signals = signal ? [signal, deadline] : [deadline];
   if (path !== 'session') signals.push(scope);
+  // A legacy editor can target another host and attach the shared key.
+  // Passwords and the browser-managed session must stay on this origin.
   const response = await fetch('/api/v1/' + path, {
     method, body, signal: AbortSignal.any(signals),
     headers,

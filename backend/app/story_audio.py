@@ -41,11 +41,15 @@ class Attachment:
     pin: tuple[str, str] | None
 
     def verify(self, snapshot: BinaryIO | None = None) -> tuple[str, str]:
+        suffix, digest, _ = self.measure(snapshot)
+        return suffix, digest
+
+    def measure(self, snapshot: BinaryIO | None = None) -> tuple[str, str, int]:
         """Hash exactly the bytes checked for timing and, for playback, copied for delivery."""
         try:
             folder = os.open(get_settings().audio_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                suffix, duration, digest = _read(folder, self.source, snapshot)
+                suffix, duration, digest, size = _read(folder, self.source, snapshot)
             finally:
                 os.close(folder)
         except OSError as exc:
@@ -58,10 +62,10 @@ class Attachment:
             raise ValueError("Incorrect recording duration")
         if self.pin and self.pin != (suffix, digest):
             raise ValueError("Recording changed")
-        return suffix, digest
+        return suffix, digest, size
 
 
-def _read(folder: int, source: str, snapshot: BinaryIO | None) -> tuple[str, float, str]:
+def _read(folder: int, source: str, snapshot: BinaryIO | None) -> tuple[str, float, str, int]:
     candidates = []
     for suffix in (".wav", ".mp3"):
         try:
@@ -91,7 +95,7 @@ def _read(folder: int, source: str, snapshot: BinaryIO | None) -> tuple[str, flo
             if snapshot is not None:
                 snapshot.write(chunk)
             chunk = stream.read(1024 * 1024)
-    return suffix, duration, digest.hexdigest()
+    return suffix, duration, digest.hexdigest(), info.st_size
 
 
 def _pin(db: sqlite3.Connection, table: str | None, media: str) -> tuple[str, str] | None:

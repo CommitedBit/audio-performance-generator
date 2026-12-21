@@ -870,12 +870,32 @@ kill may leave a private `.play-*` file there.
 **Close project** returns to the personal editor. Personal generation
 and its scratch timeline remain separate from the server project.
 An empty story starts with three tracks. Adding project takes is pending.
-**Downloaded** requires a verified download receipt for this account
-and device. Refreshing Projects also checks that you own the project
-or have the Editor role and the current Owner's offline grant
-(`canDownload` in the library). Guests can qualify. The download
-installer and offline reopening are pending. Playing
-a recording online never creates such a receipt.
+
+**Download a project.** Use a trusted, private browser profile on the
+packaged site. Wait for your timeline and private drafts to finish
+saving. In **Projects**, choose **Download** next to an owned story.
+An Editor can do the same in **Shared** when the Owner grants offline
+access to that Editor for this story. Guests can qualify. Copy or mix
+permissions alone do not grant download access.
+
+Keep Projects open through the transfer. The status reports the stored
+revision and count of distinct recordings. Several clips may use one
+recording. Each download includes the full source for trimming, the
+saved timeline and your own synced draft variants. It excludes voice
+samples, unplaced takes and other authors' drafts. If access, the
+timeline or a file changes during transfer, refresh Projects and check
+the current version before retrying.
+
+The browser stores a separate package per account and project in
+IndexedDB. A successful download replaces your previous package for
+that story. Signing out does not erase these files. People with direct
+access to this browser profile may be able to read them. Browser storage
+can be evicted. Keep a separate server backup.
+
+**Offline verification pending** means the files have been stored.
+Checking the stored contents and reopening the project offline are
+still pending. **Downloaded** requires a verified receipt and current
+access. This transfer and ordinary playback do not issue that receipt.
 
 **Reopen the editor without a connection.** Use the packaged app on a
 server with accounts. Open **Projects** online in a browser that allows
@@ -889,7 +909,7 @@ Bookmark `/projects` or `/` without a query string. Reopen that address in
 the same browser profile, with the same scheme, host and port, even after
 closing all windows. The offline editor shows an empty timeline. Reconnect
 and choose **Retry** to check your session again. Projects, recordings,
-drafts and account details stay out of this offline cache. Keep any tab
+drafts and account details stay out of the public editor cache. Keep any tab
 with unsaved changes open until it syncs.
 
 The status confirms that the editor files were present at the last check.
@@ -1270,7 +1290,7 @@ The project Owner can use their own samples. Editors require a grant even
 for a sample they own. A demotion or removal ends every individual grant
 received on that story. Rejoining or returning to Editor starts with none.
 
-Mix approval and offline download still need integration. Existing samples
+Mix approval still needs integration. Existing samples
 require separate registration.
 
 The gateway serves `GET` and `POST` at `/v1/projects/{project_id}/permissions`
