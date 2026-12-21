@@ -25,7 +25,8 @@ export function expireAccount() {
 export async function accountRequest(
   path: 'session' | 'projects' | 'voice-permissions' | ProjectPath | 'invitations' | 'invitations/accept' | LibraryPath,
   method: Method | 'PUT', body?: string, signal?: AbortSignal, accountId?: string,
-  options?: { ifMatch?: string; projectId?: string; requestId?: string; since?: string; editBase?: string },
+  options?: { ifMatch?: string; projectId?: string; requestId?: string; since?: string; editBase?: string;
+    recoverEdit?: boolean },
 ) {
   // A legacy editor can target another host and attach the shared key.
   // Passwords and the browser-managed session must stay on this origin.
@@ -36,6 +37,7 @@ export async function accountRequest(
   if (accountId) headers.set('X-Story-Account', accountId);
   if (options?.ifMatch) headers.set('If-Match', options.ifMatch);
   if (options?.editBase) headers.set('X-Story-Base', options.editBase);
+  if (options?.recoverEdit) headers.set('X-Story-Recover', '1');
   if (options?.since) headers.set('X-Story-Since', options.since);
   if (options?.projectId) headers.set('X-Story-Project', options.projectId);
   if (options?.requestId) headers.set('X-Story-Request', options.requestId);

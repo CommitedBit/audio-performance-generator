@@ -741,8 +741,13 @@ With catalog 16, moving a clip and shortening its end produce two
 separate revisions. Changes wait in order in the open tab. If the server
 restarts after saving a change but before replying, **Retry save** uses
 the same edit ID. The server confirms the earlier save without applying
-it again. Changes that have not reached the server still need the open
-tab. Offline recovery is still in development.
+it again. If a collaborator then moved your clip, their newer position
+stays in place. The editor checks the changes you made while waiting
+and sends compatible ones in order. Keep this tab open until they sync.
+Missing history or conflicting changes can still leave edits waiting
+for review. That includes another tab on your account changing a value
+and then restoring it while you had an edit waiting. Offline recovery
+is still in development.
 
 ### Live project updates
 
@@ -807,6 +812,16 @@ change. Forward the session cookie and the `X-Story-Account`,
 complete quoted ETag of the confirmed story. Keep responses uncached.
 The supplied nginx configuration already forwards these headers and
 allows sufficient time. No separate port or upgrade handshake is needed.
+Receiving the exact same story again keeps playback running.
+
+For **Retry save** on an editor that supports merging, forward
+`X-Story-Recover: 1` with the original `X-Story-Base` on
+`POST /api/v1/projects/{id}/edits`. Keep the edit ID and body unchanged.
+If later edits have committed, the gateway checks the intervening
+history and returns the current story and ETag. The original
+`X-Story-Edit-Revision` and `X-Story-Committed-ETag` identify the
+earlier save. A fresh commit or one still at the current version
+needs only the usual receipt.
 
 Temporary activity uses `POST /api/v1/projects/{id}/activity` with the
 same account and project headers and the current ETag in `If-Match`.

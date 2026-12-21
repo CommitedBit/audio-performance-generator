@@ -1247,3 +1247,61 @@ it('resumes live reads after two appends without sending another edit or losing 
   await act(async () => next(Response.json(doc, { headers: { ETag: tag(5), 'X-Story-Role': 'editor' } })));
   expect(store.getState().server?.appendTakes).toBe(false);
 });
+
+it('ignores an exact duplicate event after reconnect and follows the same cursor without disturbing playback', async () => {
+  vi.useFakeTimers();
+  const first = await follow();
+  const duplicate = suspend();
+  await act(async () => first(liveStory(6, 14)));
+  checkCursor(2, 6);
+  act(() => store.setState({ selectedClipId: 'c', playing: true }));
+  const original = store.getState();
+  const next = suspend();
+  await act(async () => duplicate(liveStory(6, 14)));
+  expect(host.textContent).not.toContain('Reconnecting');
+  expect(store.getState()).toBe(original);
+  expect(request).toHaveBeenCalledTimes(3);
+  await tick(100);
+  checkCursor(3, 6);
+  suspend();
+  await act(async () => next(liveStory(7, 19)));
+  expect(store.getState().project.clips[0].start).toBe(19);
+  expect(store.getState().playing).toBe(false);
+  checkCursor(4, 7);
+});
+
+it('keeps a mismatched duplicate out of the reconnect cursor', async () => {
+  const first = await follow();
+  const original = store.getState();
+  await act(async () => first(liveStory(1, 10)));
+  expect(host.textContent).toContain('Reconnecting');
+  expect(store.getState()).toBe(original);
+});
+
+it('reconnects after a dropped edit reply and drains only the unsent control', async () => {
+  const stale = await openForMerge();
+  request.mockRejectedValueOnce(new Error('lost'));
+  await act(async () => store.getState().moveClip('c', 14));
+  const old = checkCursor(1, 1);
+  expect(old.aborted).toBe(true);
+  act(() => store.getState().updateClip('c', { gain: .625 }));
+  const [move, gain] = store.getState().pendingEdits;
+  const response = await mergeReceipt(1, 5);
+  response.headers.set('X-Story-Edit-Revision', '2');
+  response.headers.set('X-Story-Committed-ETag', tag(2));
+  request.mockResolvedValueOnce(response);
+  const save = suspend();
+  await act(async () => button('Retry save').click());
+  expect(request).toHaveBeenCalledTimes(5);
+  expect(JSON.parse(String(request.mock.calls[3][1]?.body))).toEqual(move);
+  expect(JSON.parse(String(request.mock.calls[4][1]?.body))).toEqual(gain);
+  expect(new Headers(request.mock.calls[4][1]?.headers).get('X-Story-Base')).toBe(tag(2));
+  await act(async () => stale(liveStory(3, 18)));
+  expect(store.getState().server?.revision).toBe(5);
+  expect(store.getState().pendingEdits).toEqual([gain]);
+  suspend();
+  await act(async () => save(await mergeReceipt(2, 6, .625)));
+  expect(host.textContent).toContain('Synced to server');
+  checkCursor(5, 6);
+  expect(store.getState().project.clips[0]).toMatchObject({ start: 14, duration: .5, gain: .625 });
+});

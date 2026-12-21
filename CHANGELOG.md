@@ -101,6 +101,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   existing audio and voice files untouched.
 
 ### Fixed
+- Retry save can catch up after other Editors change the story while
+  a reply is missing. A repeated live snapshot leaves playback alone.
+- A second queued edit now checks changes made in another tab on the
+  same account, even when that tab restored the earlier value.
 - Private generation shows how many of your earlier requests are still
   queued and updates when they start or are cancelled. A worker keeps
   its generation slot until its provider thread exits.

@@ -56,13 +56,14 @@ function changed(): never {
 
 async function request(
   path: Parameters<typeof accountRequest>[0], method: 'GET' | 'POST' | 'PUT',
-  signal: AbortSignal, body?: unknown, ifMatch?: string, projectId?: string, editBase?: string,
+  signal: AbortSignal, body?: unknown, ifMatch?: string, projectId?: string, editBase?: string, recoverEdit?: boolean,
 ) {
   const actor = account();
   const scope = accountSignal();
   signal.throwIfAborted();
   const response = await accountRequest(path, method, body ? JSON.stringify(body) : undefined,
-    signal, actor.id, { ifMatch, projectId, editBase }).catch(() => { throw new Error('Could not reach Projects. Try again.'); });
+    signal, actor.id, { ifMatch, projectId, editBase, recoverEdit })
+    .catch(() => { throw new Error('Could not reach Projects. Try again.'); });
   const marker = response.headers.get('X-Story-Conflict');
   const comparison = response.status === 412 && !!editBase &&
     (marker === 'move' || marker === 'timing' || marker === 'edges');
@@ -113,13 +114,16 @@ export async function verifiedDownloads(accountId: string) {
   }
 }
 
+function parseVersion(etag: string | null) {
+  const match = etag && /^"(0|[1-9]\d*)-[a-f0-9]{64}"$/.exec(etag);
+  if (!match || !Number.isSafeInteger(Number(match[1]))) invalid();
+  return { etag, revision: Number(match[1]) };
+}
+
 function version(response: Response, status = 200) {
   const role = response.headers.get('X-Story-Role');
-  const etag = response.headers.get('ETag');
-  const match = etag && /^"(0|[1-9]\d*)-[a-f0-9]{64}"$/.exec(etag);
-  if (response.status !== status || !match || !Number.isSafeInteger(Number(match[1])) ||
-    (role !== 'owner' && role !== 'editor' && role !== 'viewer')) invalid();
-  return { role, etag, revision: Number(match[1]) } as const;
+  if (response.status !== status || (role !== 'owner' && role !== 'editor' && role !== 'viewer')) invalid();
+  return { role, ...parseVersion(response.headers.get('ETag')) } as const;
 }
 
 function timeline(data: unknown, expected: string): Timeline {
@@ -210,10 +214,15 @@ export async function waitForProject(server: NonNullable<ProjectState['server']>
   if (role !== server.role) return 'denied';
   if (response.status === 204) return 'idle';
   const next = version(response);
+  // A duplicate event is harmless only if it still describes the exact
+  // confirmed document. Leave playback and the live cursor alone.
+  if (next.etag === server.etag) {
+    if (!sameTimeline(server.clean, timeline(await response.json(), server.id))) invalid();
+    return 'idle';
+  }
   // A title-only story can be renamed before the first clip creates
   // revision one. Its digest changes while the revision stays at zero.
-  if (next.revision < server.revision || (next.revision === server.revision &&
-    (server.revision !== 0 || next.etag === server.etag))) invalid();
+  if (next.revision < server.revision || (next.revision === server.revision && server.revision !== 0)) invalid();
   const project = timeline(await response.json(), server.id);
   return { project, server: { ...server, ...next, clean: project,
     mergeEdits: response.headers.get('X-Story-Merge') === '1',
@@ -496,14 +505,22 @@ export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<v
     // can accept a historical edit base instead of a current precondition.
     const merge = server.mergeEdits;
     const base = queuedBases.get(edit) ?? server.etag;
+    const recover = !!merge && !!retry;
     const { data, response } = await request(`${path}/edits`, 'POST', signal, edit,
-      merge ? undefined : server.etag, server.id, merge ? base : undefined);
+      merge ? undefined : server.etag, server.id, merge ? base : undefined, recover);
     if (!active()) return;
     const conflict = response.status === 412;
     const next = version(response, conflict ? 412 : 200);
+    if (!conflict && response.headers.has('X-Story-Conflict')) invalid();
     if (next.role !== server.role || next.revision <= server.revision) changed();
+    // On an exact replay the gateway can prove the original commit
+    // while returning a newer story. Never infer this from a gap alone.
+    const tag = response.headers.get('X-Story-Committed-ETag');
+    const committed = tag === null ? undefined : parseVersion(tag);
+    if (committed && (!recover || conflict || committed.revision <= server.revision ||
+      committed.revision >= next.revision)) invalid();
     if (response.headers.get('X-Story-Edit-Id') !== edit.editId ||
-      response.headers.get('X-Story-Edit-Revision') !== (conflict ? null : String(next.revision)) ||
+      response.headers.get('X-Story-Edit-Revision') !== (conflict ? null : String(committed?.revision ?? next.revision)) ||
       (merge && response.headers.get('X-Story-Base') !== base)) invalid();
     const received = timeline(data, project.id);
     const advanced = next.revision > server.revision + 1;
@@ -522,13 +539,24 @@ export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<v
     if (advanced) {
       // Check the whole response, including media and immutable metadata.
       // A queued change may have become incompatible during this request.
-      const allowed = compatibleChanges(expected.clips, received.clips, state.pendingEdits);
-      if (!sameTimeline(received, { ...expected, clips: allowed }) ||
-          !sameTimeline(replay(expected, rest), state.project)) changed();
+      if (!sameTimeline(replay(expected, rest), state.project)) changed();
+      const allowed = compatibleChanges(expected.clips, received.clips, committed ? rest : state.pendingEdits);
+      if (!sameTimeline(received, { ...expected, clips: allowed })) {
+        // If the first commit immediately followed our clean snapshot,
+        // we know its entire body. Resume there so the next unsent edit
+        // can get its own conflict check without losing either intention.
+        if (!committed || committed.revision !== server.revision + 1 || !rest.length ||
+          !sameTimeline(received, { ...expected, clips: compatibleChanges(expected.clips, received.clips, []) })) changed();
+        store.setState({ server: { ...server, ...committed, clean: expected }, pendingEdits: rest });
+        return;
+      }
       const working = replay(received, rest);
       pausePlayback();
       if (!active()) return;
       if (store.getState().project !== state.project) changed();
+      // Another device on this account can have changed a field and
+      // changed it back. Check the next edit from our actual receipt.
+      if (committed && rest.length) queuedBases.set(rest[0], committed.etag);
       store.setState({ server: { ...server, ...next, clean: received },
         project: working, pendingEdits: rest, playing: false });
       return;
