@@ -1186,6 +1186,29 @@ catalog and remains available when the backup drive is disconnected.
 A status lookup does not revalidate the drive. A second concurrent
 creation is refused.
 
+Use `lastSuccess.snapshotAt` for the snapshot cutoff in UTC milliseconds.
+The backup can omit changes made before `finishedAt` if they came after
+the snapshot. A null cutoff means an older receipt. Verify the cutoff
+against the archive manifest before planning a recovery.
+
+If the clock moves backwards after publication, a complete
+`story-<lastAttempt.id>.tar.age` can exist without a success receipt.
+Keep that archive protected, rely on the previous `lastSuccess`, correct
+the clock and request a fresh backup manually.
+
+To downgrade to a backup command that predates `snapshotAt`, stop all
+backup commands. Keep the original `<catalog>.backup.json` under a new
+private name and verify the copy byte for byte. Keep the encrypted
+archive and independent digest. The old command rejects the extra field.
+In a separate private copy remove only `snapshotAt` from successful
+`lastAttempt` and `lastSuccess` records. Retain those exact converted
+bytes for comparison. Write and sync the working copy in mode 0600
+beside the active file. Replace the active file atomically, sync its
+directory and verify the old status command before creating a backup.
+On upgrade, stop backup commands again and restore the original
+receipt only if the active file still matches the converted one exactly.
+Otherwise keep the newer status active and retain both histories.
+
 A failed creation exits with a nonzero status. For `storage`, check
 the mount and permissions. For `recipient`, check the public recipient
 and backup extra. For `snapshot`, check the catalog version, required
