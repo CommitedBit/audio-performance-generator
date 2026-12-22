@@ -166,6 +166,8 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   existing audio and voice files untouched.
 
 ### Fixed
+- Backend CI now checks for an MP3 encoder before testing so the five
+  synthetic MP3 cases run on the hosted runner.
 - Generation now rejects incomplete WAVs, silent or undecodable MP3s and
   MP3s with missing declared frames before saving a take or marking it ready.
 - Refreshing Projects cancels older download checks in the same tab.

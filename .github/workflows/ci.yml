@@ -28,6 +28,12 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - name: Install
         run: uv pip install --system -e ".[dev]"
+      - name: Enable synthetic MP3 tests
+        # A missing encoder silently skips the mixdown and damaged-frame cases.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -hide_banner -encoders | grep -w libmp3lame
       - name: Lint
         # scripts/ too, as scripts/check.sh does: they run on the GPU box and
         # in CI, so they get the same lint as the app.
