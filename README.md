@@ -1320,6 +1320,11 @@ on a disposable review copy. Never enable sharing, reuse the old login
 records or point clients at either recovery directory. Reconciliation
 cannot recall files already downloaded by disconnected devices.
 
+After a witnessed planned shutdown, an administrator with a separately
+retained final catalog can [prepare a private recovery copy](docs/recovery-preparation.md).
+This procedure leaves both restricted directories intact and starts no
+services. If the final state is unknown, keep the recovery isolated.
+
 ### Delete a project permanently
 
 While online, open **Projects → Trash** as the Owner. Choose **Delete
