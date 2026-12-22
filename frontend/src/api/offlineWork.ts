@@ -1,7 +1,11 @@
 import { createStore, promisifyRequest } from 'idb-keyval';
 import { newId } from '../lib/id';
 import { MIN_CLIP_SECONDS } from '../lib/trim';
-import { applyEdit, sameTiming, type TimelineEdit } from '../store/timelineEdits';
+import {
+  applyEdit, sameTiming, timingOf, type ClipTiming, type TimelineEdit,
+} from '../store/timelineEdits';
+import { combineTiming, coversLater, finalTiming, laterTiming, rightTrimGroup } from './offlineTiming';
+import { isSetting, settingGroup, type Setting } from './offlineSettings';
 import type { Clip, Project } from '../types/timeline';
 import { validVariants, type DraftKind, type Submission, type Variant } from './drafts';
 import type { OfflineRef } from './offlineFiles';
@@ -15,11 +19,29 @@ export type OfflineWork = {
   edits: readonly TimelineEdit[];
   drafts: Partial<Record<DraftKind, Submission[]>>;
 };
-export type MoveDecision = {
+// A replacement is submitted against the verified comparison, which can
+// already include a rename absent from the original offline package.
+type ComparisonTitle = { savedTitle?: string };
+type NumericDecision = ComparisonTitle & {
   editId: string; clipId: string; mine: number; saved: number; revision: number;
   etag: string; use: 'mine' | 'saved'; requestId: string;
 };
-type Restored = { work: OfflineWork; generation?: string; project: Project; decisions?: readonly MoveDecision[] };
+export type MoveDecision = NumericDecision & { savedDuration?: number; matched?: true };
+export type EdgeDecision = ComparisonTitle & {
+  kind: 'edges'; editId: string; clipId: string; revision: number; etag: string;
+  saved: ClipTiming; combined: ClipTiming; covered?: readonly string[];
+};
+// Retain the first opposing edge or the cut that made a position-only
+// choice unsafe. A second race can undo that cut before confirmation.
+export type TimingDecision = Omit<NumericDecision, 'mine' | 'saved'> & {
+  // Older decisions must replay the original full timing body and ID.
+  rightOnly?: true;
+  matched?: true;
+  kind: 'timing'; initial: ClipTiming | null; mine: ClipTiming; saved: ClipTiming; covered?: readonly string[];
+};
+export type SettingDecision = NumericDecision & { setting: Setting; covered?: readonly string[] };
+export type Decision = MoveDecision | EdgeDecision | TimingDecision | SettingDecision;
+type Restored = { work: OfflineWork; generation?: string; project: Project; decisions?: readonly Decision[] };
 
 export class OfflineWorkError extends Error {}
 
@@ -66,9 +88,12 @@ function replay(clip: Clip, edit: TimelineEdit) {
   return next;
 }
 
-function restore(base: WorkBase, work: OfflineWork, decisions?: readonly MoveDecision[]): Project {
+function restore(base: WorkBase, work: OfflineWork, decisions?: readonly Decision[]): Project {
   check(record(work, 2) && list(work.edits) && record(work.drafts));
   const ids = new Set<string>();
+  // Keep the placement just before each contested move or trim. The final
+  // placement can depend on several later gestures on the same clip.
+  const placements = new Map<string, { edit: TimelineEdit; source: Clip }>();
   const clips = new Map(base.project.clips.map(clip => [clip.id, clip]));
   for (const edit of work.edits) {
     check(record(edit, 7) && edit.projectId === base.ref.id && edit.baseRevision === base.ref.revision &&
@@ -76,6 +101,9 @@ function restore(base: WorkBase, work: OfflineWork, decisions?: readonly MoveDec
     ids.add(edit.editId);
     const clip = clips.get(edit.clipId);
     check(clip);
+    if (decisions && edit.kind !== 'timing') {
+      placements.set(edit.editId, { edit, source: clip });
+    }
     clips.set(clip.id, replay(clip, edit));
   }
   for (const [kind, items] of Object.entries(work.drafts)) {
@@ -95,20 +123,130 @@ function restore(base: WorkBase, work: OfflineWork, decisions?: readonly MoveDec
   if (decisions) {
     // The disputed edit starts the comparison, but later offline drags
     // on that same clip determine the position the user actually chose.
-    const moves = new Map<string, string>();
     const targets = new Map<string, number>();
+    const decidedTiming = new Set<string>();
+    const ends = new Map<string, TimingDecision>();
+    const matches = new Map<string, MoveDecision>();
+    const decidedSettings = new Set<string>();
     for (const edit of work.edits) {
       if (edit.kind !== 'move') continue;
-      moves.set(edit.editId, edit.clipId);
       targets.set(edit.clipId, edit.after);
     }
     for (const choice of decisions) {
-      check(record(choice, 8) && uuid(choice.requestId) && !ids.has(choice.requestId) &&
-        (choice.use === 'mine' || choice.use === 'saved') &&
-        moves.get(choice.editId) === choice.clipId && targets.get(choice.clipId) === choice.mine &&
-        Number.isFinite(choice.mine) && Number.isFinite(choice.saved) && choice.saved >= 0 && choice.mine !== choice.saved &&
-        Number.isSafeInteger(choice.revision) && choice.revision > base.ref.revision && typeof choice.etag === 'string' &&
-        /^"[1-9]\d*-[a-f0-9]{64}"$/.test(choice.etag) && choice.etag.startsWith('"' + choice.revision + '-'));
+      check(record(choice) && Number.isSafeInteger(choice.revision) && choice.revision > base.ref.revision &&
+        typeof choice.etag === 'string' && /^"[1-9]\d*-[a-f0-9]{64}"$/.test(choice.etag) &&
+        choice.etag.startsWith('"' + choice.revision + '-'));
+      const renamed = Number('savedTitle' in choice);
+      if (renamed) check(typeof choice.savedTitle === 'string' && choice.savedTitle.trim() &&
+        !choice.savedTitle.includes('\0') && [...choice.savedTitle].length <= 160 && choice.savedTitle !== base.project.name);
+      const placement = placements.get(choice.editId);
+      check(placement && placement.edit.clipId === choice.clipId);
+      const { edit } = placement;
+      const earlier = ends.get(edit.clipId);
+      const selected = earlier?.[earlier.use];
+      // An earlier duration choice changes the timing a later disputed
+      // move must preserve, even if the user kept the saved duration.
+      const position = matches.get(edit.clipId);
+      const source = selected ? { ...placement.source, duration: selected.duration, offset: selected.offset } :
+        position ? { ...placement.source, start: position.saved } : placement.source;
+      if ('setting' in choice) {
+        check(isSetting(edit) && edit.kind === choice.setting);
+        const { later, mine } = settingGroup(work.edits, edit);
+        check(record(choice, (later.length ? 10 : 9) + renamed) && uuid(choice.requestId) && !ids.has(choice.requestId) &&
+          (choice.use === 'mine' || choice.use === 'saved') && Number.isFinite(choice.saved) && choice.saved >= 0 &&
+          choice.mine === mine && mine !== choice.saved && coversLater(choice.covered, later) &&
+          (!later.length || list(choice.covered)));
+        for (const gesture of [edit, ...later]) {
+          check(!decidedSettings.has(gesture.editId));
+          decidedSettings.add(gesture.editId);
+        }
+        ids.add(choice.requestId);
+        continue;
+      }
+      check(!isSetting(edit));
+      if (position) check(edit.kind === 'trimEnd' &&
+        work.edits.indexOf(placements.get(position.editId)!.edit) < work.edits.indexOf(edit));
+      const later = laterTiming(work.edits, edit).filter(e =>
+        !earlier?.covered?.includes(e.editId) && !(position && e.kind === 'move'));
+      const coupled = edit.kind === 'move' && later.some(e => e.kind === 'trimStart');
+      if ('kind' in choice) {
+        check(record(choice.saved, 3));
+        if (edit.kind === 'move') {
+          check(choice.kind === 'timing' && (coupled ? choice.initial === null : choice.initial !== null));
+        }
+        const right = 'rightOnly' in choice ? rightTrimGroup(edit, later, source, choice.saved, choice.initial) : undefined;
+        if ('rightOnly' in choice) {
+          check(choice.kind === 'timing' && choice.rightOnly === true && right && !earlier);
+          if (choice.initial !== null) {
+            check(record(choice.initial, 3) && choice.initial.offset !== source.offset);
+            replay(source, { ...edit, kind: 'timing', before: timingOf(source), after: choice.initial });
+          }
+          ends.set(edit.clipId, choice);
+        } else if (earlier) {
+          check(edit.kind === 'move' && work.edits.indexOf(placements.get(earlier.editId)!.edit) < work.edits.indexOf(edit));
+        }
+        const scope = right?.cuts ?? later;
+        check(coversLater(choice.covered, scope) && (!scope.length || list(choice.covered)));
+        // A right-only choice may coexist with a separate move decision.
+        check(!decidedTiming.has(choice.clipId));
+        if (!right) decidedTiming.add(choice.clipId);
+        if (edit.kind === 'move' || scope.some(e => e.kind === 'move')) {
+          check(targets.delete(choice.clipId));
+        }
+        const matched = 'matched' in choice;
+        if (matched) check(choice.kind === 'timing' && choice.matched === true && choice.use === 'saved' &&
+          right && later.some(e => e.kind === 'move') && sameTiming(choice.saved, right.mine));
+        const extra = Number(scope.length > 0) + Number(!!right) + Number(matched) + renamed;
+        const initial = choice.kind === 'edges' ? choice.saved : choice.initial;
+        const mine = choice.kind === 'edges' ? choice.combined : choice.mine;
+        check(record(mine, 3));
+        if (right) {
+          check(sameTiming(right.mine, mine));
+        } else if (edit.kind === 'move' && initial !== null) {
+          check(record(initial, 3) && (source.offset !== initial.offset || source.duration !== initial.duration));
+          replay(source, { ...edit, kind: 'timing', before: timingOf(source), after: initial });
+          check(sameTiming(mine, finalTiming(source, edit, later)));
+        } else if (edit.kind === 'trimEnd' && choice.kind === 'timing' && initial !== null &&
+            record(initial, 3) && sameTiming(initial, mine)) {
+          // The peer's new left handle crossed a selected right cut.
+          // Only the already chosen source end can anchor this alternative.
+          const prior = rightTrimGroup(edit, later, source, initial, initial);
+          check(prior && later.every(e => e.kind === 'trimEnd') && sameTiming(prior.mine, mine));
+        } else if (initial !== null) {
+          check(record(initial, 3));
+          const remote = replay(source, { ...edit, kind: 'timing', before: timingOf(source), after: initial });
+          try {
+            const combined = combineTiming(source, edit, later, remote);
+            check(combined && sameTiming(combined, mine));
+          } catch { throw new OfflineWorkError('The saved trim could not be verified. Keep the original download.'); }
+        } else check(sameTiming(mine, finalTiming(source, edit, later)));
+        if (choice.kind === 'edges') check(record(choice, 7 + extra));
+        else {
+          check(choice.kind === 'timing' && record(choice, 10 + extra) && uuid(choice.requestId) && !ids.has(choice.requestId) &&
+            (choice.use === 'saved' || choice.use === 'mine'));
+          ids.add(choice.requestId);
+        }
+        // A later cut can restore the original placement. In that case
+        // the local replay has already checked the original geometry.
+        const remote = sameTiming(source, choice.saved) ? source :
+          replay(source, { ...edit, kind: 'timing', before: timingOf(source), after: choice.saved });
+        if (!matched) replay(remote, { ...edit, kind: 'timing', before: choice.saved, after: mine });
+        continue;
+      }
+      const matched = 'matched' in choice;
+      if (matched) {
+        check(choice.matched === true && choice.use === 'saved' && choice.mine === choice.saved &&
+          choice.savedDuration !== undefined && later.some(e => e.kind === 'trimEnd') &&
+          later.every(e => e.kind === 'trimEnd' || e.kind === 'move'));
+        matches.set(edit.clipId, choice);
+      }
+      if (choice.savedDuration !== undefined && (!matched || choice.savedDuration !== source.duration)) {
+        replay(source, { ...edit, kind: 'trimEnd', before: source.duration, after: choice.savedDuration });
+      }
+      check(record(choice, (choice.savedDuration === undefined ? 8 : 9) + renamed + Number(matched)) &&
+        uuid(choice.requestId) && !ids.has(choice.requestId) && (choice.use === 'mine' || choice.use === 'saved') &&
+        edit.kind === 'move' && !coupled && targets.get(choice.clipId) === choice.mine &&
+        Number.isFinite(choice.mine) && Number.isFinite(choice.saved) && choice.saved >= 0 && (matched || choice.mine !== choice.saved));
       ids.add(choice.requestId);
       targets.delete(choice.clipId);
     }
@@ -254,7 +392,7 @@ export async function writeWork(
   const metadata = snapshotRecovery(base);
   return transaction(key, signal, 'readwrite', (cursor, store) => {
     const current = read(base, cursor);
-    if (current.decisions) throw new OfflineWorkError('Reconnect to finish syncing the chosen position before editing.');
+    if (current.decisions) throw new OfflineWorkError('Reconnect to finish syncing timeline changes before editing.');
     if (current.generation !== expected) {
       throw new OfflineWorkError('Another window changed this project. Reopen it before saving again.');
     }
@@ -266,12 +404,12 @@ export async function writeWork(
   });
 }
 
-export async function decideMove(
-  base: WorkBase, generation: string, decision: MoveDecision, signal: AbortSignal,
+export async function recordDecision(
+  base: WorkBase, generation: string, decision: Decision, signal: AbortSignal, next = newId(),
 ): Promise<string> {
   signal.throwIfAborted();
   const key = [base.accountId, base.ref.id];
-  const choice = { ...decision };
+  const choice = structuredClone(decision);
   const metadata = snapshotRecovery(base);
   return transaction(key, signal, 'readwrite', (cursor, store) => {
     const current = read(base, cursor);
@@ -280,13 +418,46 @@ export async function decideMove(
     }
     const decisions = [...(current.decisions ?? [])];
     const index = decisions.findIndex(d => d.editId === choice.editId);
-    if (index < 0) decisions.push(choice);
-    else {
-      check(choice.revision > decisions[index].revision && choice.requestId !== decisions[index].requestId);
+    const peerCut = 'kind' in choice && choice.kind === 'timing' && choice.initial !== null &&
+      record(choice.saved, 3) && record(choice.initial, 3) &&
+      current.work.edits.some(e => e.editId === choice.editId && e.kind === 'move') &&
+      sameTiming(choice.saved, choice.initial);
+    if (index < 0) {
+      if ('kind' in choice && choice.kind === 'timing') check(choice.initial === null || peerCut);
+      decisions.push(choice);
+    } else {
+      const previous = decisions[index];
+      check(choice.revision > previous.revision && 'requestId' in choice);
+      if ('requestId' in previous) check(choice.requestId !== previous.requestId);
+      if ('kind' in previous) {
+        check('kind' in choice && choice.kind === 'timing');
+        if (previous.kind === 'timing') check(previous.use === 'mine');
+        const initial = previous.kind === 'edges' ? previous.saved : previous.initial;
+        if (previous.kind === 'timing' && previous.rightOnly && !choice.rightOnly) {
+          if (choice.initial !== null) check(sameTiming(choice.initial, previous.mine) && sameTiming(choice.mine, previous.mine));
+          else check(choice.covered?.some(id => current.work.edits.some(e => e.editId === id && e.kind === 'move')));
+        } else if (previous.kind === 'timing' && previous.rightOnly && choice.rightOnly &&
+            previous.saved.offset !== choice.saved.offset) {
+          check(choice.initial === null || sameTiming(choice.initial, choice.saved));
+          const clip = base.project.clips.find(c => c.id === choice.clipId);
+          check(clip);
+          try {
+            const combined = combineTiming({ ...clip, ...previous.saved }, {
+              editId: previous.requestId, kind: 'trimEnd', projectId: base.ref.id, clipId: clip.id,
+              before: previous.saved.duration, after: previous.mine.duration, baseRevision: previous.revision,
+            }, [], { ...clip, ...choice.saved });
+            check(combined && sameTiming(combined, choice.mine));
+          } catch { throw new OfflineWorkError('The saved trim could not be verified. Keep the original download.'); }
+        } else check(initial === null ? choice.initial === null : choice.initial && sameTiming(initial, choice.initial));
+      } else if ('setting' in previous) {
+        check(previous.use === 'mine' && 'setting' in choice && previous.setting === choice.setting);
+      } else if ('kind' in choice) {
+        check(previous.use === 'mine' && peerCut);
+      } else check(!previous.matched && !('setting' in choice));
       decisions[index] = choice;
     }
     restore(base, current.work, decisions);
-    const next = newId();
+    check(uuid(next) && next !== generation);
     const recovery = cursor.value.recovery ?? metadata;
     store.put({ ...cursor.value, format: recovery ? 3 : 2, generation: next, decisions,
       ...(recovery && { recovery }) }, key);

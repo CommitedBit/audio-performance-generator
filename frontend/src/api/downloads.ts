@@ -2,7 +2,7 @@ import { newId } from '../lib/id';
 import {
   RecordingIntegrityError, sealPackage, verifyPackage, verifyRecording, type RecoveryPackage, type SealedPackage,
 } from './packageIntegrity';
-import { packageState } from './packageStore';
+import { packageState, type Attempt } from './packageStore';
 import { holdDownload } from './downloadLock';
 import { hasWork } from './offlineWork';
 import { accountSignal, inspectionSignal } from './accountScope';
@@ -110,12 +110,21 @@ async function recording(source: Recording, projectId: string, snapshot: Manifes
 const interrupted = 'Another download started. Refresh Projects and check your downloads.';
 const storage = 'Could not save the download. Check available space and browser storage, then retry.';
 
+// Older sync markers have only a token. A new one must survive every
+// retry until the verified replacement is published in the same transaction.
+function requireRevision(revision: number | null, minimum?: number) {
+  if (minimum !== undefined && (!Number.isSafeInteger(minimum) || minimum < 0 || revision === null || revision < minimum)) {
+    throw new DownloadError(changed, false);
+  }
+}
+
 async function save(value: Package, token: string, signal: AbortSignal) {
   const { accountId, projectId } = value;
   const candidate = await sealPackage(value, signal);
   await packageState(accountId, projectId, signal, ({ attempt }) => {
     if (attempt?.token !== token) throw new DownloadError(interrupted);
-    return { attempt: { token, candidate } };
+    requireRevision(value.revision, attempt.minimumRevision);
+    return { attempt: { ...attempt, candidate } };
   });
 
   // Check the bytes the browser kept after commit, before touching the
@@ -205,17 +214,16 @@ export async function repairDownload(
   return restored;
 }
 
-// Sync changed the timeline or private drafts. Reuse only full recordings
-// that still match the fresh, authorized manifest, then verify the staged
-// package again before it can replace the old one.
-export async function refreshSyncedDownload(
-  item: LibraryProject, original: Package, revision: number, token: string, signal: AbortSignal,
-) {
+// Refresh the timeline and private drafts without silently downloading new
+// media. Only reuse full recordings still in the authorized manifest.
+async function rebuild(
+  item: LibraryProject, original: Package, signal: AbortSignal, syncedThrough?: number,
+): Promise<Package> {
   if (!eligible(item) || original.role !== item.role || original.projectId !== item.id ||
       typeof currentSession !== 'object' || currentSession.id !== original.accountId) {
     throw new DownloadError(denied, false);
   }
-  const latest = await manifest(item, original.accountId, signal, revision);
+  const latest = await manifest(item, original.accountId, signal, syncedThrough);
   const files = new Map(original.audio.map(file => [file.audioId, file]));
   const audio: Package['audio'] = [];
   for (const source of latest.audio) {
@@ -224,12 +232,56 @@ export async function refreshSyncedDownload(
         file.duration !== source.duration) throw new DownloadError(changed, false);
     audio.push({ ...source, blob: await detached(file, signal) });
   }
-  await save({ ...latest, audio, format: 1, projectId: item.id }, token, signal);
+  return { ...latest, audio, format: 1, projectId: item.id };
+}
+
+export async function refreshSyncedDownload(
+  item: LibraryProject, original: Package, revision: number, token: string, signal: AbortSignal,
+) {
+  await save(await rebuild(item, original, signal, revision), token, signal);
+}
+
+// A peer can advance the story after our last sync. A sync marker may
+// also survive a successful upload when offline permission was withdrawn.
+// Never replace the sealed base while edits or drafts still depend on it.
+async function refreshIdle(
+  item: LibraryProject, saved: SealedPackage, prior: string | undefined, signal: AbortSignal,
+) {
+  const { accountId, projectId } = saved;
+  const confirmed = offlineCheck(item, accountId);
+  if (!confirmed || item.revision === null || saved.revision > item.revision) return null;
+  const lock = new AbortController();
+  try {
+    if (await holdDownload(accountId, projectId, 'exclusive', AbortSignal.any([signal, lock.signal])) !== 'held' ||
+        await hasWork(accountId, projectId, signal)) return null;
+    const next = await rebuild(item, saved, signal);
+    if (next.checkedAt < confirmed || next.checkedAt > Date.now() || !offlineCheck(item, accountId)) return null;
+    const token = 'sync/' + newId();
+    // The lock did not cover the original inspection. Claim only the
+    // exact package and marker it read, then use the normal staged write.
+    await packageState(accountId, projectId, signal, ({ current, attempt }) => {
+      if (current?.integrity !== saved.integrity || attempt?.token !== prior) throw new DownloadError(interrupted);
+      requireRevision(next.revision, attempt?.minimumRevision);
+      return { attempt: { token, minimumRevision: next.revision } };
+    });
+    await save(next, token, signal);
+    const disk = await packageState(accountId, projectId, signal);
+    if (disk.attempt) return null;
+    return await readPublished(disk.current, accountId, projectId, signal);
+  } finally {
+    lock.abort();
+  }
+}
+
+export function sameMarker(actual?: Attempt, expected?: Attempt) {
+  if (expected === undefined) return actual === undefined;
+  return actual?.token === expected.token && actual.minimumRevision === expected.minimumRevision &&
+    actual.nextGeneration === expected.nextGeneration;
 }
 
 export async function readPublished(
   current: SealedPackage | undefined, accountId: string, projectId: string, signal: AbortSignal,
-  purpose: 'inspection' | 'repair' = 'inspection',
+  purpose: 'inspection' | 'repair' = 'inspection', marker?: Attempt,
 ) {
   return verifyPackage(current, accountId, projectId, signal).catch(async error => {
     // WebKit can expose a newly published row before its Blob files
@@ -242,7 +294,7 @@ export async function readPublished(
     await new Promise(resolve => setTimeout(resolve, 1500));
     signal.throwIfAborted();
     const retry = await packageState(accountId, projectId, signal).catch(() => null);
-    if (!retry?.current || retry.attempt || retry.current.integrity !== current?.integrity) return null;
+    if (!retry?.current || !sameMarker(retry.attempt, marker) || retry.current.integrity !== current?.integrity) return null;
     return verifyPackage(retry.current, accountId, projectId, signal).catch(() => null);
   });
 }
@@ -281,8 +333,12 @@ export async function inspectDownloads(items: LibraryProject[], cancel: AbortSig
     }
     if (!state.attempt && state.current === undefined) continue;
     results.set(item.id, 'incomplete');
-    if (state.attempt) continue;
-    const saved = await readPublished(state.current, accountId, item.id, signal);
+    if (state.attempt && (typeof state.attempt.token !== 'string' || !state.attempt.token.startsWith('sync/'))) continue;
+    let saved = await readPublished(state.current, accountId, item.id, signal);
+    if (saved?.role === item.role && (state.attempt || saved.revision !== item.revision)) {
+      saved = await refreshIdle(item, saved, state.attempt?.token, signal).catch(() => null);
+      signal.throwIfAborted();
+    }
     if (!saved || saved.role !== item.role || saved.revision !== item.revision ||
         saved.document.project.name !== item.title) continue;
     editor ??= await prepareEditor();
@@ -343,7 +399,10 @@ export async function downloadProject(item: LibraryProject, cancel: AbortSignal)
     }
     // Claim the attempt before the network wait. Otherwise a delayed
     // first response could hide a newer tab's already verified download.
-    await packageState(accountId, item.id, signal, () => ({ attempt: { token } }));
+    await packageState(accountId, item.id, signal, ({ attempt }) => {
+      requireRevision(item.revision, attempt?.minimumRevision);
+      return { attempt: { token, minimumRevision: attempt?.minimumRevision } };
+    });
     const first = await manifest(item, accountId, signal);
     const audio = [];
     // Hash one complete recording at a time to limit peak memory.
@@ -363,7 +422,7 @@ export async function downloadProject(item: LibraryProject, cancel: AbortSignal)
     // attempt or an account change must never be disturbed by cleanup.
     if (staging) await packageState(accountId, item.id, signal, ({ attempt }) => {
       if (attempt?.token !== token) throw new DownloadError(interrupted);
-      return { attempt: { token } };
+      return { attempt: { token, minimumRevision: attempt.minimumRevision } };
     }).catch(() => {});
     if (error instanceof DOMException && error.name === 'QuotaExceededError') {
       throw new DownloadError('Not enough browser storage. Free space and retry the download.');

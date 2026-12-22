@@ -5,9 +5,10 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from test_edit_merge import MOVE, gesture, send
+from test_edit_merge import BASE, MOVE, gesture, send
+from test_edit_recovery import COMMITTED, RECOVER, proven
 from test_move_conflict import conflict, ordinary
-from test_story_documents import EDIT
+from test_story_documents import EDIT, submit
 from test_story_documents import studio as studio
 
 from app import catalog, timeline_edits
@@ -179,3 +180,105 @@ def test_timing_can_cross_only_proven_independent_changes(studio, damage):
             else:
                 db.execute("UPDATE story_versions SET body=? WHERE revision=1", (control.content,))
         ordinary(s, other.headers["etag"], later)
+
+
+@pytest.mark.parametrize("peer", ["owner", "editor"])
+@pytest.mark.parametrize("remote,local,first_kind,reset_kind", [
+    (MOVE, gesture("move", 0.25, 18), "move", "move-return"),
+    (LEFT, gesture("trimStart", 0.125, 0.5), "timing", "timing-return"),
+    (EDIT, gesture("trimEnd", 0.875, 0.5), "timing", "timing-return"),
+    (LEFT, MOVE, "timing", "timing-return"),
+    (EDIT, LEFT, "edges", "timing-return"),
+    (MOVE, timing(), "timing", "timing-return"),
+    (timing(), LEFT, "timing", "timing-return"),
+])
+def test_returned_placement_requires_fresh_choice(studio, peer, remote, local, first_kind, reset_kind):
+    s = studio
+    base = s.create()["If-Match"]
+    first = send(s, base, remote, peer)
+    assert conflict(s, base, local, kind=first_kind).content == first.content
+    undo = gesture(remote["kind"], remote["after"], remote["before"], baseRevision=2)
+    reverted = send(s, first.headers["etag"], undo, peer)
+    assert reverted.json() == s.doc
+    latest = conflict(s, base, local, kind=reset_kind)
+    assert latest.content == reverted.content
+    retry = submit(s, {BASE: base, RECOVER: "1"}, local)
+    assert retry.status_code == 412 and retry.headers["X-Story-Conflict"] == reset_kind
+    assert retry.headers["etag"] == latest.headers["etag"] and COMMITTED not in retry.headers
+    ordinary(s, base, local, header="If-Match")
+    ordinary(s, base, local, actor="viewer", status=403)
+    if local["kind"] != "timing":
+        ordinary(s, base, dict(local, before=0.2))
+    choice = gesture(local["kind"], local["before"], local["after"], baseRevision=3)
+    saved = send(s, latest.headers["etag"], choice)
+    after = send(s, base, gesture("move", 3, 5, clipId="clip-2"))
+    assert after.headers["X-Story-Edit-Revision"] == "5"
+    proven(s, latest.headers["etag"], choice, saved, after)
+
+
+@pytest.mark.parametrize("damage", ["missing", "link", "intent", "parent", "body"])
+@pytest.mark.parametrize("remote,local", [(MOVE, gesture("move", 0.25, 18)), (LEFT, EDIT)])
+def test_returned_placement_requires_two_proved_legs(studio, remote, local, damage):
+    s = studio
+    base = s.create()["If-Match"]
+    first = send(s, base, remote, "owner")
+    undo = gesture(remote["kind"], remote["after"], remote["before"], baseRevision=2)
+    send(s, first.headers["etag"], undo, "owner")
+    with catalog.connect(s.path) as db:
+        if damage == "missing":
+            db.execute("DELETE FROM timeline_edits WHERE revision=2")
+        elif damage == "link":
+            db.execute("DELETE FROM version_audio WHERE revision=1")
+        elif damage == "intent":
+            db.execute("UPDATE timeline_edits SET edit_id='missing' WHERE revision=3")
+        elif damage == "parent":
+            db.execute("UPDATE timeline_edits SET parent_etag=? WHERE revision=3", (base,))
+        elif damage == "body":
+            db.execute("UPDATE story_versions SET body=x'00' WHERE revision=2")
+    ordinary(s, base, local, **{RECOVER: "1"})
+
+
+def test_returned_placement_after_an_independent_right_trim(studio):
+    s = studio
+    base = s.create()["If-Match"]
+    first = send(s, base, MOVE, "owner")
+    second = send(s, first.headers["etag"], dict(EDIT, baseRevision=2), "owner")
+    latest = send(s, second.headers["etag"], gesture("move", 14, 0.25, baseRevision=3), "owner")
+    assert conflict(s, base, gesture("move", 0.25, 18), kind="move-return").content == latest.content
+    # A mixed timing decision would replace both changes, so needs exact placement.
+    assert conflict(s, base, timing(), kind="timing").content == latest.content
+
+
+def test_returned_placement_is_relative_to_replacement(studio):
+    s = studio
+    base = s.create()["If-Match"]
+    first = send(s, base, MOVE, "owner")
+    parent = first.headers["etag"]
+    replacement = gesture("move", 14, 18, baseRevision=2)
+    cut = timing(dict(BEFORE, start=14), AFTER, 2)
+    second = send(s, parent, gesture("move", 14, 0.25, baseRevision=2), "owner")
+    conflict(s, parent, replacement)
+    conflict(s, parent, cut, kind="timing")
+    send(s, second.headers["etag"], gesture("move", 0.25, 14, baseRevision=3), "owner")
+    conflict(s, parent, replacement, kind="move-return")
+    conflict(s, parent, cut, kind="timing-return")
+    conflict(s, base, gesture("move", 0.25, 18))
+
+
+@pytest.mark.parametrize("sequence", ["between", "after", "atomic"])
+def test_move_compares_only_position_when_cut_returns_to_original_bounds(studio, sequence):
+    s = studio
+    base = s.create()["If-Match"]
+    if sequence == "atomic":
+        saved = send(s, base, timing(after=dict(BEFORE, start=0.5)), "owner")
+    else:
+        left = send(s, base, LEFT, "owner")
+        if sequence == "between":
+            moved = send(s, left.headers["etag"], gesture("move", 0.375, 0.625, baseRevision=2), "owner")
+            saved = send(s, moved.headers["etag"], gesture("trimStart", 0.25, 0.125, baseRevision=3), "owner")
+        else:
+            restored = send(s, left.headers["etag"], gesture("trimStart", 0.25, 0.125, baseRevision=2), "owner")
+            saved = send(s, restored.headers["etag"], gesture("move", 0.25, 0.5, baseRevision=3), "owner")
+    assert timeline_edits.placement(saved.json()["project"]["clips"][0]) == dict(BEFORE, start=0.5)
+    assert conflict(s, base, MOVE).content == saved.content
+    assert conflict(s, base, LEFT, kind="timing").content == saved.content

@@ -79,28 +79,52 @@ function eligible(row: LibraryProject, stopped?: string) {
   return row.state !== 'trash' && row.id !== stopped && (row.role === 'owner' || (row.role === 'editor' && row.canDownload === true));
 }
 
-function PositionComparison({ choice, busy, select }: {
+function OfflineComparison({ choice, busy, select }: {
   choice: OfflineChoice; busy: boolean; select: (click: Selection) => void;
 }) {
   const id = 'move-' + choice.projectId;
+  if ('kind' in choice) {
+    return (
+      <fieldset className="projects-comparison" disabled={busy}>
+        <legend>Timeline conflict · {choice.label}</legend>
+        <div className="projects-positions">
+          {(['mine', 'saved'] as const).map(use => {
+            const { start, offset, duration } = choice[use];
+            return <div key={use}>
+              <div id={id + '-' + use}>Start {start} s · Offset {offset} s · Duration {duration} s</div>
+              <button aria-describedby={id + '-' + use} onClick={() => select({ ...choice, use })}>
+                {use === 'mine' ? 'Use my timing' : 'Keep saved timing'}
+              </button>
+            </div>;
+          })}
+        </div>
+        <div className="small muted">{choice.rightOnly
+          ? 'Only the duration changes. Queued moves and other edits stay separate.'
+          : 'Choose the full timing for this clip. Other edits stay in the queue.'}</div>
+      </fieldset>
+    );
+  }
+  const setting = 'setting' in choice ? choice.setting : undefined;
+  const label = setting ? { gain: 'gain', fadeIn: 'fade in', fadeOut: 'fade out' }[setting] : 'position';
+  const unit = setting === 'gain' ? '' : ' s';
   return (
     <fieldset className="projects-comparison" disabled={busy}>
       <legend>Timeline conflict · {choice.label}</legend>
       <div className="projects-positions">
         <div>
-          <div id={id + '-mine'}>Your offline position <strong>{choice.mine} s</strong></div>
+          <div id={id + '-mine'}>Your offline {label} <strong>{choice.mine}{unit}</strong></div>
           <button aria-describedby={id + '-mine'} onClick={() => select({ ...choice, use: 'mine' })}>
-            Use my position
+            Use my {label}
           </button>
         </div>
         <div>
-          <div id={id + '-saved'}>Saved position <strong>{choice.saved} s</strong></div>
+          <div id={id + '-saved'}>Saved {label} <strong>{choice.saved}{unit}</strong></div>
           <button aria-describedby={id + '-saved'} onClick={() => select({ ...choice, use: 'saved' })}>
-            Keep saved position
+            Keep saved {label}
           </button>
         </div>
       </div>
-      <div className="small muted">Only this clip’s start changes. You can close Projects and choose later.</div>
+      <div className="small muted">Only this clip’s {setting ? label : 'start'} changes. You can close Projects and choose later.</div>
     </fieldset>
   );
 }
@@ -149,6 +173,8 @@ function Library({ account }: { account: Account }) {
   const navigate = useNavigate();
   const server = useProjectStore(s => s.server);
   const saving = useProjectStore(s => s.saving);
+  const deviceError = useProjectStore(s => s.deviceError);
+  const cleaningDevice = useProjectStore(s => s.cleaningDevice);
   const project = useProjectStore(s => s.project);
   const pending = useProjectStore(s => pendingTimeline(s, account.id));
   const [rows, setRows] = useState<ProjectList>();
@@ -244,7 +270,9 @@ function Library({ account }: { account: Account }) {
     }
     if (click && results.get(click.projectId)?.choice &&
         items.some(row => row.state !== 'trash' && row.id === click.projectId && (row.role === 'owner' || row.role === 'editor'))) {
-      setNotice('The project changed. Review both positions again.');
+      setNotice('setting' in click ? 'The project changed. Review both values again.' :
+        'kind' in click ? 'The project changed. Review both timings again.' :
+        'The project changed. Review both positions again.');
     }
     setReports(previous => {
       if (!click) return results;
@@ -517,10 +545,14 @@ function Library({ account }: { account: Account }) {
 
   function sync(row: LibraryProject) {
     if (server?.accountId !== account.id || server.id !== row.id) return 'On server';
+    if (deviceError) return 'Device save failed';
+    if (cleaningDevice) return 'Saving…';
     const dirty = server.clean !== project;
     const newer = row.revision !== null && row.revision > server.revision;
     if (newer) return dirty ? 'Unsaved edits · Newer version on server' : 'Newer version on server';
     if (dirty) return saving ? 'Saving…' : 'Unsaved edits';
+    if (server.journalIssue === 'unavailable') return 'Editing paused';
+    if (server.journalIssue) return 'Pending edits on device';
     if (reports?.get(row.id)?.state === 'unavailable') return 'Online edits · Synced to server';
     if (!canReplace(row)) return 'On server';
     return row.revision === null ? 'Sync unknown' : 'Synced to server';
@@ -685,7 +717,7 @@ function Library({ account }: { account: Account }) {
                         <SyncNotice result={report} onlineOnly={onlineOnly} />
                         {choice && (choice.accountId === account.id && choice.projectId === row.id &&
                           choice.revision === row.revision
-                          ? <PositionComparison choice={choice} busy={busy} select={selectPosition} />
+                          ? <OfflineComparison choice={choice} busy={busy} select={selectPosition} />
                           : <div className="warn" role="status">Refresh to compare the latest positions.</div>)}
                         {blocked && <span id="copy-blocked" className="small warn">
                           Save the timeline in Editor before copying.

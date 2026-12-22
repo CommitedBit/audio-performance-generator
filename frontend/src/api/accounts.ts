@@ -45,7 +45,13 @@ export async function accountRequest(
     headers.set('X-Story-Mix-Preview', options.mix.preview);
     headers.set('X-Story-Mix-SHA256', options.mix.sha256);
   }
-  if (options?.editBase) headers.set('X-Story-Base', options.editBase);
+  if (options?.editBase) {
+    headers.set('X-Story-Base', options.editBase);
+    // Cached clients cannot verify a renamed story after the gateway accepts an edit.
+    if (method === 'POST' && options.projectId && path === `projects/${options.projectId}/edits`) {
+      headers.set('X-Story-Title-Merge', '1');
+    }
+  }
   if (options?.recoverEdit) headers.set('X-Story-Recover', '1');
   if (options?.since) headers.set('X-Story-Since', options.since);
   if (options?.watchRole) headers.set('X-Story-Watch', options.watchRole);
@@ -60,6 +66,9 @@ export async function accountRequest(
   const response = await fetch('/api/v1/' + path, {
     method, body, signal: AbortSignal.any(signals),
     headers,
+    // WebKit can reject both a final heartbeat and the pagehide leave
+    // during navigation. Reserve keepalive for these small presence updates.
+    keepalive: method === 'POST' && !!options?.projectId && path === `projects/${options.projectId}/activity`,
     credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
   });
   if (path !== 'session') {

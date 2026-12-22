@@ -23,8 +23,8 @@ def gesture(kind="gain", before=0.375, after=0.4, **fields):
     return dict(EDIT, editId=str(uuid4()), kind=kind, before=before, after=after, **fields)
 
 
-def send(s, tag, edit, actor="editor", status=200):
-    result = submit(s, {BASE: tag}, edit, actor)
+def send(s, tag, edit, actor="editor", status=200, **headers):
+    result = submit(s, {BASE: tag}, edit, actor, **headers)
     assert result.status_code == status
     if status == 200:
         assert result.headers[BASE] == tag
@@ -106,13 +106,21 @@ def test_inventing_a_new_before_cannot_bypass_a_conflict(studio, other):
     assert s.send("owner").content == saved.content
 
 
+def check_returned_move(s, parent):
+    before = s.path.read_bytes()
+    reply = submit(s, {BASE: parent}, gesture("move", 0.25, 18))
+    assert reply.status_code == 412 and reply.headers.get("X-Story-Conflict") == "move-return"
+    assert reply.headers[BASE] == parent and "X-Story-Edit-Revision" not in reply.headers
+    assert reply.content == s.send("editor").content and s.path.read_bytes() == before
+
+
 def test_receipts_detect_aba_and_whole_document_gaps(studio):
     s = studio
     tag = s.create()["If-Match"]
     a = send(s, tag, MOVE, "owner")
     b = send(s, a.headers["etag"], gesture("move", 14, 0.25, baseRevision=2), "owner")
     assert b.json() == s.doc
-    send(s, tag, gesture("move", 0.25, 18), status=412)
+    check_returned_move(s, tag)
     whole = s.send("owner", "PUT", URL, b.json(), {"If-Match": b.headers["etag"]})
     assert whole.status_code == 200
     send(s, b.headers["etag"], dict(EDIT, baseRevision=3), status=412)
@@ -157,13 +165,13 @@ def test_queued_move_starts_after_own_moves_but_before_remote_moves(studio):
     send(s, parent, gesture("move", 0.25, 18), status=412)
 
 
-def test_queued_move_rejects_an_intervening_round_trip(studio):
+def test_queued_move_compares_an_intervening_round_trip(studio):
     s = studio
     tag = s.create()["If-Match"]
     other = send(s, tag, MOVE, "owner")
     send(s, other.headers["etag"], gesture("move", 14, 0.25, baseRevision=2), "owner")
     parent = send(s, tag, gesture()).headers["etag"]
-    send(s, parent, gesture("move", 0.25, 18), status=412)
+    check_returned_move(s, parent)
 
 
 def test_queued_after_acknowledgment_requires_own_receipt_and_compatible_prefix(studio):
