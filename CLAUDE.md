@@ -194,9 +194,22 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   and the complete returned timeline before retiring one change. A replay
   can return a newer current timeline with an older receipt. Stop on
   divergence. Never retry a failed edit as a whole-document PUT.
-- Only an explicit merge retry sends `X-Story-Recover: 1`. Accept an
-  older receipt only with a matching `X-Story-Committed-ETag` and a
-  verified history through the latest document. Never expose old bodies.
+- A reload can leave a durable online queue. Hold its Web Lock until
+  accepted writes and deletions finish, including on account changes.
+  Recheck edit rights and the current version on reopen. Reject a
+  recovery response older than that read, or different at the same
+  revision. A pending queue never grants offline access.
+- Only clients sending `X-Story-Title-Merge: 1` with `X-Story-Base`
+  on edit requests can verify a renamed story. Require a matching
+  `X-Story-Title-ETag` when the name changes. Keep older clients from
+  crossing a rename they would reject after commit.
+- Preserve the minimum confirmed timeline revision through offline
+  queue retirement, repair and refresh. A current grant renews access
+  only after the verified package includes that revision.
+- Send `X-Story-Recover: 1` on explicit merge retries, the recovered
+  queue head and offline replay. Accept an older receipt only with a
+  matching `X-Story-Committed-ETag` and a verified history through the
+  latest document. Never expose old bodies.
   Recheck the first unsent edit from the confirmed commit, since a
   different tab on the same account can have changed a value twice.
   If a one-step commit is proven and the queue conflicts, resume from

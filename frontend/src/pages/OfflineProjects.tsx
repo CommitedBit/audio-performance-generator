@@ -143,7 +143,9 @@ export default function OfflineProjects({ retry, local }: { retry: () => void; l
       const restored = await readWork(base, signal);
       if (!current()) return;
       if (restored.decisions?.length) {
-        throw new OfflineWorkError('Reconnect and open Projects to finish syncing your position choice.');
+        const pending = restored.decisions.some(d => 'setting' in d) ? 'clip settings' :
+          restored.decisions.some(d => 'kind' in d) ? 'trims' : 'position choice';
+        throw new OfflineWorkError(`Reconnect and open Projects to finish syncing your ${pending}.`);
       }
       const editable = access === 'held';
       const session = offlineSession(base, restored, signal, current, setProgress, editable ? lock : undefined);

@@ -10,6 +10,10 @@ import { onAccessPaused, resetAccountScope } from '../api/accountScope';
 import App from '../App';
 import store from '../store/useProjectStore';
 
+// Synchronous protocol assertions below isolate transport and rendering.
+// The real asynchronous storage boundary is exercised in onlineJournal.test.
+vi.mock('../api/onlineJournal', () => ({ resumeEdits: async () => undefined }));
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const actor = { id: 'ada', name: 'Ada', kind: 'full', admin: false };
 const project = { ...store.getInitialState().project, id: 'river', name: 'River',
@@ -80,6 +84,48 @@ function suspend() {
   request.mockReturnValueOnce(new Promise(resolve => { resume = resolve; }));
   return resume;
 }
+
+it.each(['additional', 'unavailable', 'unmatched'] as const)('explains %s recovery without claiming sync', async issue => {
+  select('editor');
+  store.setState({ server: { ...store.getState().server!, journalIssue: issue } });
+  await act(async () => root.render(<App />));
+  expect(host.textContent).not.toContain('Synced to server');
+  expect(host.textContent).toContain({
+    additional: 'another tab', unavailable: 'browser storage', unmatched: 'different version',
+  }[issue]);
+});
+
+it('reports device cleanup separately and retries without resending a confirmed save', async () => {
+  select('editor');
+  store.setState({ cleaningDevice: true });
+  await act(async () => root.render(<App />));
+  expect(host.textContent).toContain('Saving…');
+  expect(button('Close project').disabled).toBe(true);
+  const retry = vi.fn();
+  act(() => store.setState({ cleaningDevice: false, deviceError: { retry } }));
+  expect(host.textContent).toContain('Device save failed');
+  expect(host.textContent).toContain('Old edits could return');
+  expect(host.textContent).not.toContain('Synced to server');
+  act(() => button('Retry device save').click());
+  expect(retry).toHaveBeenCalledTimes(1);
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('keeps the stopped editor and explains a failed discard before closing', async () => {
+  select('editor');
+  const discard = vi.fn().mockRejectedValueOnce(new Error('Could not discard.')).mockResolvedValueOnce(undefined);
+  const journal = { write: vi.fn(), close: vi.fn(), discard, flush: vi.fn(), recovered: undefined };
+  store.getState().moveClip('c', 2);
+  store.setState({ server: { ...store.getState().server!, journal, liveStopped: 'denied' } });
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  await act(async () => root.render(<App />));
+  await act(async () => button('Close project').click());
+  expect(host.textContent).toContain('Could not discard');
+  expect(store.getState().server?.liveStopped).toBe('denied');
+  await act(async () => button('Close project').click());
+  expect(discard).toHaveBeenCalledTimes(2);
+  expect(store.getState().server).toBeUndefined();
+});
 
 it('places Projects in the account navigation and leaves Viewer playback read-only', async () => {
   select('viewer');
@@ -362,7 +408,7 @@ it('ignores a stale retry after a deliberate discard and skips other accounts an
   expect(button('Retry save')).toBeUndefined();
   act(() => store.setState({ project: { ...project } }));
   expect(store.getState().saving).toBeFalsy();
-  act(() => {
+  await act(async () => {
     store.setState(s => ({ server: { ...s.server!, accountId: 'other', role: 'owner' } }));
     expect(store.getState().saving).toBeFalsy();
     select('editor');
@@ -544,8 +590,10 @@ async function follow(role: 'editor' | 'viewer' = 'editor') {
   request.mockResolvedValueOnce(liveStory(1, 0, role));
   const resume = suspend();
   const item = { id: project.id, title: project.name, role, revision: 1, updatedAt: 17 };
-  expect(await openProject(item, new AbortController().signal)).toBe(true);
-  await act(async () => root.render(<App />));
+  await act(async () => {
+    expect(await openProject(item, new AbortController().signal)).toBe(true);
+    root.render(<App />);
+  });
   return resume;
 }
 
@@ -584,7 +632,7 @@ it('applies committed live changes without echoing them or resetting a private d
   expect(request).toHaveBeenCalledTimes(4);
   expect(store.getState().pendingEdits).toEqual([]);
   vi.stubGlobal('confirm', () => true);
-  act(() => button('Close project').click());
+  await act(async () => button('Close project').click());
   expect(active.aborted).toBe(true);
 });
 
@@ -721,7 +769,7 @@ it('ignores a response parsed after leaving the same story and opening it again'
   let finish!: (body: unknown) => void;
   vi.spyOn(remote, 'json').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
   await act(async () => receive(remote));
-  act(() => button('Close project').click());
+  await act(async () => button('Close project').click());
   expect(read.aborted).toBe(true);
   await follow('viewer');
   const fresh = store.getState().server;
@@ -1057,6 +1105,38 @@ async function positionReply(start: number, revision: number, type: 'conflict' |
   }
   return Response.json(doc, { status: type === 'conflict' ? 412 : 200, headers });
 }
+
+it.each([
+  ['gain', 'gain', ''], ['fadeIn', 'fade in', ' s'], ['fadeOut', 'fade out', ' s'],
+] as const)('labels both competing %s values and resumes live updates after keeping the saved value',
+  async (setting, label, unit) => {
+    await openForMerge();
+    const reject = suspend();
+    act(() => store.getState().updateClip('c', { [setting]: .50000001 }));
+    const doc = await liveStory(1).json();
+    doc.project.clips[0][setting] = .5;
+    const headers = { ETag: tag(2), 'X-Story-Role': 'editor' };
+    await act(async () => reject(Response.json(doc, { status: 412, headers: {
+      ...headers, 'X-Story-Edit-Id': store.getState().pendingEdits[0].editId,
+      'X-Story-Base': tag(1), 'X-Story-Conflict': 'setting',
+    } })));
+    const panel = host.querySelector('[role="group"][aria-label="Choose ' + label + '"]');
+    expect(panel?.textContent).toContain('Wave');
+    expect(panel?.textContent).toContain(label);
+    expect(button('Use mine · 0.50000001' + unit)).toBeTruthy();
+    expect(button('Retry save')).toBeUndefined();
+    expect(host.querySelector('[aria-label="Clip settings"]')).toBeNull();
+    const read = suspend();
+    const keep = button('Keep saved · 0.5' + unit);
+    act(() => { keep.click(); keep.click(); });
+    expect(keep.disabled).toBe(true);
+    expect(request.mock.calls[3][1]?.method).toBe('GET');
+    suspend();
+    await act(async () => read(Response.json(doc, { headers })));
+    expect(host.textContent).toContain('Synced to server');
+    expect(request).toHaveBeenCalledTimes(5);
+    checkCursor(4, 2);
+  });
 
 async function conflictPanel() {
   await openForMerge();

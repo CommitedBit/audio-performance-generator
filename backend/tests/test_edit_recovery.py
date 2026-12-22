@@ -15,8 +15,8 @@ RECOVER = "X-Story-Recover"
 COMMITTED = "X-Story-Committed-ETag"
 
 
-def recover(s, base, edit, status=200):
-    reply = submit(s, {BASE: base, RECOVER: "1"}, edit)
+def recover(s, base, edit, status=200, **headers):
+    reply = submit(s, {BASE: base, RECOVER: "1"}, edit, **headers)
     assert reply.status_code == status
     if status != 200:
         assert COMMITTED not in reply.headers and "etag" not in reply.headers and "Intro" not in reply.text
@@ -158,15 +158,21 @@ def test_own_merged_receipt_does_not_acknowledge_skipped_same_login_edits(studio
     s = studio
     tag, first, sixth = crossed_queue(s)
     trim = gesture("trimEnd", 0.875, 0.5)
-    before = s.path.read_bytes()
-    recover(s, sixth, trim, 412)
-    assert s.path.read_bytes() == before
+
+    def compare(parent):
+        before = s.path.read_bytes()
+        reply = submit(s, {BASE: parent, RECOVER: "1"}, trim)
+        assert reply.status_code == 412 and reply.headers.get("X-Story-Conflict") == "timing-return"
+        assert reply.headers[BASE] == parent and COMMITTED not in reply.headers
+        assert "X-Story-Edit-Revision" not in reply.headers and s.path.read_bytes() == before
+
+    compare(sixth)
 
     # The original tab can still depend on its own move and its own fade.
     follow = gesture("move", 14, 18)
     seventh = send(s, sixth, follow)
     eighth = send(s, seventh.headers["etag"], gesture("fadeIn", 0.5, 0.2))
-    recover(s, eighth.headers["etag"], trim, 412)
+    compare(eighth.headers["etag"])
     proven(s, sixth, follow, seventh, eighth)
     proven(s, tag, MOVE, first, eighth)
 

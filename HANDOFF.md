@@ -243,8 +243,9 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     idle and renews the request after eight seconds. Multiple saves can
     arrive as one current snapshot. The client defers updates during
     active gestures and unconfirmed writes. A role change or incompatible
-    history stops the editor and requires reopening. Competing changes
-    still need a choice of versions and offline recovery remains open.
+    history stops the editor and requires reopening. Rehearse interrupted
+    saves in the original browser profile. A rejected device checkpoint
+    still requires keeping the tab open.
   - Activity and drag previews are advisory. Owners and Editors on one
     gateway exchange account names and temporary geometry for their exact
     saved revision. The browser samples movement every 160 ms and checks
@@ -373,8 +374,9 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     Projects and check both positions against the latest revision.
     Repeat with each choice. Check unrelated queued edits, a second
     live change and a private draft. Interrupt the reply, then Refresh
-    and verify the chosen move commits at most once. Other conflicts
-    still need a resolution workflow.
+    and verify the chosen move commits at most once. Repeat with
+    trims, gain and fades. A missing base or unverifiable history
+    must leave pending changes intact.
   - On a disposable profile, remove one recording from an older
     download with pending edits. Change a different clip online.
     Upgrade and open Projects. Check that only the lost recording is
@@ -417,8 +419,11 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     compares the saved start with their latest local one. The comparison
     and private drafts stay separate. The editor rechecks the version on
     either choice. Only choosing the local start adds a move. Verify both
-    choices, a third move and a lost reply. The comparison lives in the
-    current tab. Offline resumption remains open.
+    choices, a third move and a lost reply. Reopen an interrupted queue,
+    confirm both users see the same timing and check that a lost reply
+    cannot duplicate an edit. Repeat with a rename, an independent end
+    trim and a changed gain. On a shared account, verify that a delayed
+    checkpoint finishes before a later visit reuses its queue.
   - Opposing trims combine when the source interval still fits. Check
     the left offset, timeline start and duration together in both orders.
     Crossing handles, two cuts on one edge and a move against a left trim
