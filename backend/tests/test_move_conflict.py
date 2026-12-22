@@ -119,6 +119,8 @@ def test_a_move_alone_is_insufficient_for_a_decision(studio, later):
         return
     elif later == "back":
         send(s, latest, gesture("move", 14, 0.25, baseRevision=2), "owner")
+        conflict(s, tag, gesture("move", 0.25, 18), kind="move-return")
+        return
     elif later == "overwrite":
         assert s.send("owner", "PUT", URL, first.json(), {"If-Match": latest}).status_code == 200
     else:
@@ -135,3 +137,30 @@ def test_a_move_alone_is_insufficient_for_a_decision(studio, later):
             if later == "history":
                 db.execute("UPDATE story_versions SET body=? WHERE revision=2", (b"{}",))
     ordinary(s, tag, gesture("move", 0.25, 18))
+
+
+@pytest.mark.parametrize("studio", [{"target": 16}, {}], indirect=True, ids=["catalog16", "current"])
+@pytest.mark.parametrize("damage", ["missing", "wrong"])
+@pytest.mark.parametrize("pending,marker", [
+    (gesture("move", 0.25, 18), "move"),
+    (gesture("trimStart", 0.125, 0.25), "timing"),
+    (EDIT, None),
+])
+def test_scalar_comparison_checks_every_recording_link(studio, damage, pending, marker):
+    s = studio
+    base = s.create()["If-Match"]
+    first = send(s, base, gesture(), "owner")
+    latest = send(s, first.headers["etag"], dict(MOVE, baseRevision=2), "owner")
+    if marker:
+        assert conflict(s, base, pending, kind=marker).content == latest.content
+    with catalog.connect(s.path) as db:
+        if damage == "missing":
+            db.execute("DELETE FROM version_audio WHERE revision=1")
+        else:
+            db.execute("UPDATE version_audio SET media_id=(SELECT id FROM media WHERE source_id=?) "
+                       "WHERE revision=2", (s.sources["editor"],))
+    ordinary(s, base, pending)
+    ordinary(s, base, pending, **{"X-Story-Recover": "1", "X-Story-Title-Merge": "1"})
+    # Fresh writes need no historical proof.
+    saved = send(s, latest.headers["etag"], dict(EDIT, baseRevision=3))
+    assert saved.headers["X-Story-Edit-Revision"] == "4"

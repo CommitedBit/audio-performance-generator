@@ -78,6 +78,8 @@ def _validate(item: dict, *, success: bool = False) -> None:
     state = item.get("status")
     if state == "success":
         fields.update(("file", "bytes", "sha256"))
+        if "snapshotAt" in item:
+            fields.add("snapshotAt")
         if (item.get("file") != f"story-{item['id']}.tar.age" or type(item.get("bytes")) is not int
                 or item["bytes"] <= 0 or not re.fullmatch("[a-f0-9]{64}", str(item.get("sha256")))):
             raise ValueError
@@ -89,6 +91,9 @@ def _validate(item: dict, *, success: bool = False) -> None:
             raise ValueError
     if (item.keys() != fields or type(item["startedAt"]) is not int
             or (item["finishedAt"] is not None if state == "running" else type(item["finishedAt"]) is not int)):
+        raise ValueError
+    if "snapshotAt" in item and (type(item["snapshotAt"]) is not int or
+                                 not 0 <= item["startedAt"] <= item["snapshotAt"] <= item["finishedAt"]):
         raise ValueError
 
 
@@ -109,14 +114,18 @@ def _load(path: Path) -> dict:
     return report
 
 
-def _pack(stage: Path, output: BinaryIO) -> None:
+def _pack(stage: Path, output: BinaryIO) -> int:
     # Read back the staged inventory before emitting any bytes. Never include
     # the surrounding directory, which can also hold operational credentials.
     manifest = stage / "manifest.json"
     if not stat.S_ISREG(manifest.lstat().st_mode):
         raise ValueError
     raw = manifest.read_bytes()
-    files = json.loads(raw)["files"]
+    metadata = json.loads(raw)
+    cutoff = metadata["snapshotAt"]
+    if type(cutoff) is not int or cutoff < 0:
+        raise ValueError("Invalid backup cutoff")
+    files = metadata["files"]
     expected = ["catalog.sqlite3"]
     for folder in (stage / "audio", stage / "voices"):
         if folder.is_symlink():
@@ -155,6 +164,7 @@ def _pack(stage: Path, output: BinaryIO) -> None:
             if stream.read() != raw or packed.next() is not None:
                 raise ValueError
     output.seek(0)
+    return cutoff
 
 
 def _digest(stream: BinaryIO) -> str:
@@ -241,7 +251,10 @@ def _create(snapshot, path: Path, status: Path, report: dict) -> None:
                 with tempfile.TemporaryDirectory(dir=path.parent, prefix=".story-stage-") as temp:
                     with snapshot() as (db, cutoff):
                         backup_snapshot.capture(db, data, Path(temp), cutoff=cutoff)
-                    _pack(Path(temp), packed)
+                    # Changes can commit while media is copying. The receipt
+                    # must describe the same cutoff as the encrypted manifest.
+                    if _pack(Path(temp), packed) != cutoff or not 0 <= attempt["startedAt"] <= cutoff:
+                        raise ValueError("Backup cutoff changed")
                 reason = "publish"
                 result = _publish(packed, folder, device, attempt["id"], recipient)
         finally:
@@ -250,10 +263,17 @@ def _create(snapshot, path: Path, status: Path, report: dict) -> None:
         # Library errors can include a recipient, a prompt or a private path.
         # Keep the failed step and the previous good result, never that text.
         attempt.update(status="failed", reason=reason)
+        finished = time.time_ns() // 1_000_000
     else:
-        attempt.update(status="success", **result)
-        report["lastSuccess"] = attempt
-    attempt["finishedAt"] = time.time_ns() // 1_000_000
+        # Never replace the last good receipt with an impossible interval
+        # after a backwards clock adjustment during publication.
+        finished = time.time_ns() // 1_000_000
+        if finished < cutoff:
+            attempt.update(status="failed", reason="publish")
+        else:
+            attempt.update(status="success", snapshotAt=cutoff, **result)
+            report["lastSuccess"] = attempt
+    attempt["finishedAt"] = finished
     _save(status, report)
 
 
@@ -289,7 +309,11 @@ def run(login: str, password: str, *, create: bool = False) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = argparse.ArgumentParser(
+        description=__doc__, allow_abbrev=False,
+        epilog="Times are UTC milliseconds since the Unix epoch. Use snapshotAt as the recovery cutoff. "
+               "Changes before finishedAt can still be missing. Older receipts show null for an unknown cutoff.",
+    )
     parser.add_argument("login")
     parser.add_argument("--create", action="store_true", help="Start one backup now")
     args = parser.parse_args(argv)
@@ -301,6 +325,10 @@ def main(argv: list[str] | None = None) -> int:
     except (EOFError, GetPassWarning, OSError, ValueError, sqlite3.Error, catalog.CatalogError):
         print("Backup unavailable. Check administrator access and configuration.", file=sys.stderr)
         return 1
+    # Reading a legacy receipt must not rewrite it or invent a cutoff.
+    for item in report.values():
+        if item and item["status"] == "success":
+            item.setdefault("snapshotAt", None)
     print(json.dumps(report, sort_keys=True))
     return int(args.create and report["lastAttempt"]["status"] != "success")
 

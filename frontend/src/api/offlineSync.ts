@@ -1,16 +1,22 @@
 import { accountSignal, inspectionSignal, lockDownloads } from './accountScope';
 import { accountRequest, currentSession } from './accounts';
 import { holdDownload } from './downloadLock';
-import { readPublished, refreshSyncedDownload, repairDownload } from './downloads';
+import { readPublished, refreshSyncedDownload, repairDownload, sameMarker } from './downloads';
 import { requestDrafts } from './drafts';
-import { editCheck, offlineCheck, timeline, version, type LibraryProject } from './library';
+import { documentFor, editCheck, offlineCheck, timeline, version, type LibraryProject } from './library';
 import { OfflineConflict, syncEdits } from './offlineEdits';
-import { acknowledgeWork, decideMove, hasWork, readRecovery, readWork, type MoveDecision, type WorkBase } from './offlineWork';
+import {
+  acknowledgeWork, hasWork, readRecovery, readWork, recordDecision,
+  type Decision, type MoveDecision, type SettingDecision, type TimingDecision, type WorkBase,
+} from './offlineWork';
+import { sameTiming } from '../store/timelineEdits';
 import { newId } from '../lib/id';
 import { recoveryPackage, verifyPackage, verifyRecovery, type RecoveryPackage, type SealedPackage } from './packageIntegrity';
-import { packageState } from './packageStore';
+import { packageState, type Attempt } from './packageStore';
 
-export type OfflineChoice = Omit<MoveDecision, 'use' | 'requestId'> & {
+type Comparison = Omit<MoveDecision, 'use' | 'requestId'> | Omit<TimingDecision, 'use' | 'requestId'> |
+  Omit<SettingDecision, 'use' | 'requestId'>;
+export type OfflineChoice = Comparison & {
   label: string; accountId: string; projectId: string; generation: string;
 };
 export type Selection = OfflineChoice & { use: MoveDecision['use'] };
@@ -43,10 +49,21 @@ async function checkAccess(item: LibraryProject, accountId: string, signal: Abor
 }
 
 function matches(click: Selection, choice: OfflineChoice) {
+  if (click.savedTitle !== choice.savedTitle) return false;
+  const previous = 'covered' in click ? click.covered : undefined;
+  const current = 'covered' in choice ? choice.covered : undefined;
+  if (previous?.length !== current?.length || current?.some((id, i) => id !== previous?.[i])) return false;
+  if (('setting' in click ? click.setting : null) !== ('setting' in choice ? choice.setting : null)) return false;
+  if (('savedDuration' in click ? click.savedDuration : null) !==
+      ('savedDuration' in choice ? choice.savedDuration : null)) return false;
+  const values = 'kind' in choice
+    ? 'kind' in click && click.rightOnly === choice.rightOnly && sameTiming(click.mine, choice.mine) &&
+      sameTiming(click.saved, choice.saved) &&
+      (choice.initial === null ? click.initial === null : click.initial && sameTiming(click.initial, choice.initial))
+    : click.mine === choice.mine && click.saved === choice.saved;
   return click.accountId === choice.accountId && click.projectId === choice.projectId &&
     click.generation === choice.generation && click.editId === choice.editId && click.clipId === choice.clipId &&
-    click.label === choice.label && click.revision === choice.revision && click.etag === choice.etag &&
-    click.mine === choice.mine && click.saved === choice.saved;
+    click.label === choice.label && click.revision === choice.revision && click.etag === choice.etag && values;
 }
 
 // A missing seal on an unfamiliar row is not an empty package slot.
@@ -94,6 +111,21 @@ async function syncOne(
 ) {
   const { id } = item;
   const { current, attempt } = await packageState(accountId, id, signal);
+  // A rolled-back server must not see private drafts or edit requests.
+  // The live story check also has to reach this account-bound listing.
+  if (attempt !== undefined) {
+    check(typeof attempt?.token === 'string' && /^sync\/[^/]+$/.test(attempt.token));
+    const { minimumRevision, nextGeneration } = attempt;
+    if ('minimumRevision' in attempt) {
+      check(minimumRevision !== undefined && Number.isSafeInteger(minimumRevision) && minimumRevision >= 0 &&
+        item.revision !== null && item.revision >= minimumRevision);
+    }
+    if ('nextGeneration' in attempt) {
+      check(minimumRevision !== undefined && typeof nextGeneration === 'string' &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(nextGeneration));
+    }
+  }
+  let marker = attempt;
   const { saved, media, repaired } = await recover(item, accountId, current, signal, result);
   let recordings = media;
   check(saved.role === item.role && item.revision !== null && saved.revision <= item.revision);
@@ -104,18 +136,15 @@ async function syncOne(
     ref: { id, title: project.name, role: saved.role, revision: saved.revision, integrity: saved.integrity },
   };
   const { work, generation, decisions } = await readWork(base, signal);
-  check(generation && (!attempt || attempt.token === 'sync/' + generation));
+  check(generation && (!attempt || attempt.token === 'sync/' + generation || attempt.nextGeneration === generation));
   if (repaired && media) {
-    // Preserve the work generation and request IDs across lost replies.
-    // A matching retirement marker may be released while the work exists.
     await packageState(accountId, id, signal, state => {
-      check(samePackage(state.current, current) &&
-        (attempt ? state.attempt?.token === attempt.token : state.attempt === undefined));
-      return { publish: media };
+      check(samePackage(state.current, current) && sameMarker(state.attempt, marker));
+      return { repair: media };
     });
     const disk = await packageState(accountId, id, signal);
-    check(!disk.attempt && disk.current?.integrity === saved.integrity);
-    const confirmed = await readPublished(disk.current, accountId, id, signal, 'repair');
+    check(sameMarker(disk.attempt, marker) && disk.current?.integrity === saved.integrity);
+    const confirmed = await readPublished(disk.current, accountId, id, signal, 'repair', marker);
     check(confirmed);
     recordings = confirmed;
     check(offlineCheck(item, accountId));
@@ -128,6 +157,14 @@ async function syncOne(
     // must still be reachable before retiring any work after a restart.
     check(checked.revision > decision.revision ||
       (checked.revision === decision.revision && checked.etag === decision.etag));
+    if (decision.revision === checked.revision) check((decision.savedTitle ?? project.name) === checked.project.name);
+    if (('kind' in decision || 'setting' in decision) && checked.revision === decision.revision) {
+      const clip = checked.project.clips.find(c => c.id === decision.clipId);
+      check(clip && ('setting' in decision ? clip[decision.setting] === decision.saved : sameTiming(clip, decision.saved)));
+    } else if ('savedDuration' in decision && checked.revision === decision.revision) {
+      const clip = checked.project.clips.find(c => c.id === decision.clipId);
+      check(clip && clip.start === decision.saved && clip.duration === decision.savedDuration);
+    }
   }
 
   let wroteDraft = false;
@@ -147,36 +184,67 @@ async function syncOne(
   let latest: number;
   for (;;) {
     try {
-      latest = choices ? await syncEdits(base, work.edits, signal, choices) : await syncEdits(base, work.edits, signal);
+      latest = await syncEdits(base, work.edits, signal, choices, checked);
       break;
     } catch (error) {
       signal.throwIfAborted();
-      if (!(error instanceof OfflineConflict) || !error.move) throw error;
-      const move = error.move;
-      check(move.revision >= checked.revision);
-      if (move.revision === checked.revision) {
-        check(move.etag === checked.etag && checked.project.clips.find(c => c.id === move.clipId)?.start === move.saved);
+      if (!(error instanceof OfflineConflict)) throw error;
+      let decision: Decision;
+      if (error.edges) {
+        decision = error.edges.decision;
+        check(decision.revision > checked.revision ||
+          (decision.revision === checked.revision && decision.etag === checked.etag &&
+           JSON.stringify(documentFor(error.edges.snapshot)) === JSON.stringify(documentFor(checked.project))));
+      } else {
+        const detailed = error.setting ?? error.timing;
+        const dispute = detailed?.comparison ?? error.move;
+        if (!dispute) throw error;
+        check(dispute.revision >= checked.revision);
+        if (dispute.revision === checked.revision) {
+          check(dispute.etag === checked.etag);
+          if (detailed) check(JSON.stringify(documentFor(detailed.snapshot)) === JSON.stringify(documentFor(checked.project)));
+          else {
+            const clip = checked.project.clips.find(c => c.id === dispute.clipId);
+            check(clip && clip.start === dispute.saved &&
+              (error.move?.savedDuration === undefined || clip.duration === error.move.savedDuration));
+          }
+        }
+        const comparison = { ...dispute, accountId, projectId: id, generation: active };
+        if (!click || !matches(click, comparison)) {
+          result.state = 'conflict';
+          result.choice = comparison;
+          return;
+        }
+        const { editId, clipId, revision, etag } = dispute;
+        const fields = { editId, clipId, revision, etag, use: click.use, requestId: newId(),
+          ...(dispute.savedTitle && { savedTitle: dispute.savedTitle }) };
+        const covered = detailed?.comparison.covered ? { covered: detailed.comparison.covered } : {};
+        if ('kind' in dispute) {
+          decision = { ...fields, kind: 'timing', initial: dispute.initial, mine: dispute.mine, saved: dispute.saved,
+            ...(dispute.rightOnly && { rightOnly: true }), ...covered };
+        } else if (error.setting) {
+          decision = { ...fields, setting: error.setting.comparison.setting, mine: dispute.mine, saved: dispute.saved, ...covered };
+        } else {
+          const savedDuration = error.move?.savedDuration;
+          decision = { ...fields, mine: dispute.mine, saved: dispute.saved,
+            ...(savedDuration !== undefined && { savedDuration }) };
+        }
       }
-      const comparison = { ...move, accountId, projectId: id, generation: active };
-      if (!click || !matches(click, comparison)) {
-        result.state = 'conflict';
-        result.choice = comparison;
-        return;
-      }
-      const { editId, clipId, mine, saved, revision, etag } = move;
-      const decision = { editId, clipId, mine, saved, revision, etag, use: click.use, requestId: newId() };
-      if (attempt && !repaired) {
-        // Equal positions can diverge again after interrupted retirement.
-        // Clear our old marker while the original work still exists, or it
-        // would permanently block the new generation on the next visit.
+      if (marker) {
+        // These stores commit separately. Keep the confirmed revision
+        // bound to either side of this exact generation change on restart.
+        const next: Attempt | undefined = marker.minimumRevision === undefined ? undefined :
+          { token: 'sync/' + active, minimumRevision: marker.minimumRevision, nextGeneration: newId() };
         await packageState(accountId, id, signal, state => {
-          check(samePackage(state.current, current) && state.attempt?.token === 'sync/' + active);
-          return { release: true };
+          check(samePackage(state.current, media ?? current) && sameMarker(state.attempt, marker));
+          return next ? { attempt: next } : { release: true };
         });
+        marker = next;
       }
       // The choice and its request ID must survive even a lost first reply.
-      active = await decideMove(base, active, decision, signal);
-      choices = [...(choices ?? []).filter(d => d.editId !== editId), decision];
+      active = marker ? await recordDecision(base, active, decision, signal, marker.nextGeneration)
+        : await recordDecision(base, active, decision, signal);
+      choices = [...(choices ?? []).filter(d => d.editId !== decision.editId), decision];
       click = undefined;
       signal.throwIfAborted();
     }
@@ -184,14 +252,16 @@ async function syncOne(
   signal.throwIfAborted();
   result.timeline = work.edits.length > 0;
   const token = 'sync/' + active;
+  // The grant may return long after retirement. A fresh manifest must
+  // still include the last confirmed edit, even after a browser restart.
+  const minimumRevision = Math.max(checked.revision, latest);
 
   // A crash between separate stores must never expose an old package
   // without its edits. The same generation can resume past this marker
   // by replaying its original, idempotent requests.
   await packageState(accountId, id, signal, state => {
-    check(samePackage(state.current, media ?? current) &&
-      (!state.attempt || state.attempt.token === token));
-    return { attempt: { token } };
+    check(samePackage(state.current, media ?? current) && sameMarker(state.attempt, marker));
+    return { attempt: { token, minimumRevision } };
   });
   await acknowledgeWork(base, active, signal);
   // Losing the offline grant leaves the Editor free to finish online.
@@ -201,7 +271,7 @@ async function syncOne(
     return;
   }
   result.state = 'refresh';
-  await refreshSyncedDownload(item, recordings, Math.max(checked.revision, latest), token, signal);
+  await refreshSyncedDownload(item, recordings, minimumRevision, token, signal);
   result.state = 'synced';
 }
 

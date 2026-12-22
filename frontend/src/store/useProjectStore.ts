@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { newId } from '../lib/id';
 import type { Take } from '../api/privateTakes';
+import type { OnlineJournal } from '../api/onlineJournal';
 import type { Project, Clip, TrackType } from '../types/timeline';
 import { applyEdit, describeEdits, type ClipTiming, type TimelineEdit } from './timelineEdits';
 
@@ -20,12 +21,13 @@ export type PositionChoice = {
   revision: number;
   checking?: boolean;
   error?: string;
-} & ({ timing?: false; saved: number; mine: number } |
+} & ({ timing?: false; setting?: 'gain' | 'fadeIn' | 'fadeOut'; saved: number; mine: number } |
      { timing: true; saved: ClipTiming; mine: ClipTiming });
 
 export function timelineLocked(server: ProjectState['server']) {
   const phase = server?.placement?.phase;
-  return server?.role === 'viewer' || !!server?.liveStopped || !!server?.restoring ||
+  return server?.role === 'viewer' || server?.journalIssue === 'unavailable' ||
+    !!server?.liveStopped || !!server?.restoring ||
     phase === 'pending' || phase === 'retry' ||
     phase === 'changed' || phase === 'denied' || !!server?.position;
 }
@@ -43,6 +45,8 @@ export interface ProjectState {
     etag: string;
     clean: Project;
     editReceipts?: boolean;
+    journal?: OnlineJournal;
+    journalIssue?: 'unavailable' | 'unmatched' | 'additional';
     mergeEdits?: boolean;
     appendTakes?: boolean;
     liveVisit?: symbol;
@@ -55,6 +59,8 @@ export interface ProjectState {
   };
   saving?: boolean;
   saveError?: { message: string; retry: () => void };
+  deviceError?: { retry: () => void };
+  cleaningDevice?: boolean;
   selectedClipId?: string;
   playing: boolean;
   addClip: (trackId: string, blobId: string, duration: number, source?: ClipSource) => void;

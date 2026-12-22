@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { newId } from '../lib/id';
+import { requestSession } from './accounts';
 import { submission } from './drafts';
+import { OfflineConflict, syncEdits } from './offlineEdits';
 import { documentFor } from './library';
 import type { RecoveryPackage } from './packageIntegrity';
 import {
-  acknowledgeWork, decideMove, hasWork, OfflineWorkError, readRecovery, readWork, writeWork,
+  acknowledgeWork, recordDecision, hasWork, OfflineWorkError, readRecovery, readWork, writeWork,
   type MoveDecision, type OfflineWork, type WorkBase,
 } from './offlineWork';
 
@@ -381,9 +383,9 @@ it('commits the recovery metadata with the exact queue and keeps it across edits
   expect(await readRecovery('ada', 'lake', signal)).toBeUndefined();
   const changed = await writeWork(positions, queue, first, signal);
   expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
-  const chosen = await decideMove(positions, changed, choice, signal);
+  const chosen = await recordDecision(positions, changed, choice, signal);
   expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
-  const last = await decideMove(recoverable, chosen, newer, signal);
+  const last = await recordDecision(recoverable, chosen, newer, signal);
   expect(rows.get(key)).toMatchObject({ format: 3, generation: last, recovery });
   expect(await readWork(positions, signal)).toMatchObject({ generation: last, work: queue, decisions: [newer] });
   await expect(acknowledgeWork(positions, chosen, signal)).rejects.toThrow(OfflineWorkError);
@@ -406,10 +408,10 @@ it('keeps legacy formats readable and adds recovery only on an authorized next w
   await writeWork(recoverable, queue, first, signal);
   expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
   rows.set(key, original);
-  const chosen = await decideMove(positions, first, choice, signal);
+  const chosen = await recordDecision(positions, first, choice, signal);
   expect(rows.get(key)).toMatchObject({ format: 2 });
   expect(await readRecovery('ada', 'sea', signal)).toBeUndefined();
-  const last = await decideMove(recoverable, chosen, second, signal);
+  const last = await recordDecision(recoverable, chosen, second, signal);
   expect(await readRecovery('ada', 'sea', signal)).toEqual(recovery);
   expect(await readWork(positions, signal)).toMatchObject({ generation: last, decisions: [choice, second] });
 });
@@ -437,7 +439,7 @@ it('withholds damaged or unbound recovery rows and preserves them on failed read
     await expect(readRecovery('ada', 'sea', signal)).rejects.toThrow(OfflineWorkError);
     await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
     await expect(writeWork(recoverable, queue, generation, signal)).rejects.toThrow(OfflineWorkError);
-    await expect(decideMove(recoverable, generation, choice, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(recordDecision(recoverable, generation, choice, signal)).rejects.toThrow(OfflineWorkError);
     await expect(acknowledgeWork(positions, generation, signal)).rejects.toThrow(OfflineWorkError);
     expect(rows.get(key)).toBe(damaged);
   }
@@ -448,13 +450,13 @@ it('persists one choice per clip and refreshes only the disputed edit without re
   const { project, decisions } = await readWork(positions, signal);
   expect(decisions).toBeUndefined();
   const incoming = { ...choice };
-  const recording = decideMove(positions, original, incoming, signal);
+  const recording = recordDecision(positions, original, incoming, signal);
   incoming.use = 'mine';
   const first = await recording;
   expect(first).not.toBe(original);
   expect(await readWork(positions, signal)).toEqual({ work: queue, project, generation: first, decisions: [choice] });
-  const both = await decideMove(positions, first, second, signal);
-  const replaced = await decideMove(positions, both, newer, signal);
+  const both = await recordDecision(positions, first, second, signal);
+  const replaced = await recordDecision(positions, both, newer, signal);
   expect(new Set([original, first, both, replaced]).size).toBe(4);
   expect(await readWork(positions, signal)).toEqual({ work: queue, project, generation: replaced, decisions: [newer, second] });
   await expect(writeWork(positions, queue, replaced, signal)).rejects.toThrow(OfflineWorkError);
@@ -472,17 +474,17 @@ it('rejects invalid comparisons and malformed stored decisions on every read or 
     { etag: '"05-' + 'c'.repeat(64) + '"' }, { etag: 'bad' }, { use: 'both' }, { requestId: 'x' },
     { requestId: echo.editId }, { requestId: voice.requestId }, { extra: true }];
   for (const patch of patches) {
-    await expect(decideMove(positions, original, { ...choice, ...patch } as MoveDecision, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(recordDecision(positions, original, { ...choice, ...patch } as MoveDecision, signal)).rejects.toThrow(OfflineWorkError);
     expect(rows.get(key)).toBe(initial);
   }
-  const committed = await decideMove(positions, original, choice, signal);
+  const committed = await recordDecision(positions, original, choice, signal);
   const row = rows.get(key) as object;
   for (const decisions of [undefined, [], new Array(1), [choice, newer], [choice, { ...second, requestId: choice.requestId }],
     ...patches.map(patch => [{ ...choice, ...patch }])]) {
     const broken = { ...row, decisions };
     rows.set(key, broken);
     await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
-    await expect(decideMove(positions, committed, newer, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(recordDecision(positions, committed, newer, signal)).rejects.toThrow(OfflineWorkError);
     await expect(acknowledgeWork(positions, committed, signal)).rejects.toThrow(OfflineWorkError);
     expect(rows.get(key)).toBe(broken);
   }
@@ -490,33 +492,444 @@ it('rejects invalid comparisons and malformed stored decisions on every read or 
 
 it('protects a decision against stale clicks, mismatched downloads and a racing tab', async () => {
   const start = await writeWork(positions, queue, undefined, signal);
-  await expect(decideMove({ ...positions, accountId: 'bea' }, start, choice, signal)).rejects.toThrow(OfflineWorkError);
-  await expect(decideMove({ ...positions, etag: 'other' }, start, choice, signal)).rejects.toThrow(OfflineWorkError);
-  const first = decideMove(positions, start, choice, signal);
-  const racing = decideMove(positions, start, second, signal);
+  await expect(recordDecision({ ...positions, accountId: 'bea' }, start, choice, signal)).rejects.toThrow(OfflineWorkError);
+  await expect(recordDecision({ ...positions, etag: 'other' }, start, choice, signal)).rejects.toThrow(OfflineWorkError);
+  const first = recordDecision(positions, start, choice, signal);
+  const racing = recordDecision(positions, start, second, signal);
   const generation = await first;
   await expect(racing).rejects.toThrow(OfflineWorkError);
   for (const invalid of [{ ...choice, requestId: newId() }, { ...choice, revision: 4,
     etag: '"4-' + 'f'.repeat(64) + '"', requestId: newId() }, { ...newer, requestId: choice.requestId },
     { ...newer, editId: last.editId }, { ...second, requestId: choice.requestId }]) {
-    await expect(decideMove(positions, generation, invalid, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(recordDecision(positions, generation, invalid, signal)).rejects.toThrow(OfflineWorkError);
   }
   expect(await readWork(positions, signal)).toMatchObject({ work: queue, generation, decisions: [choice] });
 });
 
 it('keeps prior alternatives until the new choice commits, including abort and quota failures', async () => {
   const generation = await writeWork(positions, queue, undefined, signal);
-  const first = await decideMove(positions, generation, choice, signal);
+  const first = await recordDecision(positions, generation, choice, signal);
   const original = rows.get(key);
   const leave = new AbortController();
   beforeCommit = async () => leave.abort();
-  await expect(decideMove(positions, first, newer, leave.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  await expect(recordDecision(positions, first, newer, leave.signal)).rejects.toMatchObject({ name: 'AbortError' });
   await tail;
   expect(rows.get(key)).toBe(original);
   beforeCommit = async () => { throw new DOMException('private details', 'QuotaExceededError'); };
-  await expect(decideMove(positions, first, newer, signal)).rejects.toThrow(/free space/i);
+  await expect(recordDecision(positions, first, newer, signal)).rejects.toThrow(/free space/i);
   expect(rows.get(key)).toBe(original);
   beforeCommit = async () => {};
-  const updated = await decideMove(positions, first, newer, signal);
+  const updated = await recordDecision(positions, first, newer, signal);
   expect(await readWork(positions, signal)).toMatchObject({ work: queue, generation: updated, decisions: [newer] });
+});
+
+it('retains opposing trims and their original queue together and rejects damaged decisions', async () => {
+  const trim = { ...move, kind: 'trimStart', before: 1, after: 2 } as const;
+  const edits = { ...work, edits: [trim, echo] };
+  const first = await writeWork(recoverable, edits, undefined, signal);
+  const edge = { editId: trim.editId, clipId: 'line', kind: 'edges', revision: 5, etag: choice.etag,
+    saved: { start: 3, offset: 1, duration: 4 }, combined: { start: 4, offset: 2, duration: 3 } } as const;
+  const next = await recordDecision(recoverable, first, edge, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ generation: next, work: edits, decisions: [edge] });
+  await expect(acknowledgeWork(positions, first, signal)).rejects.toThrow(OfflineWorkError);
+  await expect(writeWork(positions, edits, next, signal)).rejects.toThrow(OfflineWorkError);
+  const row = rows.get(key) as object;
+  for (const patch of [{ editId: echo.editId }, { clipId: 'echo' }, { revision: 6 },
+    { saved: { ...edge.saved, start: 4 } }, { combined: { ...edge.combined, duration: 2 } },
+    { saved: { ...edge.saved, duration: 9 }, combined: { ...edge.combined, duration: 8 } }]) {
+    rows.set(key, { ...row, decisions: [{ ...edge, ...patch }] });
+    await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
+  }
+  rows.set(key, { ...row, decisions: [edge, edge] });
+  await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
+  rows.set(key, { ...row, work: { ...edits, edits: [...edits.edits, work.edits[2]] } });
+  await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
+});
+
+it('atomically refreshes a combined trim decision without reusing an earlier request or losing the queue', async () => {
+  const trim = { ...move, kind: 'trimStart', before: 1, after: 2 } as const;
+  const edits = { ...work, edits: [trim, echo] };
+  const first = await writeWork(recoverable, edits, undefined, signal);
+  const edge = { editId: trim.editId, clipId: 'line', kind: 'edges', revision: 5, etag: choice.etag,
+    saved: { start: 3, offset: 1, duration: 4 }, combined: { start: 4, offset: 2, duration: 3 } } as const;
+  const next = await recordDecision(recoverable, first, edge, signal);
+  const pick = { kind: 'timing', editId: trim.editId, clipId: 'line', revision: 6, etag: '"6-' + 'a'.repeat(64) + '"',
+    saved: { ...edge.saved, duration: 3 }, mine: edge.combined, initial: edge.saved, use: 'mine', requestId: newId() } as const;
+  for (const patch of [{ revision: 5, etag: edge.etag }, { requestId: echo.editId }, { initial: null },
+    { mine: { ...pick.mine, duration: 4 } }, { saved: { ...pick.saved, duration: 99 } }]) {
+    await expect(recordDecision(recoverable, next, { ...pick, ...patch }, signal)).rejects.toThrow(OfflineWorkError);
+  }
+  expect((await readWork(recoverable, signal)).decisions).toEqual([edge]);
+  const chosen = await recordDecision(recoverable, next, pick, signal);
+  expect(await readWork(recoverable, signal)).toMatchObject({ generation: chosen, work: edits, decisions: [pick] });
+  const later = { ...pick, revision: 7, etag: '"7-' + 'a'.repeat(64) + '"', saved: { ...pick.saved, duration: 2 } };
+  await expect(recordDecision(recoverable, chosen, later, signal)).rejects.toThrow(OfflineWorkError);
+  const keep = { ...later, use: 'saved', requestId: newId() } as const;
+  const last = await recordDecision(recoverable, chosen, keep, signal);
+  expect(await readWork(recoverable, signal)).toMatchObject({ generation: last, work: edits, decisions: [keep] });
+});
+
+it('binds a merged timing decision to all and only later gestures on its clip across restarts', async () => {
+  const trim = { ...move, kind: 'trimStart', before: 1, after: 2 } as const;
+  const again = { ...trim, editId: newId(), before: 2, after: 3 };
+  const drag = { ...move, editId: newId(), before: 4 };
+  const edits = { ...work, edits: [trim, echo, drag, level, again] };
+  const first = await writeWork(recoverable, edits, undefined, signal);
+  const edge = { editId: trim.editId, clipId: 'line', kind: 'edges', revision: 5, etag: choice.etag,
+    saved: { start: 3, offset: 1, duration: 4 }, combined: { start: 7, offset: 3, duration: 2 },
+    covered: [drag.editId, again.editId] } as const;
+  const next = await recordDecision(recoverable, first, edge, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ generation: next, work: edits, decisions: [edge] });
+  const pick = { kind: 'timing', editId: trim.editId, clipId: 'line', revision: 6, etag: '"6-' + 'a'.repeat(64) + '"',
+    saved: { ...edge.saved, duration: 3 }, mine: edge.combined, initial: edge.saved,
+    covered: edge.covered, use: 'mine', requestId: newId() } as const;
+  const generation = await recordDecision(recoverable, next, pick, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ generation, work: edits, decisions: [pick] });
+  const row = rows.get(key) as object;
+  for (const patch of [{ covered: [again.editId, drag.editId] }, { covered: [drag.editId] }, { covered: new Array(2) },
+    { covered: [echo.editId, again.editId] }, { covered: [drag.editId, level.editId] },
+    { mine: { ...pick.mine, start: 6 } }, { initial: null }]) {
+    rows.set(key, { ...row, decisions: [{ ...pick, ...patch }] });
+    await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(acknowledgeWork(positions, generation, signal)).rejects.toThrow(OfflineWorkError);
+  }
+});
+
+it('persists the complete local timing for conflicting later cuts without accepting a fabricated merge', async () => {
+  const trim = { ...move, kind: 'trimStart', before: 1, after: 2 } as const;
+  const end = work.edits[2];
+  const edits = { ...work, edits: [trim, echo, end] };
+  const first = await writeWork(recoverable, edits, undefined, signal);
+  const edge = { editId: trim.editId, clipId: 'line', kind: 'edges', revision: 5, etag: choice.etag,
+    saved: { start: 3, offset: 1, duration: 4 }, combined: { start: 4, offset: 2, duration: 3 },
+    covered: [end.editId] } as const;
+  await expect(recordDecision(recoverable, first, edge, signal)).rejects.toThrow(OfflineWorkError);
+  const pick = { kind: 'timing', editId: trim.editId, clipId: 'line', revision: 5, etag: choice.etag, saved: edge.saved,
+    mine: { ...edge.combined, duration: 2 }, initial: null, covered: edge.covered, use: 'saved', requestId: newId() } as const;
+  const generation = await recordDecision(recoverable, first, pick, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ generation, work: edits, decisions: [pick] });
+});
+
+it('rejects overlapping timing choices in either order before any retirement', async () => {
+  const trim = { ...move, kind: 'trimStart', before: 1, after: 2 } as const;
+  const again = { ...trim, editId: newId(), before: 2, after: 3 };
+  const edits = { ...work, edits: [trim, echo, again] };
+  const first = await writeWork(recoverable, edits, undefined, signal);
+  const edge = { editId: trim.editId, clipId: 'line', kind: 'edges', revision: 5, etag: choice.etag,
+    saved: { start: 3, offset: 1, duration: 4 }, combined: { start: 5, offset: 3, duration: 2 },
+    covered: [again.editId] } as const;
+  const next = await recordDecision(recoverable, first, edge, signal);
+  const pick = { kind: 'timing', editId: again.editId, clipId: 'line', revision: 6, etag: '"6-' + 'a'.repeat(64) + '"',
+    saved: { ...edge.saved, duration: 3 }, mine: { ...edge.combined, duration: 3 }, initial: null,
+    use: 'mine', requestId: newId() } as const;
+  const row = rows.get(key) as object;
+  for (const decisions of [[edge, pick], [pick, edge]]) {
+    rows.set(key, { ...row, decisions });
+    await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(acknowledgeWork(positions, next, signal)).rejects.toThrow(OfflineWorkError);
+  }
+});
+
+it('recovers the full moved and trimmed placement through a second choice and rejects partial choices', async () => {
+  const trim = { ...move, editId: newId(), kind: 'trimStart', before: 1, after: 2 } as const;
+  const edits = { ...work, edits: [move, level, trim, echo] };
+  const first = await writeWork(recoverable, edits, undefined, signal);
+  const pick = { ...choice, kind: 'timing', initial: null, covered: [trim.editId], use: 'mine',
+    saved: { start: 8, offset: 1, duration: 5 }, mine: { start: 7, offset: 2, duration: 4 } } as const;
+  await expect(recordDecision(recoverable, first, { ...choice, mine: 6 }, signal)).rejects.toThrow(OfflineWorkError);
+  const next = await recordDecision(recoverable, first, pick, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ work: edits, generation: next, decisions: [pick] });
+  const latest = { ...pick, ...newer, kind: 'timing', mine: pick.mine, saved: { ...pick.saved, start: 11 },
+    requestId: newId(), use: 'saved' } as const;
+  const generation = await recordDecision(recoverable, next, latest, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ work: edits, generation, decisions: [latest] });
+  const row = rows.get(key) as object;
+  for (const patch of [{ covered: [] }, { covered: [echo.editId] }, { mine: { ...pick.mine, start: 6 } },
+    { initial: pick.saved }, { requestId: trim.editId }]) {
+    rows.set(key, { ...row, decisions: [{ ...latest, ...patch }] });
+    await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(acknowledgeWork(positions, generation, signal)).rejects.toThrow(OfflineWorkError);
+  }
+});
+
+it('does not authorize a full timing replacement for a position-only queue', async () => {
+  const first = await writeWork(recoverable, queue, undefined, signal);
+  const pick = { ...choice, kind: 'timing', initial: null, covered: [last.editId],
+    saved: { start: 8, offset: 1, duration: 5 }, mine: { start: 9, offset: 1, duration: 5 } } as const;
+  await expect(recordDecision(recoverable, first, pick, signal)).rejects.toThrow(OfflineWorkError);
+  expect(await readWork(positions, signal)).toMatchObject({ generation: first, work: queue });
+});
+
+it.each(['gain', 'fadeIn', 'fadeOut'] as const)('binds the final %s choice to only that control through a second dispute', async setting => {
+  const first = { ...level, kind: setting, before: clip[setting] };
+  const again = { ...first, editId: newId(), before: .5, after: .6 };
+  const edits = { ...work, edits: [first, echo, move, again] };
+  const initial = await writeWork(recoverable, edits, undefined, signal);
+  const pick = { ...choice, editId: first.editId, mine: .6, saved: .7, use: 'mine', setting, covered: [again.editId] } as const;
+  for (const patch of [{ setting: 'move' }, { mine: .5 }, { saved: .6 }, { covered: [move.editId] },
+    { covered: undefined }, { saved: -1 }, { requestId: echo.editId }]) {
+    await expect(recordDecision(recoverable, initial, { ...pick, ...patch } as typeof pick, signal)).rejects.toThrow(OfflineWorkError);
+  }
+  const next = await recordDecision(recoverable, initial, pick, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ generation: next, work: edits, decisions: [pick] });
+  const latest = { ...pick, revision: newer.revision, etag: newer.etag, saved: .4, use: 'saved', requestId: newId() } as const;
+  await expect(recordDecision(recoverable, next, { ...latest, requestId: pick.requestId }, signal)).rejects.toThrow(OfflineWorkError);
+  const generation = await recordDecision(recoverable, next, latest, signal);
+  const withMove = await recordDecision(recoverable, generation, second, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ generation: withMove, work: edits, decisions: [latest, second] });
+  const row = rows.get(key) as object;
+  for (const decisions of [[latest, { ...latest, editId: again.editId, covered: undefined, requestId: newId() }],
+    [{ ...latest, covered: new Array(1) }], [{ ...latest, covered: [echo.editId] }], [{ ...latest, mine: .2 }]]) {
+    rows.set(key, { ...row, decisions });
+    await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(acknowledgeWork(positions, withMove, signal)).rejects.toThrow(OfflineWorkError);
+  }
+});
+
+it.each([false, true])('binds move timing to a verified peer cut across restart (prior choice %s)', async previous => {
+  const initial = await writeWork(recoverable, queue, undefined, signal);
+  const position = { ...choice, use: 'mine' } as const;
+  const first = previous ? await recordDecision(recoverable, initial, position, signal) : initial;
+  const peer = { start: 4, offset: 2, duration: 4 };
+  const pick = { ...newer, kind: 'timing', initial: peer, saved: peer, mine: { start: 9, offset: 1, duration: 5 },
+    covered: [last.editId], use: 'mine' } as const;
+  for (const patch of [{ initial: null }, { initial: { ...peer, start: 8 } },
+    { initial: { ...pick.mine, start: 11 }, saved: { ...pick.mine, start: 11 } },
+    { mine: { ...pick.mine, start: 6 } }, { requestId: echo.editId }]) {
+    await expect(recordDecision(recoverable, first, { ...pick, ...patch }, signal)).rejects.toThrow(OfflineWorkError);
+  }
+  const next = await recordDecision(recoverable, first, pick, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ work: queue, generation: next, decisions: [pick] });
+  const keep = { ...pick, revision: 7, etag: '"7-' + 'e'.repeat(64) + '"', saved: { ...pick.mine, start: 10 },
+    use: 'saved', requestId: newId() } as const;
+  const generation = await recordDecision(recoverable, next, keep, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ work: queue, generation, decisions: [keep] });
+});
+
+it('preserves the independent peer duration needed to verify a later position return', async () => {
+  const first = await writeWork(recoverable, queue, undefined, signal);
+  const pick = { ...choice, use: 'mine', savedDuration: 3 } as const;
+  const next = await recordDecision(recoverable, first, pick, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ generation: next, decisions: [pick], work: queue });
+  const row = rows.get(key) as object;
+  for (const savedDuration of [0, -1, 9, NaN, undefined]) {
+    rows.set(key, { ...row, decisions: [{ ...pick, savedDuration }] });
+    await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(acknowledgeWork(positions, next, signal)).rejects.toThrow(OfflineWorkError);
+  }
+});
+
+it('binds a right-only decision to the peer start and the final cut without claiming the move', async () => {
+  const trim = { ...move, editId: newId(), kind: 'trimEnd', before: 5, after: 4 } as const;
+  const end = { ...trim, editId: newId(), before: 4, after: 3 };
+  const edits = { ...work, edits: [trim, move, level, end] };
+  const first = await writeWork(recoverable, edits, undefined, signal);
+  const saved = { start: 8, offset: 1, duration: 2 };
+  const pick = { ...choice, kind: 'timing', rightOnly: true, editId: trim.editId, initial: null, savedTitle: 'New harbor',
+    saved, mine: { ...saved, duration: 3 }, covered: [end.editId], use: 'mine' } as const;
+  const next = await recordDecision(recoverable, first, pick, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ generation: next, work: edits, decisions: [pick] });
+  const latest = { ...pick, revision: newer.revision, etag: newer.etag, requestId: newId(),
+    saved: { ...saved, start: 9 }, mine: { ...pick.mine, start: 9 } };
+  const chosen = await recordDecision(recoverable, next, latest, signal);
+  const drag = { ...choice, requestId: newId(), mine: move.after, saved: 9 };
+  const final = await recordDecision(recoverable, chosen, drag, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ generation: final, work: edits, decisions: [latest, drag] });
+  const row = rows.get(key) as object;
+  for (const patch of [{ covered: [move.editId, end.editId] }, { covered: [] }, { initial: saved },
+    { mine: pick.mine }, { mine: { ...latest.mine, duration: 4 } }, { mine: { ...latest.mine, offset: 2 } },
+    { saved: { ...latest.saved, offset: 2 } }, { rightOnly: false }, { requestId: move.editId },
+    { savedTitle: '' }, { savedTitle: 'x'.repeat(161) }, { savedTitle: null }, { savedTitle: 'bad\0' }]) {
+    rows.set(key, { ...row, decisions: [{ ...latest, ...patch }, drag] });
+    await expect(readWork(positions, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(acknowledgeWork(positions, final, signal)).rejects.toThrow(OfflineWorkError);
+  }
+});
+
+it.each(['mine', 'saved'] as const)('restores a later %s move comparison over a chosen saved duration', async use => {
+  const trim = { ...move, editId: newId(), kind: 'trimEnd', before: 5, after: 4 } as const;
+  const edits = { ...work, edits: [trim, move, level] };
+  const first = await writeWork(recoverable, edits, undefined, signal);
+  const saved = { start: 3, offset: 1, duration: 3 };
+  const pick = { ...choice, kind: 'timing', rightOnly: true, editId: trim.editId, initial: null,
+    saved, mine: { ...saved, duration: 4 }, use: 'saved' } as const;
+  const next = await recordDecision(recoverable, first, pick, signal);
+  const peer = { start: 4, offset: 2, duration: 2 };
+  const disputed = { ...newer, kind: 'timing', initial: peer, saved: peer, mine: { ...saved, start: move.after }, use } as const;
+  for (const duration of [4, 5]) {
+    await expect(recordDecision(recoverable, next, { ...disputed, mine: { ...disputed.mine, duration } }, signal))
+      .rejects.toThrow(OfflineWorkError);
+  }
+  const last = await recordDecision(recoverable, next, disputed, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ generation: last, work: edits, decisions: [pick, disputed] });
+});
+
+it('binds a new opposing handle to the selected end before retaining the combined duration', async () => {
+  const trim = { ...move, editId: newId(), kind: 'trimEnd', before: 5, after: 4 } as const;
+  const edits = { ...work, edits: [trim, level] };
+  const first = await writeWork(recoverable, edits, undefined, signal);
+  const saved = { start: 8, offset: 1, duration: 3 };
+  const pick = { ...choice, kind: 'timing', rightOnly: true, editId: trim.editId, initial: null,
+    saved, mine: { ...saved, duration: 4 }, use: 'mine' } as const;
+  const next = await recordDecision(recoverable, first, pick, signal);
+  const peer = { start: 9, offset: 2, duration: 2 };
+  const combined = { ...pick, revision: newer.revision, etag: newer.etag, requestId: newId(),
+    initial: peer, saved: peer, mine: { ...peer, duration: 3 } };
+  for (const patch of [{ initial: null }, { mine: pick.mine }, { saved: { ...peer, start: 10 } },
+    { mine: { ...combined.mine, duration: 4 } }]) {
+    await expect(recordDecision(recoverable, next, { ...combined, ...patch }, signal)).rejects.toThrow(OfflineWorkError);
+  }
+  const last = await recordDecision(recoverable, next, combined, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ generation: last, work: edits, decisions: [combined] });
+});
+
+it('verifies the previous peer start on a crossed right cut after restart', async () => {
+  const trim = { ...move, editId: newId(), kind: 'trimEnd', before: 5, after: 2 } as const;
+  const edits = { ...work, edits: [trim] };
+  const first = await writeWork(recoverable, edits, undefined, signal);
+  const saved = { start: 8, offset: 1, duration: 4 };
+  const pick = { ...choice, kind: 'timing', rightOnly: true, editId: trim.editId, initial: null,
+    saved, mine: { ...saved, duration: 2 }, use: 'mine' } as const;
+  const next = await recordDecision(recoverable, first, pick, signal);
+  const crossed = { ...newer, kind: 'timing', editId: trim.editId, initial: pick.mine, mine: pick.mine,
+    saved: { start: 11, offset: 4, duration: 1 } } as const;
+  await expect(recordDecision(recoverable, next, { ...crossed, mine: { ...pick.mine, start: 3 } }, signal))
+    .rejects.toThrow(OfflineWorkError);
+  const final = await recordDecision(recoverable, next, crossed, signal);
+  expect(await readWork(positions, signal)).toMatchObject({ generation: final, decisions: [crossed] });
+});
+
+it.each([
+  { first: 'move', repeated: false }, { first: 'move', repeated: true },
+  { first: 'trimEnd', repeated: false }, { first: 'trimEnd', repeated: true },
+])('recovers a lost reply after a matching $first and a peer left trim (repeat $repeated)',
+  async ({ first, repeated }) => {
+    const moveFirst = first === 'move';
+    const story = (start: number, offset: number, duration: number, gain = 1) =>
+      ({ ...base.project, clips: [{ ...clip, start, offset, duration, gain }] });
+    const original = { ...base, project: story(10, 0, 6) };
+    const peer = moveFirst ? story(15, 0, 5) : story(18, 0, 4);
+    const trim = { ...move, editId: newId(), kind: 'trimEnd', before: 6, after: repeated && !moveFirst ? 5 : 4 } as const;
+    const drag = { ...move, before: 10, after: repeated && moveFirst ? 13 : 15 };
+    const end = { ...trim, editId: newId(), before: 5, after: 4 };
+    const shift = { ...drag, editId: newId(), before: 13, after: 15 };
+    const pair = moveFirst ? [drag, trim] : [trim, drag];
+    const edits = [...pair, ...(repeated ? [moveFirst ? shift : end] : []), level];
+    await writeWork(original, { ...work, edits }, undefined, signal);
+    const tag = (revision: number) => '"' + revision + '-' + 'a'.repeat(64) + '"';
+    const requestId = newId();
+    let committed = false;
+    const requests: unknown[] = [];
+    const send = vi.fn<typeof fetch>(async (_, init) => {
+      const edit = JSON.parse(String(init?.body));
+      const parent = new Headers(init?.headers).get('X-Story-Base')!;
+      requests.push({ edit, parent });
+      const headers = new Headers({ 'X-Story-Role': 'editor', 'X-Story-Edits': '1', 'Cache-Control': 'no-store',
+        'X-Story-Base': parent, 'X-Story-Edit-Id': edit.editId, ETag: tag(committed ? 7 : 5) });
+      if (edit.editId === requestId) {
+        if (!committed) {
+          committed = true;
+          throw new TypeError('lost reply');
+        }
+        headers.set('X-Story-Edit-Revision', '6');
+        headers.set('X-Story-Committed-ETag', tag(6));
+      } else if (edit.editId === level.editId) {
+        headers.set('ETag', tag(8));
+        headers.set('X-Story-Edit-Revision', '8');
+        return Response.json(documentFor(story(16, 1, 3, level.after)), { headers });
+      } else {
+        headers.set('X-Story-Conflict', !committed && edit.kind === 'move' ? 'move' : 'timing');
+        const current = committed ? story(16, 1, 3) : peer;
+        return Response.json(documentFor(current), { headers, status: 412 });
+      }
+      return Response.json(documentFor(story(16, 1, 3)), { headers });
+    });
+    vi.stubGlobal('fetch', send.mockResolvedValueOnce(Response.json({ id: 'ada', name: 'Ada', kind: 'guest', admin: false })));
+    try {
+      await requestSession('GET');
+      async function retry() {
+        const row = await readWork(original, signal);
+        const revision = committed ? 7 : 5;
+        const project = committed ? story(16, 1, 3) : peer;
+        return syncEdits(original, row.work.edits, signal, row.decisions, { revision, etag: tag(revision), project });
+      }
+      let dispute: unknown = await retry().catch(error => error);
+      if (dispute instanceof OfflineConflict && dispute.edges) {
+        const row = await readWork(original, signal);
+        await recordDecision(original, row.generation!, dispute.edges.decision, signal);
+        dispute = await retry().catch(error => error);
+      }
+      if (!(dispute instanceof OfflineConflict)) throw new Error('Expected a comparison');
+      const comparison = moveFirst ? dispute.timing?.comparison : dispute.move;
+      if (!comparison) throw new Error('Expected an independent choice');
+      const { label, ...fields } = comparison;
+      expect(label).toBe(clip.label);
+      expect(fields).toMatchObject(moveFirst
+        ? { editId: trim.editId, rightOnly: true, mine: { start: 15, duration: 4 }, saved: { start: 15, duration: 5 } }
+        : { editId: drag.editId, mine: 15, saved: 18 });
+      const row = await readWork(original, signal);
+      const generation = await recordDecision(original, row.generation!, { ...fields, use: 'mine', requestId }, signal);
+      await expect(retry()).rejects.toThrow('lost reply');
+      expect(await readWork(original, signal)).toMatchObject({ generation, work: { ...work, edits } });
+      await expect(retry()).resolves.toBe(8);
+      const replacement = { edit: { ...pair[1], before: moveFirst ? 5 : 18, editId: requestId, baseRevision: 5 }, parent: tag(5) };
+      expect(requests).toEqual([...pair.map(edit => ({ edit, parent: tag(3) })),
+        replacement, replacement, { edit: level, parent: tag(3) }]);
+      await acknowledgeWork(original, generation, signal);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+it('accepts a matching right end only for the exact final cut before a separate move', async () => {
+  const trim = { ...move, editId: newId(), kind: 'trimEnd', before: 5, after: 4 } as const;
+  const end = { ...trim, editId: newId(), before: 4, after: 3 };
+  const edits = { ...work, edits: [trim, move, end] };
+  const generation = await writeWork(recoverable, edits, undefined, signal);
+  const saved = { start: 8, offset: 1, duration: 3 };
+  const match = { ...choice, kind: 'timing', rightOnly: true, matched: true, editId: trim.editId, initial: null,
+    saved, mine: saved, covered: [end.editId], use: 'saved' } as const;
+  const next = await recordDecision(recoverable, generation, match, signal);
+  const row = rows.get(key) as object;
+  for (const patch of [{ use: 'mine' }, { matched: false }, { matched: undefined }, { rightOnly: false },
+    { saved: { ...saved, duration: 2 } }, { covered: [move.editId, end.editId] }, { covered: [] }]) {
+    rows.set(key, { ...row, decisions: [{ ...match, ...patch }] });
+    await expect(readWork(recoverable, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(acknowledgeWork(recoverable, next, signal)).rejects.toThrow(OfflineWorkError);
+  }
+  rows.set(key, { ...row, work: { ...work, edits: [trim, end] } });
+  await expect(readWork(recoverable, signal)).rejects.toThrow(OfflineWorkError);
+});
+
+it('uses the preallocated next generation only when fresh and well formed', async () => {
+  const first = await writeWork(recoverable, queue, undefined, signal);
+  const next = newId();
+  for (const invalid of [first, 'not-a-generation']) {
+    await expect(recordDecision(recoverable, first, choice, signal, invalid)).rejects.toThrow(OfflineWorkError);
+    expect((await readWork(recoverable, signal)).generation).toBe(first);
+  }
+  expect(await recordDecision(recoverable, first, choice, signal, next)).toBe(next);
+  expect(await readWork(recoverable, signal)).toMatchObject({ generation: next, decisions: [choice] });
+});
+
+it('binds a matching position to the final drag without claiming the independent right end', async () => {
+  const trim = { ...move, editId: newId(), kind: 'trimEnd', before: 5, after: 4 } as const;
+  const edits = { ...work, edits: [move, trim, last, level] };
+  const generation = await writeWork(recoverable, edits, undefined, signal);
+  const match = { ...choice, matched: true, savedDuration: 5, saved: last.after, use: 'saved' } as const;
+  const next = await recordDecision(recoverable, generation, match, signal);
+  const row = rows.get(key) as object;
+  const cut = { ...newer, kind: 'timing', editId: trim.editId, initial: null,
+    saved: { start: 10, offset: 2, duration: 4 }, mine: { start: last.after, offset: 1, duration: 4 } } as const;
+  await expect(recordDecision(recoverable, next, { ...cut, covered: [last.editId] }, signal)).rejects.toThrow(OfflineWorkError);
+  const confirmed = await recordDecision(recoverable, next, cut, signal);
+  expect(await readWork(recoverable, signal)).toMatchObject({ generation: confirmed, decisions: [match, cut] });
+  for (const patch of [{ use: 'mine' }, { matched: false }, { matched: undefined }, { saved: 7 },
+    { savedDuration: -1 }, { savedDuration: 9 }, { savedDuration: undefined }, { mine: move.after, saved: move.after }]) {
+    rows.set(key, { ...row, decisions: [{ ...match, ...patch }] });
+    await expect(readWork(recoverable, signal)).rejects.toThrow(OfflineWorkError);
+    await expect(acknowledgeWork(recoverable, next, signal)).rejects.toThrow(OfflineWorkError);
+  }
+  rows.set(key, { ...row, work: { ...work, edits: [move, last, level] } });
+  await expect(readWork(recoverable, signal)).rejects.toThrow(OfflineWorkError);
 });

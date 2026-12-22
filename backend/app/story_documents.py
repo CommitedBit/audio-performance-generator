@@ -18,7 +18,7 @@ class StaleRevision(Exception):
     """Another writer has already committed a different revision."""
 
 
-class TimingConflict(StaleRevision):
+class EditConflict(StaleRevision):
     """A verified comparison, without committing the disputed edit."""
 
     def __init__(self, kind: str):
@@ -193,15 +193,24 @@ def rename_title(
     data = document["project"]
     # A title-only project's track labels can change at revision zero. An
     # open editor must never adopt a fresh ETag for a timeline it hasn't seen.
-    if match and match != [_snapshot(document, revision)[1]]:
+    parent = _snapshot(document, revision)[1]
+    if match and match != [parent]:
         raise StaleRevision
     if fields["previousTitle"] != data["name"] or fields["revision"] != str(revision):
         raise roles.ConflictError("project changed")
     if data["name"] == name:
-        return _snapshot(document, revision)[1]
+        return parent
     data["name"] = name
     db.execute("UPDATE projects SET title=? WHERE id=?", (name, project))
-    return _rename_snapshot(db, project, document, revision)
+    tag = _rename_snapshot(db, project, document, revision)
+    if revision and db.execute("PRAGMA user_version").fetchone()[0] >= 16:
+        # Reserve a non-UUID receipt ID for this server operation. Storing
+        # only the digest lets the title expire with its version.
+        db.execute(
+            "INSERT INTO timeline_edits (project_id, actor_id, edit_id, intent, parent_etag, revision) "
+            "VALUES (?,?,?,?,?,?)", (project, actor, f"title:{revision + 1}", tag.encode(), parent, revision + 1),
+        )
+    return tag
 
 
 def open_story(db: sqlite3.Connection, actor: str, project: str) -> tuple[bytes, str]:
@@ -421,25 +430,43 @@ def _apply(document: dict, edit: dict) -> None:
         raise StaleRevision
 
 
+def _has_title_change(db: sqlite3.Connection, project: str, start: int, end: int) -> bool:
+    return start < end and db.execute(
+        "SELECT 1 FROM timeline_edits WHERE project_id=? AND revision>? AND revision<=? "
+        "AND edit_id='title:' || revision LIMIT 1", (project, start, end),
+    ).fetchone() is not None
+
+
+def crossed_title(
+    db: sqlite3.Connection, project: str, parent: str, tag: str, *, unverified_after: int | None = None,
+) -> bool:
+    """Only advertise a rename after _check_merge has verified the entire interval."""
+    start, end = _revision(parent), _revision(tag)
+    # A duplicate without a recovery request need not prove later edits.
+    if unverified_after is not None and end > unverified_after:
+        return False
+    return _has_title_change(db, project, start, end)
+
+
 def _history_parents(
-    db: sqlite3.Connection, project: str, base: int, revision: int, *, recover: bool,
+    db: sqlite3.Connection, project: str, base: int, revision: int,
 ) -> tuple[int, dict[int, tuple[str, int]]]:
-    # Proof of an older commit must also cover any earlier work crossed by
-    # the intervening edits, including their authors' queued gestures.
+    # A merged write and its later recovery must depend on the same
+    # history, including every intervening author's queued gestures.
     parents = {}
     with closing(db.execute(
-        "SELECT revision, actor_id, parent_etag, intent FROM timeline_edits "
+        "SELECT revision, actor_id, edit_id, parent_etag, intent FROM timeline_edits "
         "WHERE project_id=? AND revision<=? ORDER BY revision DESC", (project, revision),
     )) as rows:
         for row in rows:
             if row["revision"] <= base:
                 break
+            # An owner rename can never acknowledge this device's queue.
+            if row["edit_id"] == f"title:{row['revision']}":
+                continue
             origin = _revision(row["parent_etag"])
             parents[row["revision"]] = (row["actor_id"], origin)
-            if recover:
-                base = min(base, timeline_edits.decode(row["intent"], project)["baseRevision"])
-            elif origin < base and timeline_edits.decode(row["intent"], project)["kind"] == "timing":
-                base = origin
+            base = min(base, timeline_edits.decode(row["intent"], project)["baseRevision"])
     return base, parents
 
 
@@ -462,30 +489,163 @@ def _acknowledged(parents: dict[int, tuple[str, int]], actor: str, base: int, su
     return own
 
 
-def _verify_receipt(
-    db: sqlite3.Connection, project: str, row: sqlite3.Row, prior: dict, origin: int, clips: list[dict],
-    parents: dict[int, tuple[str, int]], checked: dict[int, dict],
-) -> None:
+def _verify_links(db: sqlite3.Connection, project: str, revision: int, clips: list[dict]) -> None:
     links = db.execute(
         "SELECT m.kind, m.source_id FROM version_audio v LEFT JOIN media m ON m.id=v.media_id "
-        "WHERE v.project_id=? AND v.revision=?", (project, row["revision"] - 1),
+        "WHERE v.project_id=? AND v.revision=?", (project, revision),
     )
     if {tuple(link) for link in links} != {("audio", c["audioId"]) for c in clips}:
         raise StaleRevision
+
+
+def _replay_title(
+    db: sqlite3.Connection, project: str, row: sqlite3.Row, history: dict, current: bytes, revision: int,
+) -> bytes:
+    step = row["revision"]
+    if row["actor_id"] != row["owner_id"] or row["parent_etag"] != _etag(row["body"], step - 1):
+        raise StaleRevision
+    if step < revision:
+        saved = db.execute(
+            "SELECT body FROM story_versions WHERE project_id=? AND revision=?", (project, step),
+        ).fetchone()
+        if not saved:
+            raise StaleRevision
+        current = saved[0]
+    # Both digests must match, and replacing just the name must reproduce
+    # every byte. Neither a full save nor an unrecorded gap is a rename.
+    name = story_format.decode(current)["project"]["name"]
+    if name == history["project"]["name"] or name != title(name):
+        raise StaleRevision
+    history["project"]["name"] = name
+    if story_format.encode(history) != current or row["intent"] != _etag(current, step).encode():
+        raise StaleRevision
+    return current
+
+
+def _verify_receipt(
+    row: sqlite3.Row, prior: dict, origin: int,
+    parents: dict[int, tuple[str, int]], checked: dict[int, dict],
+) -> None:
     # A valid digest alone cannot justify an earlier parent if a conflicting
     # edit was made and then reversed between that parent and the commit.
     start = prior["baseRevision"]
     own = _acknowledged(parents, row["actor_id"], start, origin)
     for step in range(start + 1, row["revision"]):
+        # The contiguous replay has already checked every rename. Only
+        # timeline gestures participate in the dependency comparison.
+        if step not in parents:
+            continue
         if step not in checked or (step not in own and not timeline_edits.independent(prior, checked[step])):
             raise StaleRevision
     checked[row["revision"]] = prior
 
 
+def _returned_timing(local: dict, latest: dict, changes: list[tuple[int, dict]], move: bool) -> str:
+    # Equal endpoints alone don't prove a reset. Replay the verified peer
+    # gestures on this queue's placement and require both legs of the trip.
+    # Only a pure move can disregard an independent right cut.
+    original = timeline_edits.placement(local)
+    departed = returned = False
+    for _, prior in changes:
+        if not timeline_edits.apply(local, prior):
+            raise StaleRevision
+        point = timeline_edits.placement(local)
+        away = point["start"] != original["start"] if move else point != original
+        if away:
+            departed = True
+        elif departed:
+            returned = True
+    if not returned or timeline_edits.placement(local) != timeline_edits.placement(latest):
+        raise StaleRevision
+    return "move-return" if move else "timing-return"
+
+
+def _compare_pending(
+    edit: dict, local: dict, latest: dict, submitted: int, parents: dict[int, tuple[str, int]],
+    own: set[int], checked: dict[int, dict],
+) -> str:
+    """Compare a queued gesture with the current clip, without authorizing a write."""
+    base = edit["baseRevision"]
+    kind = edit["kind"]
+    if kind in timeline_edits.SETTINGS:
+        # A merged acknowledgement may include another device's control
+        # change. Only confirmed local gestures establish our starting value.
+        disputed = departed = returned = False
+        for rev, prior in checked.items():
+            if rev <= base or prior["clipId"] != edit["clipId"]:
+                continue
+            field = prior["kind"]
+            if rev in own and field in timeline_edits.SETTINGS:
+                # Another control may have been explicitly resolved against
+                # a newer peer value. Its verified result still applies, but
+                # its starting value need not match this queue's snapshot.
+                if field == kind:
+                    if local[field] != prior["before"]:
+                        raise StaleRevision
+                    disputed = departed = returned = False
+                local[field] = prior["after"]
+            elif field == kind:
+                disputed = True
+                # Equal endpoints can conceal a peer's explicit reset. Require
+                # both legs after the last acknowledged change on this control.
+                if prior["before"] == edit["before"]:
+                    departed = True
+                if departed and prior["after"] == edit["before"]:
+                    returned = True
+        if not disputed or not timeline_edits.apply(local, edit):
+            raise StaleRevision
+        # A proposed fade must fit both the local and the latest fade pair.
+        proposed = {**latest, kind: edit["after"]}
+        if not all(math.isfinite(c["fadeIn"] + c["fadeOut"]) for c in (local, proposed)):
+            raise StaleRevision
+        if float(latest[kind]) == edit["before"]:
+            if not returned:
+                raise StaleRevision
+            return "setting-return"
+        return "setting"
+
+    if kind not in timeline_edits.TIMING:
+        raise StaleRevision
+    # A merged acknowledgement can skip a competing trim. Walk only the
+    # actual chain of this queue's receipts back to its downloaded revision.
+    step = submitted
+    while step > base:
+        if step not in own or checked[step]["baseRevision"] != base:
+            raise StaleRevision
+        step = parents[step][1]
+
+    changes = []
+    for rev, prior in checked.items():
+        if rev <= base or prior["clipId"] != edit["clipId"] or prior["kind"] not in timeline_edits.TIMING:
+            continue
+        if rev in own:
+            # Rebuild the entire acknowledged placement. A left cut also
+            # changes the duration a later right cut starts from.
+            if not timeline_edits.apply(local, prior):
+                raise StaleRevision
+        else:
+            changes.append((rev, prior))
+    disputes = [rev for rev, prior in changes if not timeline_edits.independent(edit, prior)]
+    if not disputes or not timeline_edits.apply(local.copy(), edit):
+        raise StaleRevision
+    move = kind == "move" and all(prior["kind"] in ("move", "trimEnd") for _, prior in changes)
+    same = timeline_edits.placement(local) == timeline_edits.placement(latest)
+    if same or (move and local["start"] == latest["start"]):
+        return _returned_timing(local, latest, changes, move)
+    if kind not in ("trimStart", "trimEnd") or min(disputes) >= submitted:
+        raise StaleRevision
+    # Only one opposing cut identifies a pair of independent edges. A
+    # second cut or a disputed handle requires an explicit timing choice.
+    if len(changes) == 1 and {changes[0][1]["kind"], kind} == {"trimStart", "trimEnd"}:
+        return "edges"
+    return "timing"
+
+
 def _check_merge(
     db: sqlite3.Connection, actor: str, project: str, edit: dict, parent: str, current: bytes, revision: int,
-    *, recover: int | None = None,
-) -> str | None:
+    *, merge_titles: bool, recover: int | None = None, compare: bool = False,
+) -> tuple[str | None, int]:
+    """Return the recovery tag and the earliest snapshot needed to verify the merge."""
     # Inspect every step, including changes that were later undone. Comparing
     # only the endpoints would permit an old move to overwrite competing work.
     base, submitted = edit["baseRevision"], _revision(parent)
@@ -493,18 +653,31 @@ def _check_merge(
     proof = None
     original = None
     queued_move = None
+    local = None
+    # The final timing choice can itself race another cut. Recheck its
+    # proof before presenting a fresh choice or applying a stale one.
+    reviewing = recover is not None or compare
+    renamed = _has_title_change(db, project, base, revision)
+    # A cached editor checks the old name when acknowledging a merged
+    # reply. Never commit a gesture it would report as unsaved.
+    if renamed and not merge_titles:
+        raise StaleRevision
+    # Prove the same receipts before crossing a rename as on a lost
+    # reply. Otherwise a damaged intervening link can strand the retry.
+    verify_receipts = reviewing or edit["kind"] == "timing" or renamed
     disputed = False
     changes = []
     last_timing = {}
     try:
-        previous, parents = _history_parents(db, project, base, revision, recover=recover is not None)
+        previous, parents = _history_parents(db, project, base, revision)
         own = _acknowledged(parents, actor, base, submitted)
     except ValueError as exc:
         raise StaleRevision from exc
+    required_from = previous
     rows = db.execute(
-        "SELECT e.actor_id, e.edit_id, e.intent, e.parent_etag, e.revision, v.body "
+        "SELECT e.actor_id, e.edit_id, e.intent, e.parent_etag, e.revision, v.body, p.owner_id "
         "FROM timeline_edits e JOIN story_versions v ON v.project_id=e.project_id AND v.revision=e.revision-1 "
-        "JOIN accounts a ON a.id=e.actor_id "
+        "JOIN accounts a ON a.id=e.actor_id JOIN projects p ON p.id=e.project_id "
         "WHERE e.project_id=? AND e.revision>? AND e.revision<=? ORDER BY e.revision",
         (project, previous, revision),
     )
@@ -518,21 +691,31 @@ def _check_merge(
                 expected = story_format.encode(history)
             if row["body"] != expected:
                 raise StaleRevision
+            # A matching snapshot digest cannot prove its recording links.
+            # Check them before a merge or comparison can rely on this step.
+            _verify_links(db, project, previous, history["project"]["clips"])
             # A queued move can follow a receipt that already includes
             # somebody else's move. Rebuild the local starting point from
             # the downloaded clip and only this queue's confirmed edits.
-            if previous == base and submitted > base and edit["kind"] == "move" and recover is None:
+            if previous == base and submitted > base and edit["kind"] == "move" and not reviewing:
                 queued_move = _clip(history, edit).copy()
+            if compare and previous == base:
+                local = _clip(history, edit).copy()
             if previous == submitted:
                 if _etag(expected, previous) != parent:
                     raise StaleRevision
                 # Check the submitted gesture on the exact clip it began
                 # with. Comparing only the newest offset can disguise a cut.
-                if edit["kind"] in timeline_edits.TIMING and queued_move is None:
+                if edit["kind"] in timeline_edits.TIMING and queued_move is None and not compare:
                     clip = _clip(history, edit)
                     original = timeline_edits.placement(clip)
                     if not timeline_edits.apply(clip.copy(), edit):
                         raise StaleRevision
+
+            if row["edit_id"] == f"title:{row['revision']}":
+                expected = _replay_title(db, project, row, history, current, revision)
+                previous += 1
+                continue
 
             prior = timeline_edits.decode(row["intent"], project)
             if prior["editId"] != row["edit_id"] or _intent(prior) != row["intent"]:
@@ -560,13 +743,15 @@ def _check_merge(
 
             # Only our own confirmed prefix can contain ordered, dependent
             # gestures. Every concurrent edit must commute, even on our account.
-            if recover is not None:
-                _verify_receipt(db, project, row, prior, origin, history["project"]["clips"], parents, checked)
-            elif row["revision"] in own:
+            if verify_receipts:
+                _verify_receipt(row, prior, origin, parents, checked)
+            if not reviewing and row["revision"] in own:
+                # Replaying a newer gain decision on the original placement
+                # could reject a queued move even though no timing changed.
                 if (queued_move is not None and prior["clipId"] == edit["clipId"]
-                        and not timeline_edits.apply(queued_move, prior)):
+                        and prior["kind"] in timeline_edits.TIMING and not timeline_edits.apply(queued_move, prior)):
                     raise StaleRevision
-            elif row["revision"] > base:
+            elif not reviewing and row["revision"] > base:
                 if ((original is not None or queued_move is not None) and prior["clipId"] == edit["clipId"]
                         and prior["kind"] in timeline_edits.TIMING):
                     changes.append(prior["kind"])
@@ -593,25 +778,36 @@ def _check_merge(
         rows.close()
     if previous != revision or expected != current:
         raise StaleRevision
+    if compare:
+        if local is None:
+            raise StaleRevision
+        try:
+            marker = _compare_pending(edit, local, _clip(history, edit), submitted, parents, own, checked)
+        except ValueError as exc:
+            raise StaleRevision from exc
+        raise EditConflict(marker)
     if disputed:
         latest = timeline_edits.placement(_clip(history, edit))
         if latest == original:
             raise StaleRevision
-        if edit["kind"] == "move" and set(changes) <= {"move", "trimEnd"}:
+        # A peer may have restored both source bounds after moving the
+        # clip. The remaining disagreement is only about its position.
+        same_bounds = latest["offset"] == original["offset"] and latest["duration"] == original["duration"]
+        if edit["kind"] == "move" and (same_bounds or set(changes) <= {"move", "trimEnd"}):
             if latest["start"] == original["start"]:
                 raise StaleRevision
-            raise TimingConflict("move")
+            raise EditConflict("move")
         # Only a single opposite handle leaves two independently known
         # source edges. The client must still check that they don't cross.
         if len(changes) == 1 and {edit["kind"], changes[0]} == {"trimStart", "trimEnd"}:
-            raise TimingConflict("edges")
-        raise TimingConflict("timing")
-    return proof
+            raise EditConflict("edges")
+        raise EditConflict("timing")
+    return proof, required_from
 
 
 def committed_tag(
     db: sqlite3.Connection, actor: str, project: str, edit: dict, parent: str,
-    current: bytes, tag: str, committed: int,
+    current: bytes, tag: str, committed: int, *, merge_titles: bool = False,
 ) -> str | None:
     """Called after commit_edit authorizes this receipt, in the very same transaction."""
     revision = _revision(tag)
@@ -619,14 +815,17 @@ def committed_tag(
         return None
     if not 1 <= edit["baseRevision"] <= _revision(parent) < committed < revision < 2**53:
         raise StaleRevision
-    proof = _check_merge(db, actor, project, edit, parent, current, revision, recover=committed)
+    proof, _ = _check_merge(
+        db, actor, project, edit, parent, current, revision, merge_titles=merge_titles, recover=committed,
+    )
     if proof is None:
         raise StaleRevision
     return proof
 
 
 def commit_edit(
-    db: sqlite3.Connection, actor: str, project: str, fields: dict, match: list[str], *, merge: bool = False,
+    db: sqlite3.Connection, actor: str, project: str, fields: dict, match: list[str],
+    *, merge: bool = False, merge_titles: bool = False,
 ) -> tuple[bytes, str, int]:
     """The gateway holds the catalog writer from session check through receipt."""
     roles.require(db, actor, project, "editTimeline")
@@ -650,7 +849,16 @@ def commit_edit(
         # return an obsolete snapshot after another person has edited.
         if receipt["revision"] > revision:
             raise catalog.CatalogError("Missing committed revision")
-        return *_snapshot(document, revision), receipt["revision"]
+        raw, tag = _snapshot(document, revision)
+        # A lost reply to a merged edit can still be the head. Its
+        # receipt alone cannot attest a rename that preceded the edit.
+        if receipt["revision"] == revision and merge and crossed_title(db, project, match[0], tag):
+            proof, _ = _check_merge(
+                db, actor, project, edit, match[0], raw, revision, merge_titles=merge_titles, recover=revision,
+            )
+            if proof != tag:
+                raise StaleRevision
+        return raw, tag, receipt["revision"]
 
     base = edit["baseRevision"]
     current, current_tag = _snapshot(document, revision)
@@ -658,16 +866,42 @@ def commit_edit(
         raise StaleRevision
     if (not merge or submitted == revision) and match[0] != current_tag:
         raise StaleRevision
+    required_from = revision
     if base < revision:
         if merge:
-            _check_merge(db, actor, project, edit, match[0], current, revision)
+            # A changed control needs a verified comparison. When endpoints
+            # match, try the ordinary merge first so independent edits can save.
+            kind = edit["kind"]
+            changed = kind in timeline_edits.SETTINGS and float(_clip(document, edit)[kind]) != edit["before"]
+            try:
+                _, required_from = _check_merge(
+                    db, actor, project, edit, match[0], current, revision, merge_titles=merge_titles, compare=changed,
+                )
+            except EditConflict:
+                raise
+            except StaleRevision:
+                # A hidden reset or queued opposite trim needs the stronger
+                # receipt proof. This path never authorizes a write.
+                if not changed:
+                    _check_merge(
+                        db, actor, project, edit, match[0], current, revision, merge_titles=merge_titles, compare=True,
+                    )
+                raise
         elif db.execute(
-            "SELECT COUNT(*) FROM timeline_edits WHERE project_id=? AND actor_id=? AND revision>? AND revision<=?",
+            "SELECT COUNT(*) FROM timeline_edits WHERE project_id=? AND actor_id=? AND revision>? AND revision<=? "
+            "AND edit_id NOT GLOB 'title:*'",
             (project, actor, base, revision),
         ).fetchone()[0] != revision - base:
             raise StaleRevision
     _apply(document, edit)
     raw, tag = save(db, actor, document, project, current_tag, from_editor=True)
+    # Saving prunes expired snapshots in this transaction. Roll back if
+    # that would strand a retry or the next gesture in the same queue.
+    if required_from < revision and db.execute(
+        "SELECT COUNT(*) FROM story_versions WHERE project_id=? AND revision>=? AND revision<?",
+        (project, required_from, revision),
+    ).fetchone()[0] != revision - required_from:
+        raise StaleRevision
     db.execute(
         "INSERT INTO timeline_edits (project_id, actor_id, edit_id, intent, parent_etag, revision) "
         "VALUES (?,?,?,?,?,?)", (*key, intent, match[0], revision + 1),
