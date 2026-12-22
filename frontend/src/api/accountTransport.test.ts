@@ -121,3 +121,17 @@ it('never reads or persists private media in the legacy cache, even after remova
   expect(get).not.toHaveBeenCalled();
   expect(set).not.toHaveBeenCalled();
 });
+
+it('opts in to verified renames only when the editor can reconcile the result', async () => {
+  const { accountRequest } = await import('./accounts');
+  request.mockImplementation(async () => new Response('{}'));
+  const merge = { projectId: 's', editBase: '"r1"' };
+  const edit = 'projects/s/edits';
+  await accountRequest(edit, 'POST', '{}', undefined, account.id, merge);
+  await accountRequest(edit, 'POST', '{}', undefined, account.id, { ...merge, recoverEdit: true });
+  await accountRequest(edit, 'POST', '{}', undefined, account.id, { projectId: 's', ifMatch: '"r1"' });
+  await accountRequest('projects/s/takes/t/place', 'POST', '{}', undefined, account.id, merge);
+  const sent = request.mock.calls.map(([, options]) => new Headers(options?.headers));
+  expect(sent.map(h => h.get('X-Story-Title-Merge'))).toEqual(['1', '1', null, null]);
+  expect(sent.map(h => h.get('X-Story-Base'))).toEqual(['"r1"', '"r1"', null, '"r1"']);
+});

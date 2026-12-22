@@ -186,6 +186,15 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   a reply is missing. A repeated live snapshot leaves playback alone.
 - A second queued edit now checks changes made in another tab on the
   same account, even when that tab restored the earlier value.
+- Reopen the same project and browser profile to recover pending
+  timeline edits. Verified renames keep the new title. A device save
+  warning appears if the latest change could not be stored locally.
+- Resolve competing gains, fades, moves and trims online or when
+  syncing offline work.
+  Preserve independent edits and matching choices across retries,
+  including a lost reply after a move or trim.
+- Renew authorized downloads after syncing and keep interrupted
+  downloads incomplete until they include the last confirmed revision.
 - Private generation shows how many of your earlier requests are still
   queued and updates when they start or are cancelled. A worker keeps
   its generation slot until its provider thread exits.

@@ -2,10 +2,12 @@ import { accountRequest, currentSession, type Project } from './accounts';
 import { accountSignal, beginLibraryCheck, currentLibraryCheck, inspectionSignal, lockDownloads, pausePlayback } from './accountScope';
 import { retireWithdrawn } from './offlineLibrary';
 import { newId } from '../lib/id';
+import { resumeEdits, type OnlineJournal } from './onlineJournal';
+import { combineTiming, laterTiming, rightTrimGroup } from './offlineTiming';
 import { RecordingError } from '../engine/ClipAudioError';
 import store, { timelineLocked, type Placement, type PositionChoice, type ProjectState } from '../store/useProjectStore';
 import {
-  applyEdit, changesTiming, combineEdges, compatibleChanges, sameTiming, timingOf, type TimelineEdit,
+  applyEdit, changesTiming, compatibleChanges, sameTiming, timingOf, type ClipTiming, type TimelineEdit,
 } from '../store/timelineEdits';
 import type { Take } from './privateTakes';
 import { draftEditNumber, hasPendingDrafts } from '../store/useDrafts';
@@ -78,7 +80,9 @@ async function request(
     .catch(() => { throw new Error('Could not reach Projects. Try again.'); });
   const marker = response.headers.get('X-Story-Conflict');
   const comparison = response.status === 412 && !!editBase &&
-    (marker === 'move' || marker === 'timing' || marker === 'edges');
+    (marker === 'move' || marker === 'timing' || marker === 'move-return' ||
+      marker === 'timing-return' || marker === 'edges' ||
+      marker === 'setting' || marker === 'setting-return');
   if (response.status === 409 || (response.status === 412 && !comparison)) changed();
   if (response.status === 401 || response.status === 403) throw new Error('Check your access to this project.');
   if (!response.ok && method === 'PUT') throw new Error('Save unconfirmed. Use Retry save to check the server and try again.');
@@ -240,9 +244,14 @@ export function timeline(data: unknown, expected: string): Timeline {
 }
 
 export function hasLocalEdits() {
-  const { project, server } = store.getState();
-  return hasPendingDrafts() || (server ? project !== server.clean : project.clips.length > 0);
+  const { project, server, deviceError, cleaningDevice } = store.getState();
+  return !!(deviceError || cleaningDevice) || hasPendingDrafts() ||
+    (server ? project !== server.clean : project.clips.length > 0);
 }
+
+// The journal restores the original parent for retries. A replay may
+// prove an older commit but must never roll back the story we just read.
+const reopened = new WeakMap<OnlineJournal, { revision: number; etag: string; project: Timeline }>();
 
 export async function openProject(item: LibraryProject, signal: AbortSignal): Promise<boolean> {
   if (!id(item.id) || item.state === 'trash' || item.role === 'listener') throw new Error('Timeline access is required.');
@@ -259,7 +268,7 @@ export async function openProject(item: LibraryProject, signal: AbortSignal): Pr
   if ((previous.saving || hasLocalEdits()) && !window.confirm(warning)) return false;
   const { data, response, actor, scope } = await request(`projects/${item.id}`, 'GET', signal);
   const project = timeline(data, item.id);
-  const server = { accountId: actor.id, id: item.id, clean: project, ...version(response),
+  const server: NonNullable<ProjectState['server']> = { accountId: actor.id, id: item.id, clean: project, ...version(response),
     liveVisit: response.headers.get('X-Story-Live') === '1' ? Symbol() : undefined,
     watchRole: response.headers.get('X-Story-Watch') === '1',
     activity: response.headers.get('X-Story-Activity') === '1',
@@ -277,8 +286,39 @@ export async function openProject(item: LibraryProject, signal: AbortSignal): Pr
     item.id === previous.server.id || current.server.id !== previous.server.id ||
     current.server.accountId !== previous.server.accountId || current.server.role !== previous.server.role ||
     current.server.revision <= previous.server.revision)) return false;
+  const local = await resumeEdits(server, scope, queuedBases, queuedTiming);
+  const changed = () => scope.aborted || signal.aborted || store.getState().server !== current.server ||
+    store.getState().project !== current.project || draftEditNumber() !== draftEdits;
+  try {
+    if (!changed() && current.server?.journal && (current.pendingEdits.length || current.deviceError || current.cleaningDevice)) {
+      await current.server.journal.discard();
+    }
+  } catch (error) {
+    local?.journal?.close();
+    throw error;
+  }
+  if (changed()) {
+    local?.journal?.close();
+    // A newer action superseded the switch. Its current queue still owns
+    // this tab, including any gestures made while IndexedDB was busy.
+    const latest = store.getState();
+    if (latest.server?.journal === current.server?.journal && !scope.aborted) latest.server?.journal?.write(latest);
+    scope.throwIfAborted();
+    signal.throwIfAborted();
+    return false;
+  }
+  server.journal = local?.journal;
+  server.journalIssue = local?.issue;
+  const restored = local?.restored;
+  if (restored) {
+    if (server.journal) reopened.set(server.journal, { revision: server.revision, etag: server.etag, project });
+    server.clean = restored.clean;
+    server.etag = restored.etag;
+    server.revision = restored.revision;
+  }
   pausePlayback();
-  store.setState({ project, server, gesture: undefined, pendingEdits: [], playing: false, selectedClipId: undefined });
+  store.setState({ project: restored?.project ?? project, server, gesture: undefined,
+    pendingEdits: restored?.pendingEdits ?? [], playing: false, selectedClipId: undefined });
   return true;
 }
 
@@ -319,7 +359,10 @@ export async function renameProject(item: LibraryProject, name: string, signal: 
   }
   const { server: opened, saving, saveError } = store.getState();
   if (opened?.id === item.id) {
-    if (opened.position) throw new Error('Choose a clip position in Editor before renaming this project.');
+    if (opened.position) {
+      const what = opened.position.timing ? 'timing' : opened.position.setting ? 'setting' : 'position';
+      throw new Error(`Choose a clip ${what} in Editor before renaming this project.`);
+    }
     if (opened.placement && timelineLocked(opened)) {
       throw new Error('Resolve the placement or reopen this project before renaming it.');
     }
@@ -448,29 +491,110 @@ function replay(project: Timeline, edits: readonly TimelineEdit[]): Timeline {
   for (const edit of edits) {
     const clip = clips.get(edit.clipId);
     if (!clip || edit.projectId !== project.id) changed();
-    clips.set(clip.id, applyEdit(clip, edit));
+    clips.set(clip.id, applyEdit({ ...clip, ...queuedTiming.get(edit) }, edit));
   }
   return { ...project, clips: [...clips.values()] };
 }
 
-// Keeping the saved position creates no receipt of our own. The next
+// Keeping the saved value creates no receipt of our own. The next
 // queued edit still needs its original tag so the writer can check every
 // intervening change, including a value that changed and changed back.
 const queuedBases = new WeakMap<TimelineEdit, string>();
 
+// A merged prefix can already contain a competing cut. Replaying the
+// unsent trim on those new bounds would silently change the local choice.
+// Keep only the first affected gesture's original numeric placement and
+// parent. The gateway still has to prove any compatible opposite edges.
+const queuedTiming = new WeakMap<TimelineEdit, ClipTiming>();
+
+function retainTiming(
+  before: Timeline, snapshot: Timeline, queue: readonly TimelineEdit[], parent: string, acknowledged?: TimelineEdit,
+) {
+  const pending = new Map<string, TimelineEdit>();
+  for (const edit of queue) {
+    if (changesTiming(edit) && !pending.has(edit.clipId)) pending.set(edit.clipId, edit);
+  }
+  if (!pending.size) return;
+  const allowed = compatibleChanges(before.clips, snapshot.clips, queue);
+  const coupled = new Set(queue.filter(e => e.kind === 'trimStart' || e.kind === 'timing').map(e => e.clipId));
+  for (const [i, clip] of before.clips.entries()) {
+    const edit = pending.get(clip.id);
+    if (!edit || queuedTiming.has(edit) || sameTiming(allowed[i], snapshot.clips[i])) continue;
+    // A standalone move already carries its full original start.
+    if (edit.kind === 'move' && !coupled.has(clip.id) && clip.offset === snapshot.clips[i].offset) continue;
+    queuedTiming.set(edit, timingOf(clip));
+    // A local move has already established the trim's starting point.
+    // Its own receipt must be in the parent chain for the comparison.
+    if (acknowledged?.clipId === edit.clipId && changesTiming(acknowledged)) continue;
+    if (!queuedBases.has(edit) && edit.baseRevision <= parseVersion(parent).revision) queuedBases.set(edit, parent);
+  }
+}
+
+// A gesture made while a replacement is in flight depends on that
+// replacement. An older queued parent between them skips its receipt.
+function retainOrderedParent(edit: TimelineEdit, rest: readonly TimelineEdit[], receipt: string) {
+  if (!rest.length || !queuedBases.has(rest[0])) return;
+  const next = rest.find(e => {
+    if (e.clipId !== edit.clipId) return false;
+    if (e.kind === edit.kind) return true;
+    // As in timeline_edits.independent, only a move and an end trim
+    // commute. A left trim or full timing choice depends on both.
+    return changesTiming(edit) && changesTiming(e) &&
+      (edit.kind === 'trimStart' || edit.kind === 'timing' || e.kind === 'trimStart' || e.kind === 'timing');
+  });
+  if (next && !queuedBases.has(next)) queuedBases.set(next, receipt);
+}
+
+// A move and a right trim can have separate parents after a choice.
+// The next left trim depends on both. Only two adjacent local receipts
+// prove its starting geometry. A gap still needs the gateway comparison.
+function joinLocalCuts(
+  server: NonNullable<ProjectState['server']>, edit: TimelineEdit, rest: TimelineEdit[], clean: Timeline,
+  receipt: ReturnType<typeof parseVersion>,
+) {
+  if ((edit.kind !== 'trimEnd' && edit.kind !== 'move') || receipt.revision !== server.revision + 1) return;
+  const index = rest.findIndex(e => e.clipId === edit.clipId && changesTiming(e));
+  const left = rest[index];
+  if (left?.kind !== 'trimStart' || edit.baseRevision >= left.baseRevision || left.baseRevision + 1 !== server.revision ||
+    !queuedBases.has(edit) || queuedBases.get(left) !== server.etag || queuedTiming.has(left)) return;
+  const clip = clean.clips.find(c => c.id === left.clipId);
+  if (!clip || clip.offset !== left.before || (edit.kind === 'move' ? clip.start : clip.duration) !== edit.after) return;
+  // The left gesture has never been sent. Journal its complete placement
+  // with a fresh ID before the next POST, just like a verified edge merge.
+  rest[index] = { ...left, editId: newId(), kind: 'timing', baseRevision: receipt.revision,
+    before: timingOf(clip), after: timingOf(applyEdit(clip, left)) };
+  // A queued control or a later rename can advance the displayed story
+  // without changing the receipt that proved this exact placement.
+  queuedBases.set(rest[index], receipt.etag);
+}
+
 function applyPosition(server: NonNullable<ProjectState['server']>, choice: PositionChoice, useMine: boolean) {
   const { snapshot, etag, revision, clipId } = choice;
   const { project, pendingEdits } = store.getState();
-  // Keep controls and other clips in their original order. A timing
-  // comparison covers the entire displayed cut, including queued trims.
-  const queue = pendingEdits.filter(e => e.clipId !== clipId || !(choice.timing ? changesTiming(e) : e.kind === 'move'));
+  // Only the displayed value is resolved, including subsequent edits to it.
+  const local = project.clips.find(c => c.id === clipId);
+  if (!local) changed();
+  const first = pendingEdits[0];
+  const endOnly = choice.timing && rightTrimGroup(first, laterTiming(pendingEdits, first), local, choice.saved);
+  const queue = pendingEdits.filter(e => e.clipId !== clipId ||
+    (choice.timing ? !changesTiming(e) || (endOnly && e.kind === 'move') : e.kind !== (choice.setting ?? 'move')));
+  const parent = queuedBases.get(first) ?? server.etag;
+  retainTiming(server.clean, snapshot, queue, parent);
+  // A replacement starts at the saved version. Its parent can include
+  // a different device's edits under the same account. Don't attribute
+  // those to this queue, even when a control changed and changed back.
+  if (queue.length && queue[0].baseRevision <= parseVersion(parent).revision && !queuedBases.has(queue[0])) {
+    queuedBases.set(queue[0], parent);
+  }
   if (useMine) {
     const key = { projectId: server.id, clipId, editId: newId(), baseRevision: revision };
-    queue.unshift(choice.timing
-      ? { ...key, kind: 'timing', before: choice.saved, after: choice.mine }
-      : { ...key, kind: 'move', before: choice.saved, after: choice.mine });
-  } else if (queue.length) {
-    queuedBases.set(queue[0], queuedBases.get(pendingEdits[0]) ?? server.etag);
+    if (choice.timing && endOnly) {
+      queue.unshift({ ...key, kind: 'trimEnd', before: choice.saved.duration, after: choice.mine.duration });
+    } else {
+      queue.unshift(choice.timing
+        ? { ...key, kind: 'timing', before: choice.saved, after: choice.mine }
+        : { ...key, kind: choice.setting ?? 'move', before: choice.saved, after: choice.mine });
+    }
   }
   const working = replay(snapshot, queue);
   pausePlayback();
@@ -481,7 +605,7 @@ function applyPosition(server: NonNullable<ProjectState['server']>, choice: Posi
 
 export async function choosePosition(choice: PositionChoice, use: 'mine' | 'saved') {
   const { server, project } = store.getState();
-  if (!server || server.liveStopped || server.position !== choice || choice.checking ||
+  if (!server || server.liveStopped || server.role === 'viewer' || server.position !== choice || choice.checking ||
     server.accountId !== account().id) return;
   const scope = accountSignal();
   // Claim before the read. Even a double click can only authorize one change.
@@ -493,9 +617,10 @@ export async function choosePosition(choice: PositionChoice, use: 'mine' | 'save
     if (!active()) return;
     const next = version(response);
     const received = timeline(data, server.id);
-    if (next.role !== server.role || next.revision < choice.revision) changed();
+    if (response.headers.has('Content-Range') || response.headers.has('X-Story-Conflict') ||
+      next.role !== server.role || next.revision < choice.revision) changed();
     if (next.revision > choice.revision) {
-      // An old click must never approve an unseen position. Ask the writer
+      // An old click must never approve an unseen value. Ask the writer
       // to check the original edit against the full intervening history again.
       store.setState({ server: { ...server, position: undefined } });
       return;
@@ -508,40 +633,95 @@ export async function choosePosition(choice: PositionChoice, use: 'mine' | 'save
   }
 }
 
-function comparePosition(state: ProjectState, snapshot: Timeline, next: ReturnType<typeof version>, marker: string) {
+// The gateway proves the submitted gesture, not the unsent suffix.
+// Confirm unexpected overlapping changes with a separate read before
+// replaying local intent. A proven historical receipt may have since
+// been superseded even on the same field. A current receipt may not.
+async function confirmOverlap(
+  state: ProjectState, allowed: Timeline, snapshot: Timeline, next: ReturnType<typeof version>, signal: AbortSignal,
+  historical = false,
+) {
+  const { server, pendingEdits } = state;
+  if (!server) changed();
+  const clips = compatibleChanges(allowed.clips, snapshot.clips, historical ? [] : [pendingEdits[0]]);
+  if (!sameTimeline(snapshot, { ...allowed, clips })) changed();
+  const { data, response } = await request(`projects/${server.id}`, 'GET', signal);
+  const current = version(response);
+  const latest = store.getState();
+  if (latest.server !== server || latest.project !== state.project || latest.pendingEdits !== pendingEdits ||
+    latest.gesture || response.headers.has('Content-Range') || response.headers.has('X-Story-Conflict') ||
+    current.etag !== next.etag || current.role !== next.role || !sameTimeline(snapshot, timeline(data, server.id))) changed();
+}
+
+async function comparePosition(
+  state: ProjectState, snapshot: Timeline, next: ReturnType<typeof version>, marker: string, signal: AbortSignal,
+) {
   const { server, project, pendingEdits } = state;
   const edit = pendingEdits[0];
-  if (!server || !changesTiming(edit)) changed();
+  if (!server) changed();
   const { clipId } = edit;
   const clean = server.clean;
-  const base = clean.clips.find(c => c.id === clipId);
+  const source = clean.clips.find(c => c.id === clipId);
   const local = project.clips.find(c => c.id === clipId);
   const remote = snapshot.clips.find(c => c.id === clipId);
-  if (!base || !local || !remote || sameTiming(base, remote)) changed();
-  const positionOnly = marker === 'move';
-  if (positionOnly && (edit.kind !== 'move' || remote.start === edit.before ||
-    pendingEdits.some(e => e.clipId === clipId && e.kind === 'trimStart'))) changed();
-  // Validate every field outside the dispute, including the recording.
-  const disputed = positionOnly ? { start: remote.start } : timingOf(remote);
-  const allowed = compatibleChanges(clean.clips, snapshot.clips, pendingEdits)
-    .map(c => c.id === clipId ? { ...c, ...disputed } : c);
-  if (!sameTimeline(snapshot, { ...clean, clips: allowed }) ||
-      !sameTimeline(project, replay(clean, pendingEdits))) changed();
+  if (!source || !local || !remote) changed();
+  const base = { ...source, ...queuedTiming.get(edit) };
   const details = { clipId, label: local.label || 'Untitled clip',
     etag: next.etag, revision: next.revision, snapshot };
-  // Two end trims can disagree about duration after a separate move.
-  // Neither right handle has authority to put the clip back where it was.
-  const endOnly = pendingEdits.every(e => e.clipId !== clipId || !changesTiming(e) || e.kind === 'trimEnd');
-  const mine = endOnly && remote.offset === base.offset
-    ? { ...timingOf(local), start: remote.start } : timingOf(local);
-  const choice: PositionChoice = positionOnly
-    ? { ...details, mine: local.start, saved: remote.start }
-    : { ...details, timing: true, mine, saved: timingOf(remote) };
+  let disputed: Partial<Clip>;
+  let choice: PositionChoice;
+  if (marker === 'setting' || marker === 'setting-return') {
+    const setting = edit.kind;
+    if (setting !== 'gain' && setting !== 'fadeIn' && setting !== 'fadeOut') changed();
+    const mine = local[setting];
+    const saved = remote[setting];
+    // A previous merge may have brought in this value after the
+    // gesture began. The gateway checks the earlier before value.
+    // The original value can also be an intentional later reset. It
+    // requires a proved round trip and a fresh comparison, never a write.
+    const returned = marker === 'setting-return';
+    if (mine === undefined || saved === undefined || returned !== (saved === edit.before) ||
+      (returned && next.revision - edit.baseRevision < 2) ||
+      (edit.baseRevision === server.revision && base[setting] !== edit.before)) changed();
+    disputed = { [setting]: saved };
+    choice = { ...details, setting, saved, mine };
+  } else {
+    const returned = marker === 'move-return' || marker === 'timing-return';
+    const position = marker === 'move' || marker === 'move-return' ||
+      (marker === 'timing-return' && edit.kind === 'move');
+    if (!changesTiming(edit) || (returned && next.revision - edit.baseRevision < 2)) changed();
+    if (marker === 'timing-return' && !sameTiming(base, remote)) changed();
+    if (!returned && sameTiming(base, remote) &&
+      !(marker === 'move' && edit.baseRevision < server.revision)) changed();
+    const coupled = pendingEdits.some(e => e.clipId === clipId && e.kind === 'trimStart');
+    if (position && (edit.kind !== 'move' || returned !== (remote.start === edit.before) ||
+      remote.offset !== base.offset)) changed();
+    // A following left trim also moves the start. A position-only
+    // replacement would replay the displacement a second time.
+    if (position && !coupled) {
+      disputed = { start: remote.start };
+      choice = { ...details, mine: local.start, saved: remote.start };
+    } else {
+      // Two end trims can disagree about duration after a separate move.
+      // Neither right handle has authority to put the clip back where it was.
+      const right = rightTrimGroup(edit, laterTiming(pendingEdits, edit), base, remote);
+      const mine = right?.mine ?? timingOf(local);
+      choice = { ...details, timing: true, mine, saved: timingOf(remote) };
+      disputed = choice.saved;
+    }
+  }
+  // Validate every field outside the dispute, including the recording.
+  const allowed = compatibleChanges(clean.clips, snapshot.clips, pendingEdits)
+    .map(c => c.id === clipId ? { ...c, ...disputed } : c);
+  if (!sameTimeline(project, replay(clean, pendingEdits))) changed();
+  const compared = { ...clean, name: snapshot.name, clips: allowed };
+  if (!sameTimeline(snapshot, compared)) {
+    await confirmOverlap(state, compared, snapshot, next, signal);
+  }
   if (choice.timing && marker === 'edges') {
-    const joint = combineEdges(base, edit, remote);
-    // A later drag can change the intended bounds while the first is in
-    // flight. Compare the latest local cut instead of replacing that work.
-    if (joint && !pendingEdits.slice(1).some(e => e.clipId === clipId && changesTiming(e))) {
+    // Settle the final cut, including every later drag on that clip.
+    const joint = combineTiming(base, edit, laterTiming(pendingEdits, edit), remote);
+    if (joint) {
       return applyPosition(server, { ...choice, mine: joint }, !sameTiming(joint, remote));
     }
   }
@@ -556,7 +736,8 @@ function comparePosition(state: ProjectState, snapshot: Timeline, next: ReturnTy
 export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<void> {
   const { project, server, pendingEdits } = store.getState();
   if (server?.position) return;
-  if (!server || server.liveStopped || server.accountId !== account().id || server.role === 'viewer' ||
+  if (!server || server.liveStopped || server.journalIssue === 'unavailable' ||
+    server.accountId !== account().id || server.role === 'viewer' ||
     project.id !== server.id ||
     (retry && retry.sent.id !== server.id)) {
     throw new Error('You need editing access to save.');
@@ -590,14 +771,14 @@ export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<v
     // can accept a historical edit base instead of a current precondition.
     const merge = server.mergeEdits;
     const base = queuedBases.get(edit) ?? server.etag;
-    const recover = !!merge && !!retry;
+    const recover = !!merge && (!!retry || edit === server.journal?.recovered);
     const { data, response } = await request(`${path}/edits`, 'POST', signal, edit,
       merge ? undefined : server.etag, server.id, merge ? base : undefined, recover);
     if (!active()) return;
     const conflict = response.status === 412;
     const next = version(response, conflict ? 412 : 200);
-    if (!conflict && response.headers.has('X-Story-Conflict')) invalid();
-    if (next.role !== server.role || next.revision <= server.revision) changed();
+    if (response.headers.has('Content-Range') || (!conflict && response.headers.has('X-Story-Conflict'))) invalid();
+    if (next.role !== server.role || next.revision < server.revision) changed();
     // On an exact replay the gateway can prove the original commit
     // while returning a newer story. Never infer this from a gap alone.
     const tag = response.headers.get('X-Story-Committed-ETag');
@@ -608,6 +789,20 @@ export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<v
       response.headers.get('X-Story-Edit-Revision') !== (conflict ? null : String(committed?.revision ?? next.revision)) ||
       (merge && response.headers.get('X-Story-Base') !== base)) invalid();
     const received = timeline(data, project.id);
+    const opened = server.journal && reopened.get(server.journal);
+    if (opened && (next.revision < opened.revision || (next.revision === opened.revision &&
+      (next.etag !== opened.etag || !sameTimeline(received, opened.project))))) changed();
+    // Only a gateway-verified title history can change the name. Bind
+    // that proof to this snapshot, leaving all other metadata checks intact.
+    const titleTag = response.headers.get('X-Story-Title-ETag');
+    if (titleTag !== null && (!merge || titleTag !== next.etag ||
+      next.revision <= parseVersion(base).revision + (conflict ? 0 : 1))) invalid();
+    if (received.name !== server.clean.name && titleTag === null) changed();
+    // An acknowledged prefix can already contain a peer's setting or
+    // position. Only an exact comparison for an older queued intent can
+    // reuse the same revision. A write must always advance the revision.
+    if (next.revision === server.revision && (!conflict || edit.baseRevision >= server.revision ||
+      next.etag !== server.etag || !sameTimeline(received, server.clean))) changed();
     const advanced = next.revision > server.revision + 1;
     if (advanced || conflict) {
       if (!merge) changed();
@@ -619,33 +814,45 @@ export async function saveProject(signal: AbortSignal, retry?: Retry): Promise<v
     // the final snapshot alone cannot retire a later, unsent gesture.
     const state = store.getState();
     if (state.pendingEdits[0] !== edit) changed();
-    if (conflict) return comparePosition(state, received, next, response.headers.get('X-Story-Conflict')!);
+    if (conflict) return comparePosition(state, received, next, response.headers.get('X-Story-Conflict')!, signal);
     const rest = state.pendingEdits.slice(1);
+    // Check the original queue before joining any unsent gestures.
+    if (advanced && !sameTimeline(replay(expected, rest), state.project)) changed();
+    joinLocalCuts(server, edit, rest, expected, committed ?? next);
     if (advanced) {
-      // Check the whole response, including media and immutable metadata.
-      // A queued change may have become incompatible during this request.
-      if (!sameTimeline(replay(expected, rest), state.project)) changed();
-      const allowed = compatibleChanges(expected.clips, received.clips, committed ? rest : state.pendingEdits);
-      if (!sameTimeline(received, { ...expected, clips: allowed })) {
+      // The receipt must match the submitted edit. Keep queued settings
+      // as independent intents with their original before values, even
+      // when a peer already changed them in this merged receipt.
+      const protectedEdits = committed ? rest : [edit, ...rest.filter(changesTiming)];
+      const allowed = { ...expected, name: received.name,
+        clips: compatibleChanges(expected.clips, received.clips, protectedEdits) };
+      if (!sameTimeline(received, allowed)) {
         // If the first commit immediately followed our clean snapshot,
         // we know its entire body. Resume there so the next unsent edit
         // can get its own conflict check without losing either intention.
-        if (!committed || committed.revision !== server.revision + 1 || !rest.length ||
-          !sameTimeline(received, { ...expected, clips: compatibleChanges(expected.clips, received.clips, []) })) changed();
-        store.setState({ server: { ...server, ...committed, clean: expected }, pendingEdits: rest });
-        return;
+        if (!rest.length) changed();
+        if (committed && committed.revision === server.revision + 1) {
+          if (!sameTimeline(received, { ...allowed, clips: compatibleChanges(expected.clips, received.clips, []) })) changed();
+          retainOrderedParent(edit, rest, committed.etag);
+          store.setState({ server: { ...server, ...committed, clean: expected }, pendingEdits: rest });
+          return;
+        }
+        await confirmOverlap(state, allowed, received, next, signal, !!committed);
       }
+      retainOrderedParent(edit, rest, committed?.etag ?? next.etag);
+      retainTiming(expected, received, rest, base, edit);
       const working = replay(received, rest);
       pausePlayback();
       if (!active()) return;
       if (store.getState().project !== state.project) changed();
       // Another device on this account can have changed a field and
       // changed it back. Check the next edit from our actual receipt.
-      if (committed && rest.length) queuedBases.set(rest[0], committed.etag);
+      if (committed && rest.length && !queuedBases.has(rest[0])) queuedBases.set(rest[0], committed.etag);
       store.setState({ server: { ...server, ...next, clean: received },
         project: working, pendingEdits: rest, playing: false });
       return;
     }
+    retainOrderedParent(edit, rest, next.etag);
     const clean = !rest.length && sameTimeline(state.project, expected) ? state.project : expected;
     store.setState({ server: { ...server, ...next, clean }, pendingEdits: rest });
     return;

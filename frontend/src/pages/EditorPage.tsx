@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { currentSession } from '../api/accounts';
 import { pausePlayback } from '../api/accountScope';
@@ -9,7 +10,7 @@ import useProjectStore, { timelineLocked } from '../store/useProjectStore';
 import GenerationPanel from '../components/GenerationPanel';
 import Timeline from '../components/Timeline';
 import PrivateDrafts from '../components/PrivateDrafts';
-import { hasPendingDrafts } from '../store/useDrafts';
+import { draftEditNumber, hasPendingDrafts } from '../store/useDrafts';
 
 export default function EditorPage({ reconnecting }: { reconnecting: boolean }) {
   const server = useProjectStore(s => s.server);
@@ -39,22 +40,45 @@ function StoryEditor({ reconnecting }: { reconnecting: boolean }) {
   const server = useProjectStore(s => s.server)!;
   const saving = useProjectStore(s => s.saving);
   const failure = useProjectStore(s => s.saveError);
+  const deviceError = useProjectStore(s => s.deviceError);
+  const cleaning = useProjectStore(s => s.cleaningDevice);
+  const [closeError, setCloseError] = useState('');
+  const [closing, setClosing] = useState(false);
   const dirty = server.clean !== project;
   const viewer = server.role === 'viewer';
   const phase = server.placement?.phase;
   const choice = server.position;
+  const setting = choice && !choice.timing && choice.setting;
+  const label = setting && { gain: 'gain', fadeIn: 'fade in', fadeOut: 'fade out' }[setting];
+  const prompt = label ? 'Choose ' + label : 'Choose a clip position';
+  const unit = setting === 'gain' ? '' : ' s';
   const sync = server.restoring ? 'Restoring version…' :
     phase === 'pending' ? 'Adding to timeline…' : phase === 'retry' ? 'Placement unconfirmed' :
     phase === 'changed' || phase === 'denied' ? 'Reopen project' :
-    choice ? (choice.checking ? 'Checking saved clip…' : choice.timing ? 'Choose clip timing' : 'Choose a clip position') :
-    saving ? 'Saving…' : dirty ? 'Unsaved edits' : 'Synced to server';
+    choice ? (choice.checking ? 'Checking saved clip…' : choice.timing ? 'Choose clip timing' : prompt) :
+    deviceError ? 'Device save failed' : saving || cleaning ? 'Saving…' :
+    dirty ? 'Unsaved edits' : server.journalIssue ? 'Saved version' : 'Synced to server';
   const role = { owner: 'Owner', editor: 'Editor', viewer: 'Viewer' }[server.role];
 
-  function close() {
+  async function close() {
     const privateEdits = hasPendingDrafts();
-    if ((privateEdits || dirty) && !window.confirm(privateEdits
+    if ((privateEdits || dirty || deviceError) && !window.confirm(privateEdits
       ? 'A save may still finish. Discard unsaved private drafts and timeline changes and close this project?'
       : 'Discard unsaved timeline changes and close this project?')) return;
+    if ((dirty || deviceError || cleaning) && server.journal) {
+      const drafts = draftEditNumber();
+      setClosing(true);
+      try { await server.journal.discard(); }
+      catch {
+        setCloseError('Could not discard changes on this device. Keep this tab open and try again.');
+        return;
+      } finally { setClosing(false); }
+      const current = useProjectStore.getState();
+      if (current.server !== server || current.project !== project || draftEditNumber() !== drafts) {
+        if (current.server?.journal === server.journal) server.journal.write(current);
+        return;
+      }
+    }
     pausePlayback();
     useProjectStore.setState(useProjectStore.getInitialState(), true);
   }
@@ -64,7 +88,8 @@ function StoryEditor({ reconnecting }: { reconnecting: boolean }) {
     return <>
       <p role="alert">{reason} Check <Link to="/projects">Projects</Link> before reopening.</p>
       {(dirty || hasPendingDrafts()) && <p>Unsaved changes are hidden in this tab. Closing or reopening discards them.</p>}
-      <button onClick={close}>Close project</button>
+      {closeError && <p role="alert">{closeError}</p>}
+      <button disabled={closing} onClick={close}>Close project</button>
     </>;
   }
   return (
@@ -77,8 +102,20 @@ function StoryEditor({ reconnecting }: { reconnecting: boolean }) {
           </span>
         </div>
         {!viewer && failure && <button onClick={failure.retry}>Retry save</button>}
-        <button disabled={saving} onClick={close}>Close project</button>
+        <button disabled={saving || cleaning || closing} onClick={close}>Close project</button>
       </div>
+      {closeError && <p role="alert">{closeError}</p>}
+      {deviceError && <div role="alert">
+        {dirty ? 'The latest edits are not safe on this device.' : 'Old edits could return on this device.'}
+        {' '}Keep this tab open. <button onClick={deviceError.retry}>Retry device save</button>
+      </div>}
+      {server.journalIssue && <p role="alert">
+        {server.journalIssue === 'unavailable'
+          ? 'Timeline editing is paused. Enable browser storage and reopen this project in a supported browser.'
+          : server.journalIssue === 'additional'
+          ? 'Edits from another tab are still on this device. Finish this save, then reopen the project to recover them.'
+          : 'Edits for a different version remain on this device. They could not be applied. Check version history before restoring.'}
+      </p>}
       {failure && <p className="error" role="alert">{failure.message}</p>}
       {choice?.timing ? (
         <div className="panel position-choice" role="group" aria-label="Choose clip timing">
@@ -106,17 +143,19 @@ function StoryEditor({ reconnecting }: { reconnecting: boolean }) {
           {choice.error && <div className="error" role="alert">{choice.error}</div>}
         </div>
       ) : choice && (
-        <div className="panel position-choice" role="group" aria-label="Choose a clip position">
+        <div className="panel position-choice" role="group" aria-label={prompt}>
           <div className="spacer">
             <strong>{choice.label}</strong>
-            <div className="muted">This clip moved twice. Choose where it should start for everyone.</div>
+            <div className="muted">{label
+              ? `You both changed the ${label}. Choose which value everyone will hear.`
+              : 'This clip moved twice. Choose where it should start for everyone.'}</div>
           </div>
           <div className="row">
             <button disabled={choice.checking} onClick={() => void choosePosition(choice, 'saved')}>
-              Keep saved · {choice.saved} s
+              Keep saved · {choice.saved}{unit}
             </button>
             <button disabled={choice.checking} onClick={() => void choosePosition(choice, 'mine')}>
-              Use mine · {choice.mine} s
+              Use mine · {choice.mine}{unit}
             </button>
           </div>
           {choice.error && <div className="error" role="alert">{choice.error}</div>}

@@ -793,10 +793,29 @@ The editor saves automatically, even if you visit Projects while a save
 is running. New edits made during a save go into the next update. Wait
 for **Synced to server** before closing the tab or signing out.
 If **Unsaved edits** appears, keep the tab open. **Retry save** checks
-whether the last update arrived before sending more changes. If a
-change needs review, the editor keeps your edits in this tab and
-pauses saving the timeline. Review your changes before reopening the story. Confirming
-a reopen discards unsaved edits. A save already sent may still finish.
+whether the last update arrived before sending more changes. If
+**Device save failed** appears, keep this tab open, check available
+browser storage and choose **Retry device save**. This retries the
+local write or cleanup. If **Unsaved edits** remains, choose **Retry
+save** as well. Confirming a discard can remove pending edits.
+A request already sent may still finish.
+
+On a server with edit receipts and merging, each tab keeps a recovery
+queue for the signed-in account and project. This requires IndexedDB
+and Web Locks on HTTPS or localhost. If storage or locks are unavailable,
+or the browser cannot check saved work, timeline editing pauses.
+
+After an unexpected tab closure, sign in with the same account and
+reopen the project in the same browser profile. The editor checks your
+current access and the saved version before replaying each change.
+If several tabs left pending work, finish one recovery and reopen for
+the next. If a queue belongs to a different version, it stays separate.
+Check version history before restoring.
+
+This queue covers timeline edits only. It records edit, clip and audio
+identifiers, version references and numeric changes. Clearing site data
+or losing the device can lose changes that have not reached the server.
+Download the project separately for offline playback and editing.
 
 With catalog 16, moving a clip and shortening its end produce two
 separate revisions. Changes wait in order in the open tab. If the server
@@ -857,9 +876,13 @@ timing** shows both versions. **Start** is the time on the timeline.
 **Duration** is how much of it plays. Select **Keep saved** or **Use
 mine** to choose all three values together. Matching cuts need no choice.
 
-Two adjustments to the same level, a move back to the original start,
-a rename, a whole-project save or an insertion can still interrupt
-a save. Check for **Unsaved edits** before leaving the tab.
+If both Editors choose the same gain or fade, saving continues without a
+prompt. For different values, use **Keep saved** or **Use mine**.
+If someone changes a value and then restores it before you decide, the
+editor can ask again. An independent move can survive a disagreement
+about the end of a clip. A verified project rename keeps its new title.
+A whole-project replacement or missing history can still interrupt a
+save. Check for **Unsaved edits** before leaving the tab.
 
 **Reconnecting to live updates** means the last confirmed version is
 still on screen. Keep the tab open. The editor checks again automatically.
@@ -891,14 +914,24 @@ access without sending story content. A disconnected tab can learn
 about a role change only after contact resumes. Revocation cannot
 recall audio already delivered.
 
-For **Retry save** on an editor that supports merging, forward
-`X-Story-Recover: 1` with the original `X-Story-Base` on
+The browser requests recovery on **Retry save**, when replaying
+the first edit from a recovered queue and when syncing offline edits.
+In merge mode, forward `X-Story-Recover: 1` with the original `X-Story-Base` on
 `POST /api/v1/projects/{id}/edits`. Keep the edit ID and body unchanged.
 If later edits have committed, the gateway checks the intervening
 history and returns the current story and ETag. The original
 `X-Story-Edit-Revision` and `X-Story-Committed-ETag` identify the
 earlier save. A fresh commit or one still at the current version
 needs only the usual receipt.
+
+Forward the browser's `X-Story-Title-Merge: 1` unchanged. The editor
+sends it with `X-Story-Base` on online and reconnecting edits. Strict
+`If-Match` requests and take placement omit it. When a save crosses
+a verified rename, `X-Story-Title-ETag` must match the current ETag
+on success and on marked 412 comparisons. A comparison never confirms
+a save. Check the full story and receipt before retiring an edit.
+Older clients stop at a rename. Missing history or an unverifiable
+rename leaves the edit pending.
 
 Temporary activity uses `POST /api/v1/projects/{id}/activity` with the
 same account and project headers and the current ETag in `If-Match`.
@@ -1044,11 +1077,17 @@ server position in place. Other edits still sync separately. You can
 close this page before choosing. Reopen **Projects** on this device
 to compare again. If the story changes, review the new times.
 
+For a gain, fade or trim conflict, compare the saved and offline
+values. When only the duration differs, queued moves stay separate.
+For a complete timing choice, check the start, source offset and
+duration together. Compatible cuts combine automatically.
+
 A lost reply can leave a change waiting for confirmation. **Refresh**
 retries the original requests, including a choice you already saved.
-Finish syncing that choice before editing offline again. If a conflict
-has no position buttons, keep this browser's data. Changes such as a
-competing left trim may need further work to resolve safely.
+Finish syncing that choice before editing offline again. If the latest
+confirmed version or its history is unavailable, preserve the browser's
+data while investigating. An interrupted refresh must still recover
+the latest confirmed timeline before the download is usable.
 
 If you still have offline access, wait for **Download verified** before
 disconnecting. If the recordings have changed, you may need to
@@ -1574,6 +1613,7 @@ caller has a one-second personal recording registered as `take_1`.
   gesture to `POST /v1/projects/{project_id}/edits`. It includes the
   account and project guards and sends the exact quoted ETag in
   `X-Story-Base`. This permits the gateway to check intervening edits.
+  Clients that verify renames also send `X-Story-Title-Merge: 1`.
   A strict client uses `If-Match` alone. Supplying both returns 412.
   Keep the original request and tag for retries. Check the echoed base,
   edit ID, committed revision, current document and current ETag. A retry
@@ -1589,7 +1629,12 @@ caller has a one-second personal recording registered as `take_1`.
   length and no later local timing gesture needs review. Crossed handles
   and `X-Story-Conflict: timing` show both complete cuts when they differ.
   Other unmarked 412 responses leave changes pending.
-- A combined or chosen cut uses one `timing` edit. Each of `before` and
+- A `setting` comparison covers the specified gain or fade. The
+  `setting-return`, `move-return` and `timing-return` comparisons
+  indicate that an intervening change was reversed. Recheck the
+  compared version before sending another decision.
+- A duration-only decision can use `trimEnd` to preserve a separate
+  move. A complete cut uses one `timing` edit. Each of `before` and
   `after` contains exactly `start`, `offset` and `duration` in seconds.
   Use a fresh ID and set `baseRevision` to the revision in `X-Story-Base`.
   The gateway checks the original cut and any intervening changes before
@@ -2003,7 +2048,8 @@ loads, VRAM use and audio quality are unverified until
 
 **Not built yet:**
 - Mixdown and export.
-- Resolving offline conflicts beyond competing moves and recovering older work when the entire original download is gone.
+- Recovering offline edits when the original base or the history
+  needed to verify it is missing.
 - Undo.
 - The planned LLM director (see [docs/plan.md](docs/plan.md)).
 
