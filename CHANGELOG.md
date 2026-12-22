@@ -9,6 +9,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- After a witnessed shutdown, administrators can prepare a separate
+  offline recovery copy. Accounts need fresh passwords and sharing
+  starts disabled. The original restore remains isolated.
 - Administrators can reapply later deletions, revoked access and withdrawn
   mixes to a separate recovery copy. Old clients stay blocked and the
   report shows how much work could be missing.
