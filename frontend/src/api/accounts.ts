@@ -60,6 +60,9 @@ export async function accountRequest(
   const response = await fetch('/api/v1/' + path, {
     method, body, signal: AbortSignal.any(signals),
     headers,
+    // WebKit can reject both a final heartbeat and the pagehide leave
+    // during navigation. Reserve keepalive for these small presence updates.
+    keepalive: method === 'POST' && !!options?.projectId && path === `projects/${options.projectId}/activity`,
     credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
   });
   if (path !== 'session') {
