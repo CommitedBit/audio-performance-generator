@@ -165,6 +165,8 @@ it.each([401, 403])('removes the loaded mix on a %i access check', async status 
 it.each(['logout', 'close', 'replace', 'reopen', 'access'] as const)('releases the media on %s', async change => {
   await preview();
   const element = audio();
+  // The old preview must disappear before a new approval check finishes.
+  const refresh = change === 'reopen' ? later() : undefined;
   act(() => {
     if (change === 'logout') expireAccount();
     if (change === 'close') button('Close project').click();
@@ -176,6 +178,11 @@ it.each(['logout', 'close', 'replace', 'reopen', 'access'] as const)('releases t
   expect(element.hasAttribute('src')).toBe(false);
   expect(pause).toHaveBeenCalled();
   expect(revoke).toHaveBeenCalledWith('blob:preview');
+  if (refresh) {
+    await act(async () => refresh(approved(null)));
+    expect(section()?.textContent).toContain('No version approved.');
+    expect(audio()).toBeNull();
+  }
 });
 
 it('pauses other playback on listening and pauses this preview without losing it', async () => {
