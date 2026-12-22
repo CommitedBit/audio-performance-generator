@@ -90,6 +90,7 @@ function DraftEditor({ kind, draft, editable }: {
   }
 
   function commitDuration(raw: string) {
+    draft.editingDuration(false);
     setDuration(undefined);
     const seconds = raw === '' ? null : Number(raw);
     if (seconds !== null && (!/^\d+$/.test(raw) || seconds < 1 || seconds > 600)) {
@@ -128,7 +129,10 @@ function DraftEditor({ kind, draft, editable }: {
             <label>Duration (seconds)
               {/* Save the whole number on blur. Saving each digit could turn an invalid 650 into 65. */}
               <input autoComplete="off" inputMode="numeric" placeholder="1–600, optional"
-                value={duration ?? settings.seconds ?? ''} onChange={e => setDuration(e.currentTarget.value)}
+                value={duration ?? settings.seconds ?? ''} onChange={e => {
+                  draft.editingDuration(true);
+                  setDuration(e.currentTarget.value);
+                }}
                 onBlur={e => commitDuration(e.currentTarget.value)} onKeyDown={e => {
                   if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur();
                 }} />

@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { create } from 'zustand';
 import { onAccountChange } from '../api/accountScope';
 import { currentSession } from '../api/accounts';
@@ -96,16 +96,18 @@ async function load(kind: DraftKind, signal: AbortSignal) {
   const slot = slots()[kind];
   if (signal.aborted || !server || slot?.status === 'loading' || slot?.status === 'saving' ||
       slot?.status === 'save-error') return;
-  set(kind, { ...(slot ?? blank), status: 'loading' });
+  const loading: Slot = { ...(slot ?? blank), status: 'loading' };
+  set(kind, loading);
   try {
     const { variants } = await requestDrafts(server.id, server.accountId, kind, signal);
-    if (signal.aborted) return;
+    // A post-take check may already have installed a newer revision.
+    if (signal.aborted || slots()[kind] !== loading) return;
     set(kind, slot?.pending ? { ...slot, variants, status: 'save-error' } :
       selected(variants, slot?.base.id ?? null));
   } catch (error) {
     if (signal.aborted) return;
     if (error instanceof AccessDenied) reset(true);
-    else set(kind, { ...(slot ?? blank), status: 'load-error' });
+    else if (slots()[kind] === loading) set(kind, { ...(slot ?? blank), status: 'load-error' });
   }
 }
 
@@ -137,6 +139,7 @@ async function save(kind: DraftKind, signal: AbortSignal) {
 export default function useDrafts(kind: DraftKind) {
   const { signal, slots: drafts } = useBook();
   const slot = drafts[kind];
+  const pendingDuration = useRef<{ kind: DraftKind; signal: AbortSignal } | undefined>(undefined);
   useEffect(() => {
     if (!slots()[kind]) void load(kind, signal);
   }, [kind, signal]);
@@ -152,6 +155,42 @@ export default function useDrafts(kind: DraftKind) {
     }
     clearTimeout(current.timer);
     set(kind, { ...current, value, status: 'saving', timer: setTimeout(() => void save(kind, signal), 400) });
+  }
+
+  // Duration stays in the editor until blur. It must also protect the
+  // original base from a background read while the writer is typing.
+  function editingDuration(pending: boolean) {
+    pendingDuration.current = pending ? { kind, signal } : undefined;
+  }
+
+  async function checkAfterTake(watch: AbortSignal) {
+    const server = author();
+    const prior = slots()[kind];
+    if (!server || !prior || slot?.status !== 'saved' || prior.base.id !== slot.base.id) return true;
+    // A pending manual refresh can advance the same draft while this
+    // request runs. Compare the response to the latest clean selection.
+    const cleanSelection = () => {
+      const now = slots()[kind];
+      if (watch.aborted || signal.aborted || !now || unsaved(now) ||
+          (now.status !== 'saved' && !(now.status === 'loading' && now === prior)) ||
+          now.base.id !== prior.base.id ||
+          (pendingDuration.current?.kind === kind && pendingDuration.current.signal === signal)) return;
+      return now;
+    };
+    if (!cleanSelection()) return true;
+    try {
+      const { variants } = await requestDrafts(server.id, server.accountId, kind, watch);
+      const latest = cleanSelection();
+      if (!latest) return true;
+      const current = variants.find(v => v.id === slot.base.id);
+      if (!current || current.revision < latest.base.revision) return false;
+      if (current.revision === latest.base.revision) return sameValue(latest.value, current);
+      set(kind, selected(variants, current.id));
+      return true;
+    } catch (error) {
+      if (!watch.aborted && !signal.aborted && error instanceof AccessDenied) reset(true);
+      return !cleanSelection();
+    }
   }
 
   function select(id: string) {
@@ -175,6 +214,6 @@ export default function useDrafts(kind: DraftKind) {
   const visible = slot && status !== 'denied' && status !== 'loading' && status !== 'load-error' ? slot : blank;
   return {
     signal, status, pendingKinds, value: visible.value, selectedId: visible.base.id, variants: visible.variants,
-    update, select, retry, refresh: () => void load(kind, signal),
+    update, editingDuration, checkAfterTake, select, retry, refresh: () => void load(kind, signal),
   };
 }
