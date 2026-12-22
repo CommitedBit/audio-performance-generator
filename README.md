@@ -876,8 +876,9 @@ can play shared recordings but cannot edit. A Listener cannot open
 the timeline or play its individual recordings.
 
 The browser uses same-origin HTTPS through the existing `/api/` proxy.
-Each `GET /api/v1/projects/{id}/live` waits up to eight seconds for a
-change. Forward the session cookie and the `X-Story-Account`,
+Each `GET /api/v1/projects/{id}/live` waits up to 1.2 seconds for a
+change. Short idle waits free connections for saves and reopens when
+a browser cancels a poll during navigation. Forward the session cookie and the `X-Story-Account`,
 `X-Story-Project` and `X-Story-Since` headers. The last contains the
 complete quoted ETag of the confirmed story. Keep responses uncached.
 The supplied nginx configuration already forwards these headers and

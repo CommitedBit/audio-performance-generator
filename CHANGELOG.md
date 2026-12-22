@@ -182,6 +182,9 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   a drag or a stalled save. The server checks access again before
   returning verified project recordings and delayed private job results.
   Downloaded also checks the current role and offline grant on refresh.
+- Release idle live connections sooner so a WebKit reload can finish
+  saving and reopening the story. Allow final activity updates to finish
+  during navigation, and reject incomplete updates without a server error.
 - Retry save can catch up after other Editors change the story while
   a reply is missing. A repeated live snapshot leaves playback alone.
 - A second queued edit now checks changes made in another tab on the

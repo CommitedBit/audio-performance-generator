@@ -10,6 +10,7 @@ from time import monotonic, time
 from fastapi import APIRouter, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from starlette.requests import ClientDisconnect
 from starlette.routing import get_route_path
 
 from . import (
@@ -44,7 +45,9 @@ _DRAFTS = _STORY + "/drafts/{kind}"
 _PLACE = _STORY + "/takes/{audio_id}/place"
 _EDITS = _STORY + "/edits"
 _ACTIVITY = _STORY + "/activity"
-LIVE_WAIT = 8.0
+# Cancelled polls can still occupy WebKit's HTTP/1 connections. Yield
+# those slots to queued saves and reopens after four polling intervals.
+LIVE_WAIT = 1.2
 LIVE_INTERVAL = 0.3
 _LIVE_HEADERS = {
     "X-Story-Live": "1", "X-Story-Activity": "1", "X-Story-Merge": "1",
@@ -609,7 +612,14 @@ async def _serve(request: Request, route: str, project_id: str | None, resource:
         fields = None
         if request.method in ("POST", "PUT"):
             reader = _document_body if route in (PROJECTS, _STORY, _DRAFTS, _EDITS) else json_fields
-            fields = await reader(request)
+            try:
+                fields = await reader(request)
+            except ClientDisconnect:
+                if route != _ACTIVITY:
+                    raise
+                # A closing tab can abandon its final presence update mid-body.
+                # Let the existing visit expire without dispatching a partial update.
+                return error(400, "Incomplete activity update")
             if isinstance(fields, Response):
                 return fields
 

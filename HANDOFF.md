@@ -240,7 +240,7 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
 - **Foundation gaps outside the plan:**
   - Live timelines follow committed versions through the standard
     same-origin proxy. The gateway checks the catalog every 300 ms while
-    idle and renews the request after eight seconds. Multiple saves can
+    idle and returns after 1.2 seconds. Multiple saves can
     arrive as one current snapshot. The client defers updates during
     active gestures and unconfirmed writes. A role change or incompatible
     history stops the editor and requires reopening. Competing changes
