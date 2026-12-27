@@ -1322,8 +1322,11 @@ cannot recall files already downloaded by disconnected devices.
 
 After a witnessed planned shutdown, an administrator with a separately
 retained final catalog can [prepare a private recovery copy](docs/recovery-preparation.md).
-This procedure leaves both restricted directories intact and starts no
-services. If the final state is unknown, keep the recovery isolated.
+Before recording the stop, verify the original encrypted backup on
+the offline recovery machine. The administrator and every participant
+must have matching accounts in that backup and the final catalog.
+This procedure leaves both restricted directories intact and starts
+no services. If the final state is unknown, keep the recovery isolated.
 
 ### Delete a project permanently
 

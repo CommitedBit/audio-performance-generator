@@ -32,12 +32,20 @@ timestamps cannot demonstrate continuity through the final write.
    sidecars. Never discard journals to meet this condition. Keep the final
    copy encrypted at rest and independently retrievable. Treat it as private
    account and project data.
-4. Agree on participating existing logins, in order, including the original
-   full administrator. No participant can change account ID, login, account
-   kind or administrator status. Have all participants available for local
-   console re-enrollment. Existing logins left out will be blocked. There is
-   no late enrollment path in this command. Never reapply an old snapshot
-   over new work.
+4. Agree on the participating logins in order. **Every participant,
+   including the original full administrator, must be enrolled in both the
+   backup and the final catalog** with the same account ID, login, account
+   kind and administrator status. Passwords may have changed. A login added
+   after the backup cannot participate. Resolve any mismatch with the owner
+   at the witnessed stop, before retaining a record. Have all participants
+   available for local console re-enrollment. Omitted archived logins will
+   be blocked. There is no late enrollment path in this command. Never
+   reapply an old snapshot over new work.
+5. On a trusted disconnected recovery host, choose an absent absolute
+   destination in a dedicated owner-only directory (mode 0700) on private
+   encrypted storage, separate from the evidence, archive, service and review
+   trees. Allow space for multiple plaintext copies. Prevent concurrent
+   access. Keep the recovery identity off the original server.
 
 ## Record and independently retain the approval
 
@@ -51,16 +59,24 @@ login.
 
 ```bash
 python -m app.recovery_prepare record \
+  --archive "$ENCRYPTED_ARCHIVE" --target "$NEW_PRIVATE_DIRECTORY" \
   --evidence "$FINAL_DB" --sha256 "$ARCHIVE_SHA" --snapshot-at "$SNAPSHOT_MS" \
   --as-of "$VERIFIED_MS" --loss-at "$LOSS_MS" --admin "$ADMIN_LOGIN" \
   --participant "$OWNER_LOGIN" --voices-verified
 ```
 
-The administrator authenticates against the final catalog. Give the owner
-the exact reviewed parameters and resulting `recordSha256` for independent
-protected custody at the stop, separate from the evidence files. It binds
-the exact final catalog bytes, encrypted archive digest, snapshot and both
-boundaries, administrator ID, ordered participant IDs and consent
+Enter the backup age identity and the current administrator password. The
+command checks the encrypted digest, decrypts and verifies the inventory
+and cutoff in temporary storage beside the target, authenticates the
+administrator against the final catalog and checks the roster against both
+catalogs. It leaves the target absent. Failure produces no fingerprint.
+These checks cannot guarantee that later preparation will succeed.
+
+Give the owner the exact reviewed parameters and resulting `recordSha256`
+for independent protected custody at the stop, separate from the evidence
+files. The fingerprint binds the exact final catalog bytes, encrypted
+archive digest, snapshot and both boundaries, administrator ID, ordered
+participant IDs and consent
 declaration. v20 has no separate installation UUID. Independently verify the
 installation, actual provenance, identity of the operator and absence of
 later writes. Anyone with these inputs can reproduce the fingerprint. It
@@ -69,13 +85,10 @@ replacement record from a surviving file after loss.
 
 ## Prepare once in isolation
 
-Use only verified copies on a trusted disconnected host. Use an absent
-absolute destination in a dedicated owner-only directory (mode 0700) on
-private encrypted storage, separate from the evidence, archive, service and
-review trees. Use a local filesystem supporting directory synchronization
-and hard links. Provide space for multiple plaintext copies. Prevent
-concurrent access. Verify the prior owner record independently, including
-the exact authorized set of participants and ongoing sample consent.
+Use only verified copies and the same isolation and destination requirements
+as for recording. Use a local filesystem supporting directory synchronization
+and hard links. Verify the prior owner record independently, including the
+exact authorized set of participants and ongoing sample consent.
 
 ```bash
 python -m app.recovery_prepare prepare \
@@ -102,11 +115,14 @@ cannot be recalled.
 
 ## Failure, verification and rollback
 
-The command syncs and rechecks the media, catalog and `preparation.json`,
-then creates the final `private/catalog.sqlite3` link without overwriting an
-existing file. A receipt alone never indicates success. An interruption can
-leave a partial destination, a complete destination after the final link, or
-private plaintext temporary files including original credentials' verifiers.
+An interruption during either step can leave private plaintext temporary
+files including original credentials' verifiers. Quarantine any such files.
+During preparation the command syncs and rechecks the media, catalog and
+`preparation.json`, then creates the final `private/catalog.sqlite3` link
+without overwriting an existing file. A receipt alone never indicates
+success. An interruption can leave a partial destination or a complete
+destination after the final link.
+
 Quarantine the entire staging directory after any error. Never start from it
 or retry in place. Preserve the originals and investigate before retrying in
 a fresh private directory. Use owner-approved secure disposal for abandoned
