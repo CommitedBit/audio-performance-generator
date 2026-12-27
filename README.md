@@ -1415,8 +1415,16 @@ saved choice and leaves the draft intact.
 
 Keep writing, change draft types or leave the editor. Once accepted, the
 take continues privately in the original project. Completion leaves the
-timeline and newer text alone. To inspect earlier jobs, use the scoped
-API below.
+timeline and newer text alone. If you still have the submitted draft
+open, the editor checks for a newer version from another device before
+the next take. If you also choose **Refresh drafts**, the editor keeps
+the newest revision returned for that draft, even if the replies
+arrive out of order. Local typing and unfinished duration edits stay
+in place. If you type a duration while another project is opening,
+the current editor stays open so you can finish the edit.
+If the check fails, open the original draft type and choose **Refresh
+drafts** before generating again. To inspect earlier jobs, use the
+scoped API below.
 
 While you wait, **Queued** can show how many of your earlier requests
 are still queued for this project on the same worker, service and

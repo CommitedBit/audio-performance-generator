@@ -97,6 +97,8 @@ export default function PrivateGeneration({ project, author, kind, label, draft,
     const view = active.current = new AbortController();
     const signal = AbortSignal.any([view.signal, visit, account]);
     let stopping = false;
+    let completed = false;
+    const watching = () => !completed && !signal.aborted;
 
     function finish(text: string, error = false) {
       if (signal.aborted) return;
@@ -107,16 +109,16 @@ export default function PrivateGeneration({ project, author, kind, label, draft,
 
     async function cancel(job: ProjectJob) {
       // A delayed poll can show the same job again while DELETE is in flight.
-      if (stopping || signal.aborted) return;
+      if (stopping || !watching()) return;
       stopping = true;
       setLast({ visit, busy: true, text: 'Checking cancellation…' });
       try {
         const result = await cancelTake(project, author, job, signal);
-        if (signal.aborted) return;
+        if (!watching()) return;
         if (result === 'cancelled') finish('Queued generation cancelled.');
         else setLast({ visit, busy: true, text: 'Already running. This take cannot be stopped.' });
       } catch {
-        if (!signal.aborted) setLast({ visit, busy: true, error: true,
+        if (watching()) setLast({ visit, busy: true, error: true,
           text: 'Cancellation unconfirmed. Generation may continue.' });
       }
     }
@@ -124,13 +126,18 @@ export default function PrivateGeneration({ project, author, kind, label, draft,
     setLast({ visit, busy: true, text: 'Submitting…' });
     try {
       const result = await startTake(project, author, kind, options, signal, job => {
-        if (signal.aborted || stopping || (job.status !== 'queued' && job.status !== 'running')) return;
+        if (!watching() || stopping || (job.status !== 'queued' && job.status !== 'running')) return;
         setLast({ visit, busy: true, text: progressText(job, label), cancel: () => void cancel(job) });
       });
       if (signal.aborted) return;
       if (result.status === 'done') {
-        finish('Private take ready.');
+        // A late cancellation reply must not retire the draft read.
+        completed = true;
+        setLast({ visit, busy: true, text: 'Private take ready. Checking for newer drafts…' });
         onReady();
+        const checked = await draft.checkAfterTake(signal);
+        finish(checked ? 'Private take ready.'
+          : `Private take ready. Could not check for newer text. Open ${label} and choose Refresh drafts.`);
       } else if (result.status === 'cancelled') finish('Queued generation cancelled.');
       // The job API admits only fixed, displayable error messages.
       else finish((result.error || 'Generation failed.') + ' Your draft is unchanged.', true);

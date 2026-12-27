@@ -16,6 +16,9 @@ type Slot = {
   value: DraftValue;
   variants: Variant[];
   base: Target;
+  // Reads and saves to the same draft keep this identity. Switching
+  // variants retires earlier reads, even after switching back.
+  selection?: symbol;
   pending?: Submission;
   timer?: ReturnType<typeof setTimeout>;
 };
@@ -29,6 +32,9 @@ const blank: Slot = {
 // writer per kind for the lifetime of this account's open story.
 let visit = new AbortController();
 let edits = 0;
+// A manual refresh can outlive the editor that started it. Check the
+// current editor's uncommitted duration even after returning from Projects.
+const pendingDurations = new Set<DraftKind>();
 const useBook = create<{ slots: Slots; signal: AbortSignal }>(() => ({ slots: {}, signal: visit.signal }));
 const slots = () => useBook.getState().slots;
 
@@ -51,6 +57,7 @@ export function draftEditNumber() {
 function reset(denied = false) {
   const previous = visit;
   visit = new AbortController();
+  pendingDurations.clear();
   const next: Slots = {};
   for (const kind of ['voice', 'music', 'sfx'] as const) {
     const slot = slots()[kind];
@@ -84,11 +91,26 @@ function author() {
     typeof currentSession === 'object' && currentSession.id === server.accountId ? server : undefined;
 }
 
-function selected(variants: Variant[], id: string | null): Slot {
+function selected(variants: Variant[], id: string | null, selection = Symbol()): Slot {
   const item = variants.find(v => v.id === id) ?? variants[0];
   if (!item) return { ...blank, status: 'empty' };
   const { text, settings, revision } = item;
-  return { status: 'saved', value: { text, settings }, variants, base: { id: item.id, revision } };
+  return { status: 'saved', selection, value: { text, settings }, variants, base: { id: item.id, revision } };
+}
+
+function cleanSelection(kind: DraftKind, prior: Slot) {
+  const now = slots()[kind];
+  if (!prior.selection || now?.selection !== prior.selection || now.base.id !== prior.base.id ||
+      unsaved(now) || pendingDurations.has(kind) || (now.status !== 'saved' && now.status !== 'loading')) return;
+  return now;
+}
+
+function acceptNewer(kind: DraftKind, latest: Slot, variants: Variant[]) {
+  const current = variants.find(v => v.id === latest.base.id);
+  if (!current || current.revision < latest.base.revision) return false;
+  if (current.revision === latest.base.revision) return sameValue(latest.value, current);
+  set(kind, selected(variants, current.id, latest.selection));
+  return true;
 }
 
 async function load(kind: DraftKind, signal: AbortSignal) {
@@ -96,16 +118,24 @@ async function load(kind: DraftKind, signal: AbortSignal) {
   const slot = slots()[kind];
   if (signal.aborted || !server || slot?.status === 'loading' || slot?.status === 'saving' ||
       slot?.status === 'save-error') return;
-  set(kind, { ...(slot ?? blank), status: 'loading' });
+  const loading: Slot = { ...(slot ?? blank), status: 'loading' };
+  set(kind, loading);
   try {
     const { variants } = await requestDrafts(server.id, server.accountId, kind, signal);
     if (signal.aborted) return;
+    // A post-take check can reopen the editor before this read returns.
+    // Compare both replies by revision while the same selection stays clean.
+    if (slots()[kind] !== loading) {
+      const latest = slot && cleanSelection(kind, slot);
+      if (latest) acceptNewer(kind, latest, variants);
+      return;
+    }
     set(kind, slot?.pending ? { ...slot, variants, status: 'save-error' } :
-      selected(variants, slot?.base.id ?? null));
+      selected(variants, slot?.base.id ?? null, slot?.selection));
   } catch (error) {
     if (signal.aborted) return;
     if (error instanceof AccessDenied) reset(true);
-    else set(kind, { ...(slot ?? blank), status: 'load-error' });
+    else if (slots()[kind] === loading) set(kind, { ...(slot ?? blank), status: 'load-error' });
   }
 }
 
@@ -125,7 +155,7 @@ async function save(kind: DraftKind, signal: AbortSignal) {
       set(kind, { ...latest, variants, base: receipt, pending: undefined });
       void save(kind, signal);
     } else {
-      set(kind, selected(variants, receipt.id));
+      set(kind, selected(variants, receipt.id, latest.base.id === receipt.id ? latest.selection : undefined));
     }
   } catch (error) {
     if (signal.aborted) return;
@@ -139,6 +169,9 @@ export default function useDrafts(kind: DraftKind) {
   const slot = drafts[kind];
   useEffect(() => {
     if (!slots()[kind]) void load(kind, signal);
+    return () => {
+      if (!signal.aborted) pendingDurations.delete(kind);
+    };
   }, [kind, signal]);
 
   function update(value: DraftValue) {
@@ -152,6 +185,33 @@ export default function useDrafts(kind: DraftKind) {
     }
     clearTimeout(current.timer);
     set(kind, { ...current, value, status: 'saving', timer: setTimeout(() => void save(kind, signal), 400) });
+  }
+
+  // Duration stays in the editor until blur. It must also protect the
+  // original base from a background read while the writer is typing.
+  function editingDuration(pending: boolean) {
+    if (signal.aborted) return;
+    if (pending) {
+      // A switch confirmed between keystrokes must yield to the next digit,
+      // even though the draft writer won't receive the duration until blur.
+      edits++;
+      pendingDurations.add(kind);
+    } else pendingDurations.delete(kind);
+  }
+
+  async function checkAfterTake(watch: AbortSignal) {
+    const server = author();
+    if (!server || slot?.status !== 'saved') return true;
+    const current = () => watch.aborted || signal.aborted ? undefined : cleanSelection(kind, slot);
+    if (!current()) return true;
+    try {
+      const { variants } = await requestDrafts(server.id, server.accountId, kind, watch);
+      const latest = current();
+      return !latest || acceptNewer(kind, latest, variants);
+    } catch (error) {
+      if (!watch.aborted && !signal.aborted && error instanceof AccessDenied) reset(true);
+      return !current();
+    }
   }
 
   function select(id: string) {
@@ -175,6 +235,6 @@ export default function useDrafts(kind: DraftKind) {
   const visible = slot && status !== 'denied' && status !== 'loading' && status !== 'load-error' ? slot : blank;
   return {
     signal, status, pendingKinds, value: visible.value, selectedId: visible.base.id, variants: visible.variants,
-    update, select, retry, refresh: () => void load(kind, signal),
+    update, editingDuration, checkAfterTake, select, retry, refresh: () => void load(kind, signal),
   };
 }

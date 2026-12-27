@@ -189,6 +189,12 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 - Private generation shows how many of your earlier requests are still
   queued and updates when they start or are cancelled. A worker keeps
   its generation slot until its provider thread exits.
+- After a private take finishes, the editor checks for a newer draft
+  from another device before the next take. Overlapping manual and
+  automatic checks keep the newest revision of the selected draft
+  and preserve local typing and duration edits still in progress.
+- Keep the editor open if you change the duration while another
+  project is opening.
 - After a model service restarts, project jobs that lost their worker
   now report an interruption. Completed private recordings remain
   available. A restart never resubmits the request. Requires catalog 15.
