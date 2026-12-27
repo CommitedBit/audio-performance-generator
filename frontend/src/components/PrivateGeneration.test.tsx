@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { requestSession } from '../api/accounts';
 import { resetAccountScope } from '../api/accountScope';
+import { openProject } from '../api/library';
 import projects from '../store/useProjectStore';
 import PrivateDrafts from './PrivateDrafts';
 
@@ -82,6 +83,7 @@ afterEach(() => {
   projects.setState(projects.getInitialState(), true);
   resetAccountScope();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 it('generates once from the saved draft using a local model and cancels a queued job only once', async () => {
@@ -152,24 +154,50 @@ it.each(['before completion', 'during the check', 'after the check'])(
     expect(host.querySelector('textarea')!.value).toBe('Newer line');
   });
 
-it.each([[2, 3], [3, 2]])('keeps the latest draft when refresh returns R%i then the take check returns R%i',
-  async (first, second) => {
+async function holdRead(read: 'refresh' | 'check') {
+  let reply!: (response: Response) => void;
+  drafts.mockReturnValueOnce(new Promise<Response>(resolve => { reply = resolve; }));
+  if (read === 'refresh') await click('Refresh drafts');
+  else await act(async () => resolve(done));
+  return (response: Response) => act(async () => reply(response));
+}
+
+it.each([
+  ['refresh', 'refresh', 2, 3], ['refresh', 'refresh', 3, 2],
+  ['refresh', 'check', 2, 3], ['refresh', 'check', 3, 2],
+  ['check', 'refresh', 2, 3], ['check', 'refresh', 3, 2],
+  ['check', 'check', 2, 3], ['check', 'check', 3, 2],
+] as const)('uses the newest draft when %s starts first and %s replies with R%i before R%i',
+  async (started, returned, first, second) => {
     await mount();
     await click(generate);
-    let refresh!: (response: Response) => void;
-    let check!: (response: Response) => void;
-    drafts.mockReturnValueOnce(new Promise<Response>(resolve => { refresh = resolve; }));
-    await click('Refresh drafts');
-    drafts.mockReturnValueOnce(new Promise<Response>(resolve => { check = resolve; }));
-    await act(async () => resolve(done));
+    const a = await holdRead(started);
+    const b = await holdRead(started === 'refresh' ? 'check' : 'refresh');
+    const [early, late] = started === returned ? [a, b] : [b, a];
     const response = (revision: number) => Response.json({
       drafts: [{ id: 'one', revision, text: `Line ${revision}`, settings }],
     });
-    await act(async () => refresh(response(first)));
-    await act(async () => check(response(second)));
+    await early(response(first));
+    await late(response(second));
     expect(host.querySelector('textarea')!.value).toBe('Line 3');
     await click(generate);
     expect(start.mock.calls.map(call => call[3].prompt)).toEqual([text, 'Line 3']);
+  });
+
+it.each(['another variant', 'the original variant again'])(
+  'retires the manual refresh when the writer selects %s after the take check', async choice => {
+    await mount();
+    await click(generate);
+    const refresh = await holdRead('refresh');
+    const check = await holdRead('check');
+    await check(newerDraft());
+    await click('Use draft 1');
+    if (choice === 'the original variant again') await click('Use draft 2');
+    await refresh(Response.json({ drafts: [{ id: 'one', revision: 3, text: 'Remote change', settings }] }));
+    const chosen = choice === 'another variant' ? 'Other variant' : 'Newer line';
+    expect(host.querySelector('textarea')!.value).toBe(chosen);
+    await click(generate);
+    expect(start.mock.calls.map(call => call[3].prompt)).toEqual([text, chosen]);
   });
 
 it.each([503, 403])('handles a superseded manual refresh returning %s after a newer read', async status => {
@@ -201,37 +229,134 @@ it('respects a different variant chosen during the post-take check', async () =>
   expect(host.querySelector('textarea')!.value).toBe('Other variant');
 });
 
-it.each(['words', 'duration', 'reopen', 'sign out'])('protects %s during the post-take draft check', async change => {
+it.each([
+  ['check', 'words'], ['check', 'duration'], ['check', 'reopen'], ['check', 'sign out'],
+  ['refresh', 'words'], ['refresh', 'duration'], ['refresh', 'reopen'], ['refresh', 'sign out'],
+] as const)('a late %s preserves %s', async (read, change) => {
   await mount();
   if (change === 'duration') await click('Music');
   await click(generate);
-  let reply!: (response: Response) => void;
-  drafts.mockReturnValueOnce(new Promise<Response>(resolve => { reply = resolve; }));
-  await act(async () => resolve(done));
+  const reply = await holdRead(read);
   expect(drafts).toHaveBeenCalledTimes(change === 'duration' ? 3 : 2);
   expect(button(generate)?.disabled ?? true).toBe(true);
+  if (read === 'refresh') {
+    const check = await holdRead('check');
+    await check(newerDraft());
+    expect(host.querySelector('textarea')!.value).toBe('Newer line');
+  }
   const field = change === 'duration' ? host.querySelectorAll('input')[1] : host.querySelector('textarea')!;
-  await act(async () => {
-    if (change === 'reopen') open();
-    else if (change === 'sign out') resetAccountScope();
-    else {
-      field.focus();
-      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value')!.set!.call(field,
-        change === 'duration' ? '5' : 'Local typing');
-      field.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-  });
-  await act(async () => reply(newerDraft()));
-  expect(host.textContent).not.toContain('Newer line');
+  if (change === 'reopen') await act(async () => open());
+  else if (change === 'sign out') await act(async () => resetAccountScope());
+  else typeIn(field, change === 'duration' ? '5' : 'Local typing');
+  await reply(Response.json({ drafts: [{ id: 'one', revision: 3, text: 'Remote change', settings }] }));
+  expect(host.querySelector('textarea')?.value).not.toBe('Remote change');
   if (change === 'words') expect(host.querySelector('textarea')!.value).toBe('Local typing');
   if (change === 'duration') {
-    expect(host.querySelector('textarea')!.value).toBe(text);
+    expect(host.querySelector('textarea')!.value).toBe(read === 'refresh' ? 'Newer line' : text);
     expect(host.querySelectorAll('input')[1].value).toBe('5');
     act(() => field.blur());
     expect(host.textContent).toContain('Saving private draft');
   }
   expect(start).toHaveBeenCalledOnce();
 });
+
+function typeIn(field: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  act(() => {
+    field.focus();
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value')!.set!.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+const flushSave = () => act(async () => { await vi.advanceTimersByTimeAsync(500); });
+
+it.each(['8', '82'])('cancels a confirmed project switch when Duration changes to %s before blur', async value => {
+  await mount();
+  await click('Music');
+  act(() => projects.setState(s => ({ project: { ...s.project, name: 'Unsaved title' } })));
+  const field = host.querySelectorAll('input')[1];
+  if (value.length > 1) typeIn(field, value[0]);
+  const confirm = vi.fn(() => true);
+  vi.stubGlobal('confirm', confirm);
+  let reply!: (response: Response) => void;
+  vi.mocked(fetch).mockReturnValueOnce(new Promise<Response>(resolve => { reply = resolve; }));
+  const row = { id: 'next', title: 'Next', role: 'editor', revision: 1, updatedAt: 0 } as const;
+  const opening = openProject(row, new AbortController().signal);
+  expect(confirm).toHaveBeenCalledOnce();
+  typeIn(field, value);
+  await act(async () => {
+    reply(Response.json({ schemaVersion: 1, project: { id: row.id, name: row.title, clips: [],
+      tracks: [{ id: 't', name: 'T', type: 'music' }] } }, {
+      headers: { ETag: '"1-' + 'a'.repeat(64) + '"', 'X-Story-Role': 'editor' },
+    }));
+    expect(await opening).toBe(false);
+  });
+  expect(projects.getState().project.id).toBe('story');
+  expect(host.querySelectorAll('input')[1].value).toBe(value);
+  expect(document.activeElement).toBe(field);
+  expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+});
+
+it('keeps the original duration base after returning from Projects with a refresh pending', async () => {
+  await mount();
+  await click('Music');
+  await click(generate);
+  const refresh = await holdRead('refresh');
+  const check = await holdRead('check');
+  await check(newerDraft());
+  await act(async () => root.render(null));
+  await mount();
+  await click('Music');
+  expect(host.querySelector('textarea')!.value).toBe('Newer line');
+  vi.useFakeTimers();
+  const field = host.querySelectorAll('input')[1];
+  typeIn(field, '5');
+  const remote = { id: 'one', revision: 3, text: 'Remote change', settings: { ...settings, seconds: 13 } };
+  await refresh(Response.json({ drafts: [remote] }));
+  expect.soft(host.querySelector('textarea')!.value).toBe('Newer line');
+  expect(field.value).toBe('5');
+  const fork = { id: 'fork', revision: 1, text: 'Newer line', settings: { ...settings, model: 'Studio', seconds: 5 } };
+  drafts.mockResolvedValueOnce(Response.json({ drafts: [fork, remote], savedId: 'fork', savedRevision: 1 }));
+  act(() => field.blur());
+  await flushSave();
+  const put = vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === 'PUT');
+  expect(JSON.parse(String(put?.[1]?.body))).toMatchObject({
+    id: 'one', revision: 2, text: 'Newer line', settings: { seconds: 5 },
+  });
+  expect(host.textContent).toContain('Private draft saved');
+  expect(host.querySelector('textarea')!.value).toBe('Newer line');
+});
+
+it.each(['generation', 'post-take check', 'manual refresh'])(
+  'uses a newer revision after an acknowledged autosave during %s', async phase => {
+    await mount();
+    await click(generate);
+    const refresh = phase === 'manual refresh' ? await holdRead('refresh') : undefined;
+    const check = phase === 'generation' ? undefined : await holdRead('check');
+    if (refresh && check) {
+      await check(Response.json({ drafts: [{ id: 'one', revision: 2, text: 'Newer line', settings }] }));
+    }
+    const revision = refresh ? 3 : 2;
+    vi.useFakeTimers();
+    drafts.mockResolvedValueOnce(Response.json({
+      drafts: [{ id: 'one', revision, text: 'Saved edit', settings }], savedId: 'one', savedRevision: revision,
+    }));
+    typeIn(host.querySelector('textarea')!, 'Saved edit');
+    await flushSave();
+    expect(host.textContent).toContain('Private draft saved');
+    expect(host.querySelector('textarea')!.value).toBe('Saved edit');
+    const remote = Response.json({ drafts: [{ id: 'one', revision: revision + 1, text: 'Final edit', settings }] });
+    if (refresh) await refresh(remote);
+    else if (check) await check(remote);
+    else {
+      drafts.mockResolvedValueOnce(remote);
+      await act(async () => resolve(done));
+    }
+    expect(host.textContent).toContain('Private take ready.');
+    expect(host.querySelector('textarea')!.value).toBe('Final edit');
+    await click(generate);
+    expect(start.mock.calls.map(call => call[3].prompt)).toEqual([text, 'Final edit']);
+  });
 
 it('keeps a late cancellation reply from interrupting the post-take draft check', async () => {
   await mount();

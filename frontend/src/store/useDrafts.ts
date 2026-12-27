@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect } from 'react';
 import { create } from 'zustand';
 import { onAccountChange } from '../api/accountScope';
 import { currentSession } from '../api/accounts';
@@ -16,6 +16,9 @@ type Slot = {
   value: DraftValue;
   variants: Variant[];
   base: Target;
+  // Reads and saves to the same draft keep this identity. Switching
+  // variants retires earlier reads, even after switching back.
+  selection?: symbol;
   pending?: Submission;
   timer?: ReturnType<typeof setTimeout>;
 };
@@ -29,6 +32,9 @@ const blank: Slot = {
 // writer per kind for the lifetime of this account's open story.
 let visit = new AbortController();
 let edits = 0;
+// A manual refresh can outlive the editor that started it. Check the
+// current editor's uncommitted duration even after returning from Projects.
+const pendingDurations = new Set<DraftKind>();
 const useBook = create<{ slots: Slots; signal: AbortSignal }>(() => ({ slots: {}, signal: visit.signal }));
 const slots = () => useBook.getState().slots;
 
@@ -51,6 +57,7 @@ export function draftEditNumber() {
 function reset(denied = false) {
   const previous = visit;
   visit = new AbortController();
+  pendingDurations.clear();
   const next: Slots = {};
   for (const kind of ['voice', 'music', 'sfx'] as const) {
     const slot = slots()[kind];
@@ -84,11 +91,26 @@ function author() {
     typeof currentSession === 'object' && currentSession.id === server.accountId ? server : undefined;
 }
 
-function selected(variants: Variant[], id: string | null): Slot {
+function selected(variants: Variant[], id: string | null, selection = Symbol()): Slot {
   const item = variants.find(v => v.id === id) ?? variants[0];
   if (!item) return { ...blank, status: 'empty' };
   const { text, settings, revision } = item;
-  return { status: 'saved', value: { text, settings }, variants, base: { id: item.id, revision } };
+  return { status: 'saved', selection, value: { text, settings }, variants, base: { id: item.id, revision } };
+}
+
+function cleanSelection(kind: DraftKind, prior: Slot) {
+  const now = slots()[kind];
+  if (!prior.selection || now?.selection !== prior.selection || now.base.id !== prior.base.id ||
+      unsaved(now) || pendingDurations.has(kind) || (now.status !== 'saved' && now.status !== 'loading')) return;
+  return now;
+}
+
+function acceptNewer(kind: DraftKind, latest: Slot, variants: Variant[]) {
+  const current = variants.find(v => v.id === latest.base.id);
+  if (!current || current.revision < latest.base.revision) return false;
+  if (current.revision === latest.base.revision) return sameValue(latest.value, current);
+  set(kind, selected(variants, current.id, latest.selection));
+  return true;
 }
 
 async function load(kind: DraftKind, signal: AbortSignal) {
@@ -100,10 +122,16 @@ async function load(kind: DraftKind, signal: AbortSignal) {
   set(kind, loading);
   try {
     const { variants } = await requestDrafts(server.id, server.accountId, kind, signal);
-    // A post-take check may already have installed a newer revision.
-    if (signal.aborted || slots()[kind] !== loading) return;
+    if (signal.aborted) return;
+    // A post-take check can reopen the editor before this read returns.
+    // Compare both replies by revision while the same selection stays clean.
+    if (slots()[kind] !== loading) {
+      const latest = slot && cleanSelection(kind, slot);
+      if (latest) acceptNewer(kind, latest, variants);
+      return;
+    }
     set(kind, slot?.pending ? { ...slot, variants, status: 'save-error' } :
-      selected(variants, slot?.base.id ?? null));
+      selected(variants, slot?.base.id ?? null, slot?.selection));
   } catch (error) {
     if (signal.aborted) return;
     if (error instanceof AccessDenied) reset(true);
@@ -127,7 +155,7 @@ async function save(kind: DraftKind, signal: AbortSignal) {
       set(kind, { ...latest, variants, base: receipt, pending: undefined });
       void save(kind, signal);
     } else {
-      set(kind, selected(variants, receipt.id));
+      set(kind, selected(variants, receipt.id, latest.base.id === receipt.id ? latest.selection : undefined));
     }
   } catch (error) {
     if (signal.aborted) return;
@@ -139,9 +167,11 @@ async function save(kind: DraftKind, signal: AbortSignal) {
 export default function useDrafts(kind: DraftKind) {
   const { signal, slots: drafts } = useBook();
   const slot = drafts[kind];
-  const pendingDuration = useRef<{ kind: DraftKind; signal: AbortSignal } | undefined>(undefined);
   useEffect(() => {
     if (!slots()[kind]) void load(kind, signal);
+    return () => {
+      if (!signal.aborted) pendingDurations.delete(kind);
+    };
   }, [kind, signal]);
 
   function update(value: DraftValue) {
@@ -160,36 +190,27 @@ export default function useDrafts(kind: DraftKind) {
   // Duration stays in the editor until blur. It must also protect the
   // original base from a background read while the writer is typing.
   function editingDuration(pending: boolean) {
-    pendingDuration.current = pending ? { kind, signal } : undefined;
+    if (signal.aborted) return;
+    if (pending) {
+      // A switch confirmed between keystrokes must yield to the next digit,
+      // even though the draft writer won't receive the duration until blur.
+      edits++;
+      pendingDurations.add(kind);
+    } else pendingDurations.delete(kind);
   }
 
   async function checkAfterTake(watch: AbortSignal) {
     const server = author();
-    const prior = slots()[kind];
-    if (!server || !prior || slot?.status !== 'saved' || prior.base.id !== slot.base.id) return true;
-    // A pending manual refresh can advance the same draft while this
-    // request runs. Compare the response to the latest clean selection.
-    const cleanSelection = () => {
-      const now = slots()[kind];
-      if (watch.aborted || signal.aborted || !now || unsaved(now) ||
-          (now.status !== 'saved' && !(now.status === 'loading' && now === prior)) ||
-          now.base.id !== prior.base.id ||
-          (pendingDuration.current?.kind === kind && pendingDuration.current.signal === signal)) return;
-      return now;
-    };
-    if (!cleanSelection()) return true;
+    if (!server || slot?.status !== 'saved') return true;
+    const current = () => watch.aborted || signal.aborted ? undefined : cleanSelection(kind, slot);
+    if (!current()) return true;
     try {
       const { variants } = await requestDrafts(server.id, server.accountId, kind, watch);
-      const latest = cleanSelection();
-      if (!latest) return true;
-      const current = variants.find(v => v.id === slot.base.id);
-      if (!current || current.revision < latest.base.revision) return false;
-      if (current.revision === latest.base.revision) return sameValue(latest.value, current);
-      set(kind, selected(variants, current.id));
-      return true;
+      const latest = current();
+      return !latest || acceptNewer(kind, latest, variants);
     } catch (error) {
       if (!watch.aborted && !signal.aborted && error instanceof AccessDenied) reset(true);
-      return !cleanSelection();
+      return !current();
     }
   }
 
