@@ -71,8 +71,8 @@ def capture(db: sqlite3.Connection, data: Path, target: Path, *, cutoff: int | N
     """Consume the caller's authenticated read transaction. The caller owns staging cleanup."""
     from . import backup_media
 
-    # The administrator can supply the instant just before opening this
-    # reader. A later WAL commit may already exist when copying starts.
+    # The administrator dates the pinned reader before releasing the writer.
+    # A later WAL commit may already exist when copying starts.
     if cutoff is None:
         cutoff = time.time_ns() // 1_000_000
     if type(cutoff) is not int or cutoff < 0:

@@ -1186,6 +1186,36 @@ catalog and remains available when the backup drive is disconnected.
 A status lookup does not revalidate the drive. A second concurrent
 creation is refused.
 
+For new backups, `lastSuccess.snapshotAt` dates the SQLite snapshot
+in UTC milliseconds. Creation needs write access to the catalog file.
+It briefly reserves the SQLite writer while opening and dating the
+snapshot, then releases that reservation before copying. A busy
+writer can delay or prevent a backup. Check for a successful receipt.
+
+Changes after the snapshot can be missing even if they precede
+`finishedAt`. Clocks can drift and writes can share a millisecond.
+Older receipts can show a null cutoff or a time earlier than an
+included write, even when the manifest agrees. Check the digest and
+manifest and reconcile from the verified contents of the archive.
+
+If the clock moves backwards after publication, a complete
+`story-<lastAttempt.id>.tar.age` can exist without a success receipt.
+Keep that archive protected, rely on the previous `lastSuccess`, correct
+the clock and request a fresh backup manually.
+
+To downgrade to a backup command that predates `snapshotAt`, stop all
+backup commands. Keep the original `<catalog>.backup.json` under a new
+private name and verify the copy byte for byte. Keep the encrypted
+archive and independent digest. The old command rejects the extra field.
+In a separate private copy remove only `snapshotAt` from successful
+`lastAttempt` and `lastSuccess` records. Retain those exact converted
+bytes for comparison. Write and sync the working copy in mode 0600
+beside the active file. Replace the active file atomically, sync its
+directory and verify the old status command before creating a backup.
+On upgrade, stop backup commands again and restore the original
+receipt only if the active file still matches the converted one exactly.
+Otherwise keep the newer status active and retain both histories.
+
 A failed creation exits with a nonzero status. For `storage`, check
 the mount and permissions. For `recipient`, check the public recipient
 and backup extra. For `snapshot`, check the catalog version, required
@@ -1232,8 +1262,10 @@ python -m app.restore /mnt/copy/story-example.tar.age /srv/recovery/trial --sha2
 
 Enter the matching age X25519 identity only at the hidden terminal
 prompt. A successful run reports `isolated`, the cutoff `snapshotAt`
-in UTC milliseconds, the archive digest and the file count. Compare
-these with your records. Preserve the archive and receipt separately.
+in UTC milliseconds, the archive digest and the file count. Restore
+preserves the time recorded in the original manifest, including for
+older archives. Compare the verified contents with your records.
+Preserve the archive and receipt separately.
 
 The recovery directory contains plaintext. Protect it as carefully as
 the live server. The command checks a format 1 archive, catalog version
@@ -1307,8 +1339,9 @@ the evidence and retry from the original isolated restore in a new
 directory. Protect any working files left by an interruption.
 
 The printed report and private `recovery.json` preserve the backup
-cutoff `snapshotAt`. Work between that cutoff and `lossAt` could be
-missing for the entire `gapMs`. The interval after `evidenceAt` is
+cutoff `snapshotAt`. Use `gapMs` to identify the period to investigate
+up to `lossAt`. Check which changes survived in the recovered catalog,
+especially for older backups. The interval after `evidenceAt` is
 `uncheckedMs`, or the full gap without evidence. For example, a Friday
 backup, Sunday catalog and Monday failure at the same hour leave three
 days of possible lost work and one day of unchecked access changes.

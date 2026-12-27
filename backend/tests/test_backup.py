@@ -6,15 +6,19 @@ import io
 import json
 import os
 import secrets
+import sqlite3
 import stat
 import tarfile
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from threading import Event
+from types import SimpleNamespace
 
 import pyrage
 import pytest
 
-from app import backup, catalog, records, sessions
+from app import backup, catalog, records, restore, sessions
 
 
 @pytest.fixture
@@ -140,6 +144,7 @@ def test_encrypted_tar_receipt_and_fresh_status(mounted, monkeypatch):
         assert all(m.isfile() and m.mode == 0o600 for m in archive)
         db = archive.extractfile("catalog.sqlite3").read()
         manifest = json.load(archive.extractfile("manifest.json"))
+        assert success["snapshotAt"] == manifest["snapshotAt"]
         assert manifest["files"] == [{"path": "catalog.sqlite3", "bytes": len(db),
                                       "sha256": hashlib.sha256(db).hexdigest()}]
     assert path.read_bytes() == before
@@ -147,6 +152,210 @@ def test_encrypted_tar_receipt_and_fresh_status(mounted, monkeypatch):
     monkeypatch.delenv("STORY_BACKUP_RECIPIENT")
     assert backup.run("admin", password) == report and list(drive.iterdir()) == [result]
     assert not any(p.is_dir() for p in path.parent.iterdir())
+
+
+def test_cli_reports_snapshot_before_a_later_change_and_publication(mounted, monkeypatch, capsys):
+    path, drive, password, identity = mounted
+    start = backup.time.time_ns() // 1_000_000
+    clock = SimpleNamespace(time_ns=lambda: now * 1_000_000)
+    now = start
+    monkeypatch.setattr(backup, "time", clock)
+    monkeypatch.setattr(sessions, "time", clock)
+    monkeypatch.setattr(backup, "getpass", lambda _: password)
+    publish = backup._publish
+
+    def ready(*args):
+        nonlocal now
+        now += 10
+        return True
+
+    def late(*args):
+        nonlocal now
+        now += 20
+        with catalog.connect(path) as db:
+            owner = db.execute("SELECT id FROM accounts").fetchone()[0]
+            records.create_project(db, owner, "After the cutoff")
+        now += 30
+        return publish(*args)
+
+    monkeypatch.setattr(backup, "_separate_storage", ready)
+    monkeypatch.setattr(backup, "_publish", late)
+    assert backup.main(["admin", "--create"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    success = report["lastSuccess"]
+    assert report["lastAttempt"] == success
+    assert success["startedAt"] == start and success["finishedAt"] == start + 60
+    packed = pyrage.decrypt((drive / success["file"]).read_bytes(), [identity])
+    with tarfile.open(fileobj=io.BytesIO(packed)) as archive:
+        assert b"After the cutoff" not in archive.extractfile("catalog.sqlite3").read()
+        manifest = json.load(archive.extractfile("manifest.json"))
+    assert success["snapshotAt"] == manifest["snapshotAt"] == start + 10
+    assert backup.main(["admin"]) == 0
+    assert json.loads(capsys.readouterr().out) == report
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+def test_snapshot_waits_for_a_catalog_writer_and_dates_the_restored_contents(mounted, monkeypatch, journal):
+    path, drive, password, identity = mounted
+    ready, locked, starting = Event(), Event(), Event()
+    connect = sqlite3.connect
+
+    def observe(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(lambda sql: starting.set() if sql.startswith("BEGIN") else None)
+        return db
+
+    def available(*args):
+        ready.set()
+        assert locked.wait(10)
+        return True
+
+    with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as change:
+        change.setattr(backup, "_separate_storage", available)
+        with closing(connect(path)) as writer, writer:
+            assert writer.execute(f"PRAGMA journal_mode={journal}").fetchone()[0] == journal.lower()
+            request = pool.submit(backup.run, "admin", password, create=True)
+            assert ready.wait(10)
+            writer.execute("BEGIN EXCLUSIVE")
+            change.setattr(sqlite3, "connect", observe)
+            locked.set()
+            assert starting.wait(10)
+            # The backup has attempted its transaction. Let the real clock
+            # advance past that millisecond before writing the included row.
+            time.sleep(0.01)
+            owner = writer.execute("SELECT id FROM accounts").fetchone()[0]
+            records.create_project(writer, owner, "During the wait", project_id="during")
+        success = request.result()["lastSuccess"]
+
+    assert success
+    target = drive / "isolated"
+    restored = restore.run(drive / success["file"], target, success["sha256"], str(identity))
+    manifest = json.loads((target / "recovery.json").read_bytes())["manifest"]
+    assert restored["snapshotAt"] == manifest["snapshotAt"] == success["snapshotAt"]
+    with restore.review(target) as (copy, _), catalog.connect(copy, read_only=True) as db:
+        row = db.execute("SELECT updated_at FROM project_activity WHERE project_id='during'").fetchone()
+        assert row is not None and row[0] <= success["snapshotAt"]
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+def test_readonly_catalog_cannot_confirm_a_writer_reservation(mounted, monkeypatch, journal):
+    path, drive, password, _ = mounted
+    connect = sqlite3.connect
+
+    def readonly(database, *args, **kwargs):
+        # Force SQLite's read-only fallback even on CI running as root.
+        if database == path.as_uri() + "?mode=rw":
+            database = path.as_uri() + "?mode=ro"
+        return connect(database, *args, **kwargs)
+
+    with closing(connect(path)) as live:
+        assert live.execute(f"PRAGMA journal_mode={journal}").fetchone()[0] == journal.lower()
+        before = path.read_bytes()
+        version = live.execute("PRAGMA data_version").fetchone()
+        good = backup.run("admin", password, create=True)["lastSuccess"]
+        assert good
+        monkeypatch.setattr(sqlite3, "connect", readonly)
+        report = backup.run("admin", password, create=True)
+        assert report["lastAttempt"]["status"] == "failed" and report["lastAttempt"]["reason"] == "snapshot"
+        assert report["lastSuccess"] == good and list(drive.iterdir()) == [drive / good["file"]]
+        assert backup.run("admin", password) == report
+        # Neither a successful reservation nor a failed probe may alter live data.
+        assert live.execute("PRAGMA data_version").fetchone() == version
+        assert path.read_bytes() == before
+
+
+def test_wal_writer_can_commit_after_the_cutoff_before_copying_starts(mounted, monkeypatch):
+    path, drive, password, identity = mounted
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    capture = backup.backup_snapshot.capture
+
+    def write_then_copy(db, *args, **kwargs):
+        with closing(sqlite3.connect(path, timeout=0)) as writer, writer:
+            writer.execute("BEGIN IMMEDIATE")
+            owner = writer.execute("SELECT id FROM accounts").fetchone()[0]
+            records.create_project(writer, owner, "Later WAL commit", project_id="later")
+        capture(db, *args, **kwargs)
+
+    monkeypatch.setattr(backup.backup_snapshot, "capture", write_then_copy)
+    success = backup.run("admin", password, create=True)["lastSuccess"]
+    assert success
+    with catalog.connect(path, read_only=True) as db:
+        assert db.execute("SELECT id FROM projects").fetchone()[0] == "later"
+    packed = pyrage.decrypt((drive / success["file"]).read_bytes(), [identity])
+    with tarfile.open(fileobj=io.BytesIO(packed)) as archive:
+        assert b"Later WAL commit" not in archive.extractfile("catalog.sqlite3").read()
+
+
+def test_legacy_success_has_unknown_cutoff_and_read_does_not_rewrite_it(mounted, monkeypatch, capsys):
+    path, drive, password, _ = mounted
+    monkeypatch.setattr(backup, "getpass", lambda _: password)
+    backup.run("admin", password, create=True)
+    status = path.with_name(path.name + ".backup.json")
+    legacy = json.loads(status.read_bytes())
+    for item in legacy.values():
+        item.pop("snapshotAt", None)
+    status.write_text(json.dumps(legacy))
+    before = status.read_bytes()
+    assert backup.main(["admin"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        key: {**item, "snapshotAt": None} for key, item in legacy.items()
+    }
+    assert status.read_bytes() == before
+    monkeypatch.delenv("STORY_BACKUP_RECIPIENT")
+    assert backup.main(["admin", "--create"]) == 1
+    failed = json.loads(capsys.readouterr().out)
+    assert "snapshotAt" not in failed["lastAttempt"]
+    assert failed["lastSuccess"] == {**legacy["lastSuccess"], "snapshotAt": None}
+    assert backup.main(["admin"]) == 0
+    assert json.loads(capsys.readouterr().out) == failed
+    assert len(list(drive.iterdir())) == 1
+
+
+def test_changed_staged_cutoff_cannot_publish(mounted, monkeypatch):
+    _, drive, password, _ = mounted
+    capture = backup.backup_snapshot.capture
+
+    def substitute(db, data, stage, *, cutoff):
+        capture(db, data, stage, cutoff=cutoff + 1)
+
+    monkeypatch.setattr(backup.backup_snapshot, "capture", substitute)
+    result = backup.run("admin", password, create=True)
+    assert result["lastAttempt"]["reason"] == "snapshot"
+    assert result["lastSuccess"] is None and not list(drive.iterdir())
+
+
+def test_clock_step_does_not_replace_an_earlier_success_or_break_status(mounted, monkeypatch):
+    _, drive, password, _ = mounted
+    good = backup.run("admin", password, create=True)["lastSuccess"]
+    saved = drive / good["file"]
+    original = saved.read_bytes()
+    # A backwards clock during publication can put the end before the cutoff.
+    stamps = iter([1_000_000, 0])
+    monkeypatch.setattr(backup, "time", SimpleNamespace(time_ns=lambda: next(stamps)))
+    result = backup.run("admin", password, create=True)
+    failed = result["lastAttempt"]
+    assert failed["status"] == "failed" and failed["reason"] == "publish"
+    assert "snapshotAt" not in failed and "file" not in failed
+    assert result["lastSuccess"] == good
+    assert backup.run("admin", password) == result
+    # The archive was linked before the clock check. It stays unconfirmed.
+    unconfirmed = drive / f"story-{failed['id']}.tar.age"
+    assert set(drive.iterdir()) == {saved, unconfirmed}
+    assert saved.read_bytes() == original and unconfirmed.is_file()
+
+
+def test_status_refuses_invalid_success_cutoffs(mounted):
+    path, _, password, _ = mounted
+    report = backup.run("admin", password, create=True)
+    status = path.with_name(path.name + ".backup.json")
+    success = report["lastSuccess"]
+    for bad in (-1, True, None, "unknown", float(success["startedAt"]),
+                success["startedAt"] - 1, success["finishedAt"] + 1):
+        success["snapshotAt"] = bad
+        status.write_text(json.dumps(report))
+        with pytest.raises(ValueError):
+            backup._load(status)
 
 
 @pytest.mark.parametrize("problem", ["recipient", "disk", "corrupt", "collision", "snapshot"])
@@ -185,6 +394,7 @@ def test_failed_attempt_preserves_last_success(mounted, monkeypatch, problem):
         monkeypatch.setattr(backup.backup_snapshot, "capture", fail)
     report = backup.run("admin", password, create=True)
     assert report["lastAttempt"]["status"] == "failed" and report["lastAttempt"]["reason"] == reason
+    assert "snapshotAt" not in report["lastAttempt"] and type(good["snapshotAt"]) is int
     assert report["lastSuccess"] == good and "private failure" not in json.dumps(report)
     assert list(drive.iterdir()) == [saved] and saved.read_bytes() == original
     assert not any(p.is_dir() for p in path.parent.iterdir())
@@ -336,3 +546,29 @@ def test_cli_requires_explicit_action_and_keeps_failures_private(mounted, monkey
     assert backup.main(["guest"]) == 1
     out = capsys.readouterr()
     assert not out.out and out.err == "Backup unavailable. Check administrator access and configuration.\n"
+
+
+def test_invalid_start_time_cannot_poison_the_last_receipt(mounted, monkeypatch):
+    _, drive, password, _ = mounted
+    good = backup.run("admin", password, create=True)["lastSuccess"]
+    stamps = iter([-1_000_000, 2**62])
+    monkeypatch.setattr(backup, "time", SimpleNamespace(time_ns=lambda: next(stamps)))
+    failed = backup.run("admin", password, create=True)
+    assert failed["lastAttempt"]["status"] == "failed"
+    assert backup.run("admin", password)["lastSuccess"] == good
+    assert list(drive.iterdir()) == [drive / good["file"]]
+
+
+def test_staged_cutoff_must_be_an_integer_even_if_numerically_equal(mounted, monkeypatch):
+    _, drive, password, _ = mounted
+    capture = backup.backup_snapshot.capture
+
+    def substitute(db, data, stage, *, cutoff):
+        capture(db, data, stage, cutoff=cutoff)
+        manifest = stage / "manifest.json"
+        manifest.write_text(json.dumps({**json.loads(manifest.read_bytes()), "snapshotAt": float(cutoff)}))
+
+    monkeypatch.setattr(backup.backup_snapshot, "capture", substitute)
+    result = backup.run("admin", password, create=True)
+    assert result["lastAttempt"]["reason"] == "snapshot"
+    assert result["lastSuccess"] is None and not list(drive.iterdir())
