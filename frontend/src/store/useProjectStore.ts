@@ -22,7 +22,7 @@ export type PositionChoice = {
   checking?: boolean;
   error?: string;
 } & ({ timing?: false; setting?: 'gain' | 'fadeIn' | 'fadeOut'; saved: number; mine: number } |
-     { timing: true; saved: ClipTiming; mine: ClipTiming });
+     { timing: true; durationOnly: boolean; saved: ClipTiming; mine: ClipTiming });
 
 export function timelineLocked(server: ProjectState['server']) {
   const phase = server?.placement?.phase;
@@ -61,6 +61,8 @@ export interface ProjectState {
   saveError?: { message: string; retry: () => void };
   deviceError?: { retry: () => void };
   cleaningDevice?: boolean;
+  // Navigation can remount the editor while its deletion is still pending.
+  discard?: { journal: OnlineJournal; edits: readonly TimelineEdit[]; failed?: boolean };
   selectedClipId?: string;
   playing: boolean;
   addClip: (trackId: string, blobId: string, duration: number, source?: ClipSource) => void;

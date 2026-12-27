@@ -159,6 +159,65 @@ def test_queued_left_after_merged_move_on_same_clip(studio, actor, moves):
     proven(s, base, move, first, follow)
 
 
+@pytest.mark.parametrize("peer", ["owner", "editor"])
+@pytest.mark.parametrize("another_move", [False, True])
+def test_queued_trim_started_after_gain_acknowledgement_but_move_started_before(studio, peer, another_move):
+    s = studio
+    base = s.create()["If-Match"]
+    gain = send(s, base, gesture()).headers["etag"]
+    # The move started at revision 1 but was sent against the gain receipt
+    # at 2. The left trim started at 2, before the move was acknowledged.
+    send(s, gain, dict(EDIT, baseRevision=2), peer)
+    move = gesture("move", 0.25, 14)
+    first = moved = send(s, gain, move)
+    if another_move:
+        moved = send(s, moved.headers["etag"], gesture("move", 14, 18, baseRevision=2))
+    parent = moved.headers["etag"]
+    pending = dict(LEFT, baseRevision=2)
+    assert conflict(s, parent, pending, kind="edges").content == moved.content
+    before = s.path.read_bytes()
+    retry = submit(s, {BASE: parent, RECOVER: "1"}, pending)
+    assert retry.status_code == 412 and retry.headers.get("X-Story-Conflict") == "edges"
+    assert retry.content == moved.content and s.path.read_bytes() == before
+
+    old = timeline_edits.placement(moved.json()["project"]["clips"][0])
+    desired = dict(AFTER, start=(18 if another_move else 14) + 0.125)
+    combined = gesture("timing", old, desired, baseRevision=5 if another_move else 4)
+    saved = send(s, parent, combined)
+    assert saved.json()["project"]["clips"][0] == {**s.doc["project"]["clips"][0], **desired, "gain": 0.4}
+    assert send(s, parent, combined).headers["etag"] == saved.headers["etag"]
+    proven(s, gain, move, first, saved)
+
+
+@pytest.mark.parametrize("fault", ["skipped", "newer", "foreign", "missing", "links", "second-cut"])
+def test_mixed_gesture_bases_require_one_proven_chain_and_a_single_opposite_cut(studio, fault):
+    s = studio
+    base = s.create()["If-Match"]
+    gain = send(s, base, gesture()).headers["etag"]
+    cut = send(s, gain, dict(EDIT, baseRevision=2), "owner")
+    if fault == "second-cut":
+        send(s, cut.headers["etag"], gesture("trimEnd", 0.625, 0.5, baseRevision=3), "owner")
+    # An otherwise valid receipt can skip the trim's base entirely or
+    # lead back to it through another writer's unrelated receipt.
+    origin = base if fault == "skipped" else gain
+    if fault == "foreign":
+        origin = send(s, gain, dict(unrelated(), baseRevision=2), "owner").headers["etag"]
+    tag = send(s, origin, gesture("move", 0.25, 14)).headers["etag"]
+    if fault == "newer":
+        tag = send(s, tag, dict(unrelated(), baseRevision=4)).headers["etag"]
+    elif fault == "missing":
+        with catalog.connect(s.path) as db:
+            db.execute("DELETE FROM timeline_edits WHERE revision=2")
+    elif fault == "links":
+        with catalog.connect(s.path) as db:
+            db.execute("DELETE FROM version_audio WHERE revision=1")
+    pending = dict(LEFT, baseRevision=2)
+    if fault == "second-cut":
+        conflict(s, tag, pending, kind="timing")
+    else:
+        ordinary(s, tag, pending, **{RECOVER: "1"})
+
+
 def test_queued_comparison_validates_local_handle_after_move(studio):
     s = studio
     base = s.create()["If-Match"]

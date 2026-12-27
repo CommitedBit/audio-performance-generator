@@ -797,8 +797,9 @@ whether the last update arrived before sending more changes. If
 **Device save failed** appears, keep this tab open, check available
 browser storage and choose **Retry device save**. This retries the
 local write or cleanup. If **Unsaved edits** remains, choose **Retry
-save** as well. Confirming a discard can remove pending edits.
-A request already sent may still finish.
+save** as well. Confirming a discard pauses both retries while this
+tab removes the pending changes. If removal fails, keep the tab open
+and try again. A request already sent may still finish.
 
 On a server with edit receipts and merging, each tab keeps a recovery
 queue for the signed-in account and project. This requires IndexedDB
@@ -815,6 +816,11 @@ Check version history before restoring.
 This queue covers timeline edits only. It records edit, clip and audio
 identifiers, version references and numeric changes. Clearing site data
 or losing the device can lose changes that have not reached the server.
+Finish pending edits before switching to an older browser build. It
+may be unable to read saved timing choices. If a previous build
+already dropped the original bounds of a trim, reopening cannot
+reconstruct them. Keep the profile intact and compare the saved version
+with your intended cut before deciding whether to discard and reapply it.
 Download the project separately for offline playback and editing.
 
 With catalog 16, moving a clip and shortening its end produce two
@@ -867,9 +873,15 @@ Wait for **Synced to server** before closing this tab.
 If you trim one second from the start of a six-second line and another
 Editor trims one second from its end, the result is four seconds long.
 It starts one second later and skips one more second of the recording.
-Gain and fade changes can save alongside either trim.
+Gain and fade changes can save alongside either trim. If a move is
+waiting to save, the editor keeps the original clip bounds for the
+next trim, even when another save finishes between gestures.
 
-When two cuts disagree on the same edge, the handles cross, or one
+When only the end times disagree, **Choose clip duration** compares
+the two lengths. A pending move stays in the queue. The editor checks
+its position separately, whichever duration you choose.
+
+When two cuts disagree on the start, the handles cross, or one
 Editor moves a clip while the other trims its start, **Choose clip
 timing** shows both versions. **Start** is the time on the timeline.
 **Source offset** is where playback begins in the recording.
@@ -879,8 +891,7 @@ mine** to choose all three values together. Matching cuts need no choice.
 If both Editors choose the same gain or fade, saving continues without a
 prompt. For different values, use **Keep saved** or **Use mine**.
 If someone changes a value and then restores it before you decide, the
-editor can ask again. An independent move can survive a disagreement
-about the end of a clip. A verified project rename keeps its new title.
+editor can ask again. A verified project rename keeps its new title.
 A whole-project replacement or missing history can still interrupt a
 save. Check for **Unsaved edits** before leaving the tab.
 
@@ -1079,6 +1090,8 @@ to compare again. If the story changes, review the new times.
 
 For a gain, fade or trim conflict, compare the saved and offline
 values. When only the duration differs, queued moves stay separate.
+If you already chose a position, the next trim comparison uses that
+position. You can finish either choice after reopening the download.
 For a complete timing choice, check the start, source offset and
 duration together. Compatible cuts combine automatically.
 

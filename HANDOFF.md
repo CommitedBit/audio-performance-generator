@@ -431,7 +431,17 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     other timing commits the whole cut once. Old gateways can open the
     saved project but cannot interpret the new timing receipt. Finish
     pending decisions before downgrading and reopen at the current tag.
-  - The queue lives in memory. Project requests and completed takes survive
+  - Delay a gain response while queuing a move and a left trim. Repeat
+    with the trim just after the gain response, then reconnect with an
+    opposing cut. Verify both cuts and the move, including after a
+    browser restart. A duration-only choice leaves moves separate.
+    Offline, resolve a move before a peer changes the cut. Either
+    timing choice must survive a restart and allow later edits to sync.
+  - While discarding edits, leave the editor and return. Check that
+    retry and conflict actions stay disabled until deletion settles.
+    Reopen after success and verify no abandoned edit is submitted.
+    After failure the editor must still offer a recovery path.
+  - The generation queue lives in memory. Project requests and completed takes survive
     in catalog 13 and later. Catalog 15 marks unfinished work as interrupted
     on model-service restart when the original worker no longer holds its
     lock. The picker and timeline never submit a replacement automatically.

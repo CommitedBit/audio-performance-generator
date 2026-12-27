@@ -189,10 +189,17 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 - Reopen the same project and browser profile to recover pending
   timeline edits. Verified renames keep the new title. A device save
   warning appears if the latest change could not be stored locally.
+- Pause retries while discarding pending changes. A failed discard
+  leaves the changes available to retry.
 - Resolve competing gains, fades, moves and trims online or when
   syncing offline work.
   Preserve independent edits and matching choices across retries,
   including a lost reply after a move or trim.
+- Combine compatible trims after queued moves, even when a save
+  finishes between gestures. Duration choices show which move
+  is still waiting to save.
+- Remember the chosen position when a later offline trim needs
+  review, so the remaining edits can sync after a restart.
 - Renew authorized downloads after syncing and keep interrupted
   downloads incomplete until they include the last confirmed revision.
 - Private generation shows how many of your earlier requests are still

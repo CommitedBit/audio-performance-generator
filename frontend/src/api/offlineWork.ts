@@ -126,7 +126,7 @@ function restore(base: WorkBase, work: OfflineWork, decisions?: readonly Decisio
     const targets = new Map<string, number>();
     const decidedTiming = new Set<string>();
     const ends = new Map<string, TimingDecision>();
-    const matches = new Map<string, MoveDecision>();
+    const positions = new Map<string, MoveDecision>();
     const decidedSettings = new Set<string>();
     for (const edit of work.edits) {
       if (edit.kind !== 'move') continue;
@@ -146,9 +146,9 @@ function restore(base: WorkBase, work: OfflineWork, decisions?: readonly Decisio
       const selected = earlier?.[earlier.use];
       // An earlier duration choice changes the timing a later disputed
       // move must preserve, even if the user kept the saved duration.
-      const position = matches.get(edit.clipId);
+      const position = positions.get(edit.clipId);
       const source = selected ? { ...placement.source, duration: selected.duration, offset: selected.offset } :
-        position ? { ...placement.source, start: position.saved } : placement.source;
+        position ? { ...placement.source, start: position[position.use] } : placement.source;
       if ('setting' in choice) {
         check(isSetting(edit) && edit.kind === choice.setting);
         const { later, mine } = settingGroup(work.edits, edit);
@@ -238,7 +238,6 @@ function restore(base: WorkBase, work: OfflineWork, decisions?: readonly Decisio
         check(choice.matched === true && choice.use === 'saved' && choice.mine === choice.saved &&
           choice.savedDuration !== undefined && later.some(e => e.kind === 'trimEnd') &&
           later.every(e => e.kind === 'trimEnd' || e.kind === 'move'));
-        matches.set(edit.clipId, choice);
       }
       if (choice.savedDuration !== undefined && (!matched || choice.savedDuration !== source.duration)) {
         replay(source, { ...edit, kind: 'trimEnd', before: source.duration, after: choice.savedDuration });
@@ -247,6 +246,9 @@ function restore(base: WorkBase, work: OfflineWork, decisions?: readonly Decisio
         uuid(choice.requestId) && !ids.has(choice.requestId) && (choice.use === 'mine' || choice.use === 'saved') &&
         edit.kind === 'move' && !coupled && targets.get(choice.clipId) === choice.mine &&
         Number.isFinite(choice.mine) && Number.isFinite(choice.saved) && choice.saved >= 0 && (matched || choice.mine !== choice.saved));
+      // A dependent cut starts at the chosen position. The original
+      // queue may still have some of the resolved drags after the cut.
+      positions.set(edit.clipId, choice);
       ids.add(choice.requestId);
       targets.delete(choice.clipId);
     }
