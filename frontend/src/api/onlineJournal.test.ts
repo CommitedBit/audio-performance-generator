@@ -184,6 +184,65 @@ it('holds the lock through a pending deletion and rejects writes after retiremen
   expect(remove).toHaveBeenCalledTimes(1);
 });
 
+it.each([false, true])('blocks stale writes through discard, deletion fails=%s', async blocked => {
+  const move = await interrupted();
+  const state = store.getState();
+  const journal = state.server!.journal!;
+  let finish!: () => void;
+  remove.mockImplementationOnce(key => new Promise<void>((resolve, reject) => {
+    finish = () => {
+      if (blocked) return reject(new Error('blocked'));
+      storage.delete(key);
+      resolve();
+    };
+  }));
+  const discarded = journal.discard();
+  await vi.waitFor(() => expect(remove).toHaveBeenCalledOnce());
+  // Even a stale retry callback must not checkpoint this queue behind the
+  // deletion or tell autosave it may send the abandoned edit.
+  journal.write(state);
+  const retry = journal.flush(state).then(() => true, () => false);
+  finish();
+  if (blocked) await expect(discarded).rejects.toThrow(/could not discard/i);
+  else await discarded;
+  expect(await retry).toBe(false);
+  expect(persist).toHaveBeenCalledOnce();
+  if (blocked) {
+    expect([...storage.values()][0]).toMatchObject({ edits: [move] });
+    send.mockResolvedValueOnce(accepted(move.editId));
+    state.saveError!.retry();
+    await vi.waitFor(() => expect(store.getState().pendingEdits).toEqual([]));
+    expect(JSON.parse(String(send.mock.calls[1][1]?.body))).toEqual(move);
+  }
+  await visit();
+  send.mockClear().mockResolvedValueOnce(response(blocked ? 2 : 1, blocked ? .8 : .6));
+  await open();
+  expect(store.getState().pendingEdits).toEqual([]);
+  expect(storage.size).toBe(0);
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it('keeps a newer gesture that supersedes discard without reviving the old snapshot', async () => {
+  await interrupted();
+  const old = store.getState();
+  const journal = old.server!.journal!;
+  let finish!: () => void;
+  remove.mockImplementationOnce(key => new Promise<void>(resolve => {
+    finish = () => { storage.delete(key); resolve(); };
+  }));
+  const discarded = journal.discard();
+  await vi.waitFor(() => expect(remove).toHaveBeenCalledOnce());
+  store.getState().moveClip('c', .9);
+  const latest = store.getState();
+  journal.write(old);
+  finish();
+  await discarded;
+  await journal.flush(latest);
+  expect(persist).toHaveBeenCalledTimes(2);
+  expect([...storage.values()][0]).toMatchObject({ edits: latest.pendingEdits });
+  expect(send).toHaveBeenCalledOnce();
+});
+
 it('releases an unclaimed queue when the visit ends during inspection', async () => {
   await interrupted();
   const [key] = storage.keys();
@@ -356,49 +415,159 @@ it.each(['receipt', 'choice'])('reports and retries local deletion after a %s wi
   expect(send).toHaveBeenCalledTimes(action === 'receipt' ? 1 : 2);
 });
 
-it('recovers the original opposite trim after the merged gain was already acknowledged', async () => {
-  async function cut(revision = 3, duration = .75) {
-    const r = response(revision, .6);
+it.each([false, true])('recovers the original opposite trim after a merged gain, queued move=%s', async move => {
+  const start = move ? .75 : .6;
+  const revision = move ? 4 : 3;
+  const parent = move ? 4 : 1;
+  async function cut(step = revision, duration = .75) {
+    const r = response(step, step === 3 ? .6 : start);
     const data = await r.json();
     Object.assign(data.project.clips[0], { gain: .7, duration });
     return Response.json(data, { headers: r.headers });
   }
-  const ack = await cut();
-  send.mockImplementationOnce(async () => {
+  async function acknowledge(step: number) {
+    const ack = await cut(step);
     ack.headers.set('X-Story-Base', tag(1));
-    ack.headers.set('X-Story-Edit-Revision', '3');
+    ack.headers.set('X-Story-Edit-Revision', String(step));
     ack.headers.set('X-Story-Edit-Id', store.getState().pendingEdits[0].editId);
     return ack;
-  }).mockResolvedValueOnce(await cut()).mockResolvedValueOnce(new Response(null, { status: 503 }));
+  }
+  send.mockImplementationOnce(() => acknowledge(3)).mockResolvedValueOnce(await cut(3));
+  if (move) send.mockImplementationOnce(() => acknowledge(4));
+  send.mockResolvedValueOnce(new Response(null, { status: 503 }));
   store.getState().updateClip('c', { gain: .7 });
-  store.getState().updateClip('c', { offset: .25, duration: .75, start: .85 });
-  const trim = store.getState().pendingEdits[1];
+  if (move) store.getState().moveClip('c', start);
+  store.getState().updateClip('c', { offset: .25, duration: .75, start: start + .25 });
+  const trim = store.getState().pendingEdits.at(-1)!;
   await vi.waitFor(() => expect(store.getState().saveError).toBeDefined());
   expect(store.getState().pendingEdits).toEqual([trim]);
+  expect([...storage.values()][0]).toMatchObject({
+    etag: tag(revision), edits: [trim], timing: [{ start, offset: 0, duration: 1 }],
+  });
   await visit();
   const comparison = await cut();
-  comparison.headers.set('X-Story-Base', tag(1));
+  comparison.headers.set('X-Story-Base', tag(parent));
   comparison.headers.set('X-Story-Conflict', 'edges');
   comparison.headers.set('X-Story-Edit-Id', trim.editId);
   send.mockClear().mockResolvedValueOnce(await cut())
     .mockResolvedValueOnce(new Response(comparison.body, { status: 412, headers: comparison.headers }))
     .mockImplementationOnce(async () => {
-      const r = await cut(4, .5);
+      const r = await cut(revision + 1, .5);
       const data = await r.json();
-      Object.assign(data.project.clips[0], { offset: .25, start: .85 });
-      r.headers.set('X-Story-Base', tag(3));
-      r.headers.set('X-Story-Edit-Revision', '4');
+      Object.assign(data.project.clips[0], { offset: .25, start: start + .25 });
+      r.headers.set('X-Story-Base', tag(revision));
+      r.headers.set('X-Story-Edit-Revision', String(revision + 1));
       r.headers.set('X-Story-Edit-Id', store.getState().pendingEdits[0].editId);
       return Response.json(data, { headers: r.headers });
     });
   await open();
   await vi.waitFor(() => expect(storage.size).toBe(0));
   expect(send).toHaveBeenCalledTimes(3);
-  expect(new Headers(send.mock.calls[1][1]?.headers).get('X-Story-Base')).toBe(tag(1));
+  expect(new Headers(send.mock.calls[1][1]?.headers).get('X-Story-Base')).toBe(tag(parent));
   expect(JSON.parse(send.mock.calls[1][1]!.body as string)).toEqual(trim);
   expect(JSON.parse(send.mock.calls[2][1]!.body as string)).toMatchObject({
-    kind: 'timing', before: { start: .6, offset: 0, duration: .75 },
-    after: { start: .85, offset: .25, duration: .5 }, baseRevision: 3,
+    kind: 'timing', before: { start, offset: 0, duration: .75 },
+    after: { start: start + .25, offset: .25, duration: .5 }, baseRevision: revision,
   });
-  expect(store.getState().project.clips[0]).toMatchObject({ gain: .7, start: .85, offset: .25, duration: .5 });
+  expect(store.getState().project.clips[0]).toMatchObject({ gain: .7, start: start + .25, offset: .25, duration: .5 });
 });
+
+it.each([['saved', false], ['mine', false], ['identical', false], ['mine', true]] as const)(
+  'restores a pending right trim at the accepted start after resolving the move as %s, reset=%s', async (action, reset) => {
+    async function peer(step = 4, marker?: 'move' | 'timing' | 'timing-return') {
+      const r = response(step, step === 7 ? .6 : step === 5 ? .9 : .8);
+      const data = await r.json();
+      Object.assign(data.project.clips[0], { gain: .7, duration: step === 7 ? 1 : .75 });
+      if (marker) {
+        r.headers.set('X-Story-Base', tag(1));
+        r.headers.set('X-Story-Edit-Id', store.getState().pendingEdits[0].editId);
+        r.headers.set('X-Story-Conflict', marker);
+      }
+      return Response.json(data, { headers: r.headers, status: marker ? 412 : 200 });
+    }
+    async function receipt(step: number) {
+      const r = await peer(step);
+      r.headers.set('X-Story-Base', tag(step === 4 ? 1 : 4));
+      r.headers.set('X-Story-Edit-Id', store.getState().pendingEdits[0].editId);
+      r.headers.set('X-Story-Edit-Revision', String(step));
+      return r;
+    }
+    send.mockImplementationOnce(() => receipt(4)).mockResolvedValueOnce(await peer())
+      .mockImplementationOnce(() => peer(4, 'move'));
+    if (action !== 'identical') send.mockResolvedValueOnce(await peer());
+    send.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const { moveClip, updateClip } = store.getState();
+    updateClip('c', { gain: .7 });
+    moveClip('c', action === 'identical' ? .8 : .9);
+    updateClip('c', { duration: .5 });
+    const trim = store.getState().pendingEdits[2];
+    if (action !== 'identical') {
+      await vi.waitFor(() => expect(store.getState().server?.position).toBeDefined());
+      await choosePosition(store.getState().server!.position!, action);
+    }
+    await vi.waitFor(() => expect(store.getState().saveError).toBeDefined());
+    const start = action === 'mine' ? .9 : .8;
+    expect(store.getState().project.clips[0]).toMatchObject({ start, duration: .5 });
+    expect(store.getState().project.clips[0]).not.toHaveProperty('comparisonStart');
+    const edits = store.getState().pendingEdits;
+    expect(edits.at(-1)).toEqual(trim);
+    await visit();
+    send.mockClear().mockResolvedValueOnce(await peer());
+    if (action === 'mine') send.mockImplementationOnce(() => receipt(5));
+    const revision = reset ? 7 : action === 'mine' ? 5 : 4;
+    send.mockImplementationOnce(() => peer(revision, reset ? 'timing-return' : 'timing'));
+    await open();
+    await vi.waitFor(() => expect(store.getState().saving).toBeFalsy());
+    expect(store.getState().server?.journalIssue).toBeUndefined();
+    const saved = { start: reset ? .6 : start, duration: reset ? 1 : .75 };
+    expect(store.getState().server?.position).toMatchObject({
+      timing: true, durationOnly: true, saved, mine: { start: saved.start, duration: .5 },
+    });
+    expect(store.getState().project.clips[0]).not.toHaveProperty('comparisonStart');
+    expect(send.mock.calls.slice(1).map(([, init]) => JSON.parse(init!.body as string))).toEqual(edits);
+    send.mockResolvedValueOnce(await peer(revision));
+    await choosePosition(store.getState().server!.position!, 'saved');
+    await vi.waitFor(() => expect(storage.size).toBe(0));
+    expect(store.getState().project.clips[0]).toMatchObject(saved);
+  });
+
+it('does not republish an unchanged queue when access stops during confirmed project switch', async () => {
+  await interrupted();
+  vi.stubGlobal('window', { confirm: () => true });
+  let release!: () => void;
+  remove.mockImplementationOnce(key => new Promise<void>(resolve => {
+    release = () => { storage.delete(key); resolve(); };
+  }));
+  const next = response(1, .6);
+  const data = await next.json();
+  data.project.id = 'other';
+  send.mockResolvedValueOnce(Response.json(data, { headers: next.headers }));
+  const switching = openProject({ ...row, id: 'other' }, new AbortController().signal);
+  await vi.waitFor(() => expect(remove).toHaveBeenCalledOnce());
+  store.setState({ server: { ...store.getState().server!, liveStopped: 'denied' } });
+  release();
+  expect(await switching).toBe(false);
+  expect(store.getState().server?.liveStopped).toBe('denied');
+  await visit();
+  send.mockClear().mockResolvedValueOnce(response(1, .6));
+  await open();
+  expect(storage.size).toBe(0);
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it.each(['start', 'offset', 'duration', 'move base', 'comparison start'])(
+  'rejects a mismatched %s in a right trim behind a replacement move', async fault => {
+    const move = await interrupted();
+    const [[key, entry]] = [...storage];
+    const trim = { ...move, kind: 'trimEnd', editId: 'trim', before: .75, after: .5 };
+    const origin = { start: fault === 'start' ? .9 : .8, offset: fault === 'offset' ? .1 : 0,
+      duration: fault === 'duration' ? .65 : .75, comparisonStart: fault === 'comparison start' ? -1 : .6 };
+    storage.set(key, { ...entry as object, etag: tag(3), parents: [undefined, tag(1)], timing: [undefined, origin],
+      edits: [{ ...move, baseRevision: fault === 'move base' ? 2 : 3 }, trim] });
+    await visit();
+    send.mockClear().mockResolvedValueOnce(response(3, .6));
+    await open();
+    expect(store.getState().server?.journalIssue).toBe('unmatched');
+    expect(storage.size).toBe(1);
+    expect(send).toHaveBeenCalledOnce();
+  });

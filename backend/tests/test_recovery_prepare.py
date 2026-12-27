@@ -128,8 +128,8 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setenv("STORY_BACKUP_RECIPIENT", str(key.to_public()))
     # Simulate the backup prerequisite only. This does not demonstrate separate storage.
     monkeypatch.setattr(backup, "_separate_storage", lambda *_: True)
-    record = backup.run("operator", admin, create=True)["lastSuccess"]
-    digest, archive = record["sha256"], drive / record["file"]
+    receipt = backup.run("operator", admin, create=True)["lastSuccess"]
+    digest, archive = receipt["sha256"], drive / receipt["file"]
     held = dest / "held"
     start = restore.run(archive, held, digest, str(key))["snapshotAt"]
     with catalog.connect(path) as db:
@@ -160,8 +160,13 @@ def site(tmp_path, monkeypatch):
         participants=["owner"],
         voices_verified=True,
     )
-    proof = prep.record(**options, password=admin)
     target = dest / "new"
+
+    def record(**changes):
+        inputs = dict(archive=archive, target=target, identity=str(key), password=admin)
+        return prep.record(**(options | inputs | changes))
+
+    proof = record()
 
     def run(
         *,
@@ -207,6 +212,7 @@ def site(tmp_path, monkeypatch):
         target=target,
         dest=dest,
         run=run,
+        record=record,
         stale=stale,
         options=options,
     )
@@ -308,11 +314,69 @@ def test_requires_independent_pin_and_exact_boundary(site):
         dict(as_of=True),
         dict(as_of=s.start, loss_at=s.start),
         dict(as_of=s.stop + 20000, loss_at=s.stop + 20000),
+        dict(password=s.other),
+        dict(participants=["owner", "unknown"]),
         dict(participants=["owner", "Owner"]),
         dict(participants=["operator"]),
     ):
         with pytest.raises(prep.PrepareError):
-            prep.record(**(s.options | args), password=s.admin)
+            s.record(**args)
+
+
+def test_record_requires_the_verified_archive_and_private_workspace(site, monkeypatch):
+    for changes in (
+        dict(sha256="0" * 64),
+        dict(snapshot_at=site.start - 1),
+        dict(identity=str(pyrage.x25519.Identity.generate())),
+        dict(target=site.held / "private" / "nested"),
+        dict(target=site.held),
+        dict(target=site.archive.parent / "nested"),
+    ):
+        with pytest.raises(prep.PrepareError):
+            site.record(**changes)
+    unpack = restore._unpack
+
+    def damaged(archive, sha256, identity, work):
+        manifest = unpack(archive, sha256, identity, work)
+        (work / "data/audio/tone.wav").write_bytes(b"damaged")
+        return manifest
+
+    monkeypatch.setattr(restore, "_unpack", damaged)
+    with pytest.raises(prep.PrepareError):
+        site.record()
+    assert not site.target.exists()
+
+
+def test_record_rejects_a_participant_enrolled_after_the_backup(site):
+    folder = site.dest / "stopped"
+    folder.mkdir(mode=0o700)
+    later = folder / "final.db"
+    shutil.copyfile(site.path, later)
+    with catalog.connect(later) as db:
+        recent = records.create_account(db, "Recent")
+        sessions.enroll(db, recent, "recent", secrets.token_urlsafe(28))
+
+    with pytest.raises(prep.PrepareError):
+        site.record(evidence=later, participants=["owner", "recent"])
+    assert not site.target.exists()
+    # The new account does not invalidate existing participants at this stop.
+    proof = site.record(evidence=later)
+    assert not site.target.exists()
+    assert site.run(evidence=later, pin=proof)["enrolled"] == 2
+    with catalog.connect(site.target / restore._DB, read_only=True) as db:
+        assert sessions._lookup(db, "recent") is None
+
+
+def test_record_rejects_a_participant_promoted_after_the_backup(site):
+    folder = site.dest / "stopped"
+    folder.mkdir(mode=0o700)
+    later = folder / "final.db"
+    shutil.copyfile(site.path, later)
+    with catalog.connect(later) as db:
+        db.execute("UPDATE credentials SET admin=1 WHERE login='owner'")
+    with pytest.raises(prep.PrepareError):
+        site.record(evidence=later)
+    assert not site.target.exists()
 
 
 def test_every_enrollee_must_prove_current_identity_and_rotate(site):
@@ -344,7 +408,7 @@ def test_refuses_ambiguous_evidence_even_with_new_pin(site):
         with catalog.connect(bad) as db:
             db.execute(sql)
         with pytest.raises(prep.PrepareError):
-            pin = prep.record(**(s.options | dict(evidence=bad)), password=s.admin)
+            pin = s.record(evidence=bad)
             s.run(pin=pin, evidence=bad)
         assert not s.target.exists()
     bad = suspects / "pending.db"
@@ -392,22 +456,29 @@ def test_record_and_private_console_require_no_echo(site, monkeypatch, capsys):
         str(s.stop),
         "--loss-at",
         str(s.stop),
+        "--archive",
+        str(s.archive),
+        "--target",
+        str(s.target),
     ]
-    monkeypatch.setattr(prep, "getpass", lambda _: s.admin)
+    answers = iter([str(s.key), s.admin])
+    monkeypatch.setattr(prep, "getpass", lambda _: next(answers))
     assert prep.main(["record", *args]) == 0
     assert json.loads(capsys.readouterr().out) == {"recordSha256": s.proof}
-    argv = ["prepare", *args, "--archive", str(s.archive), "--target", str(s.target)]
+    assert not s.target.exists()
 
     def refused(_):
         raise prep.GetPassWarning
 
     monkeypatch.setattr(prep, "getpass", refused)
-    assert prep.main(argv) == 1
-    assert not s.target.exists()
-    assert capsys.readouterr().err.strip() == prep._ERROR
+    for action in ("record", "prepare"):
+        assert prep.main([action, *args]) == 1
+        assert not s.target.exists()
+        captured = capsys.readouterr()
+        assert not captured.out and captured.err.strip() == prep._ERROR
     answers = iter([s.proof, str(s.key), s.admin, s.fresh, s.fresh, s.current, s.reset, s.reset])
     monkeypatch.setattr(prep, "getpass", lambda _: next(answers))
-    assert prep.main(argv) == 0
+    assert prep.main(["prepare", *args]) == 0
     captured = capsys.readouterr()
     assert json.loads(captured.out)["status"] == "prepared-private" and not captured.err
     assert all(
@@ -417,7 +488,7 @@ def test_record_and_private_console_require_no_echo(site, monkeypatch, capsys):
 
 def test_changed_input_or_unconfirmed_voice_stops_preparation(site, monkeypatch):
     s = site
-    missing = prep.record(**(s.options | {"voices_verified": False}), password=s.admin)
+    missing = s.record(voices_verified=False)
     with pytest.raises(prep.PrepareError):
         s.run(pin=missing, voices_verified=False)
     copy = s.dest / "copy"
@@ -497,7 +568,7 @@ def test_rejects_destination_inside_a_held_copy(site):
 def test_reenrollment_alone_grants_no_project_or_private_draft_access(site):
     s = site
     selected = ["owner", "editor"]
-    proof = prep.record(**(s.options | {"participants": selected}), password=s.admin)
+    proof = s.record(participants=selected)
     fresh_editor = secrets.token_urlsafe(28)
     s.run(
         pin=proof,
@@ -542,7 +613,9 @@ def test_reenrollment_alone_grants_no_project_or_private_draft_access(site):
 
 def test_contradictory_final_timestamps_refuse_a_new_record(site):
     s = site
-    bad = s.dest / "future.db"
+    folder = s.dest / "stopped"
+    folder.mkdir(mode=0o700)
+    bad = folder / "future.db"
     for operation in (
         f"UPDATE project_activity SET updated_at={s.stop + 1}",
         f"UPDATE story_versions SET superseded_at={s.stop // 1000 + 1}",
@@ -559,7 +632,7 @@ def test_contradictory_final_timestamps_refuse_a_new_record(site):
             )
             assert db.execute(operation).rowcount
         with pytest.raises(prep.PrepareError):
-            prep.record(**(s.options | dict(evidence=bad)), password=s.admin)
+            s.record(evidence=bad)
 
 
 def test_final_head_cannot_disappear_regress_or_change_at_same_revision(site):
@@ -585,7 +658,7 @@ def test_final_head_cannot_disappear_regress_or_change_at_same_revision(site):
             db.execute(operation)
             if i == 1:
                 db.execute("DELETE FROM story_versions WHERE revision=1")
-        pin = prep.record(**(s.options | dict(evidence=bad)), password=s.admin)
+        pin = s.record(evidence=bad)
         with pytest.raises(prep.PrepareError):
             s.run(pin=pin, evidence=bad)
         assert not s.target.exists()
@@ -609,7 +682,7 @@ def test_damage_after_rebuild_blocks_publication(site, monkeypatch):
 
 def test_record_and_preparation_use_the_same_normalized_logins(site):
     options = {"login": "Operator", "participants": ["Owner"]}
-    proof = prep.record(**(site.options | options), password=site.admin)
+    proof = site.record(**options)
     assert proof == site.proof
     assert site.run(pin=proof, **options)["enrolled"] == 2
 

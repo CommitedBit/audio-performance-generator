@@ -81,14 +81,18 @@ export async function syncEdits(
   let local = project;
   let floor = Math.max(ref.revision, checked?.revision ?? 0);
   const chosen = new Map(decisions.map(d => [d.editId, d]));
-  const settled = new Set<string>();
   const covered = new Set<string>();
   const selectedEnds = new Map<string, ClipTiming>();
-  const matchedStarts = new Map<string, number>();
+  const selectedStarts = new Map<string, number>();
+  // One position comparison resolves every remaining drag on the clip.
+  // A later end comparison must not claim any of those moves again.
+  function settlePosition(original: TimelineEdit, start: number) {
+    selectedStarts.set(original.clipId, start);
+    for (const e of laterTiming(edits, original)) if (e.kind === 'move') covered.add(e.editId);
+  }
   for (const original of edits) {
     const { editId, clipId } = original;
     if (covered.has(editId)) continue;
-    if (original.kind === 'move' && settled.has(clipId)) continue;
     const choice = chosen.get(editId);
     const priorRight = choice && 'kind' in choice && choice.kind === 'timing' && choice.rightOnly ? choice : undefined;
     let pendingTiming: readonly TimelineEdit[] | undefined;
@@ -135,14 +139,12 @@ export async function syncEdits(
       submitted = parseVersion(choice.etag);
       check(choice.clipId === clipId && choice.mine === finalPosition(edits, original) &&
         choice.revision === submitted.revision && submitted.revision > ref.revision);
-      if (choice.matched) {
-        check(choice.use === 'saved' && choice.saved === choice.mine);
-        matchedStarts.set(clipId, choice.saved);
-        for (const e of laterTiming(edits, original)) if (e.kind === 'move') covered.add(e.editId);
-      }
-      settled.add(clipId);
+      if (choice.matched) check(choice.use === 'saved' && choice.saved === choice.mine);
       floor = Math.max(floor, choice.revision);
-      if (choice.use === 'saved') continue;
+      if (choice.use === 'saved') {
+        settlePosition(original, choice.saved);
+        continue;
+      }
       edit = { editId: choice.requestId, projectId: ref.id, clipId, kind: 'move',
         before: choice.saved, after: choice.mine, baseRevision: choice.revision };
     }
@@ -251,9 +253,9 @@ export async function syncEdits(
         // Crossed edges require a full comparison. Keep the start the
         // user already chose unless an explicit local move supplies it.
         const selectedCut = priorRight && !right && later.every(e => e.kind === 'trimEnd') ? priorRight.mine : undefined;
-        // A matching position has no receipt on the original parent.
+        // Keeping a position creates no receipt on the original parent.
         // Use it for the local alternative, never to verify a return.
-        const start = matchedStarts.get(clipId) ?? source.start;
+        const start = selectedStarts.get(clipId) ?? source.start;
         const mine = right?.mine ?? selectedCut ?? (!choice ? combined : undefined) ??
           (edit.kind === 'timing' ? edit.after : finalTiming({ ...source, start }, original, later));
         if (!sameTiming(saved, mine)) {
@@ -291,7 +293,7 @@ export async function syncEdits(
         throw new OfflineConflict({ decision: { ...position, savedDuration: saved.duration, matched: true,
           use: 'saved', requestId: newId() }, snapshot: received });
       }
-      settled.add(clipId);
+      settlePosition(original, mine);
       seen = latest;
       previous = received;
       continue;
@@ -309,6 +311,9 @@ export async function syncEdits(
     const allowed = compatibleChanges(local.clips, received.clips, proof === null ? [edit] : []);
     check(same(received, { ...local, clips: allowed }));
     if (proof === null && latest.revision === seen.revision + 1) check(same(received, apply(previous, edit)));
+    // Until this receipt is verified, a 412 on the replacement itself
+    // still needs all later drags for the full timing comparison.
+    if (choice && edit.kind === 'move') settlePosition(original, edit.after);
     previous = received;
     seen = latest;
     // Only the disputed edit was rebased on a later story. That tag

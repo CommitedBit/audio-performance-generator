@@ -1,11 +1,14 @@
 import { createStore, del, get, keys, set } from 'idb-keyval';
 import { newId } from '../lib/id';
 import type { Clip, Project } from '../types/timeline';
-import { applyEdit, changesTiming, sameTiming, type ClipTiming, type TimelineEdit } from '../store/timelineEdits';
+import { applyEdit, changesTiming, sameTiming, timingOf, type ClipTiming, type TimelineEdit } from '../store/timelineEdits';
 import type { ProjectState } from '../store/useProjectStore';
 
 type Server = NonNullable<ProjectState['server']>;
 type Original = Pick<Clip, 'id' | 'audioId' | 'start' | 'offset' | 'duration' | 'gain' | 'fadeIn' | 'fadeOut'>;
+// A resolved move changes the start used for local replay. The gateway
+// still checks a pending right cut against its original parent.
+export type TimingOrigin = ClipTiming & { comparisonStart?: number };
 type Entry = {
   account: string;
   project: string;
@@ -13,7 +16,7 @@ type Entry = {
   originals: Original[];
   edits: readonly TimelineEdit[];
   parents: (string | undefined)[];
-  timing?: (ClipTiming | undefined)[];
+  timing?: (TimingOrigin | undefined)[];
 };
 
 let database: ReturnType<typeof createStore> | undefined;
@@ -49,7 +52,7 @@ function original({ id, audioId, start, offset, duration, gain, fadeIn, fadeOut 
   return { id, audioId, start, offset, duration, gain, fadeIn, fadeOut };
 }
 
-type TimingOrigins = WeakMap<TimelineEdit, ClipTiming>;
+type TimingOrigins = WeakMap<TimelineEdit, TimingOrigin>;
 
 function restore(entry: Entry, server: Server, parents: WeakMap<TimelineEdit, string>, origins: TimingOrigins) {
   const base = revision(entry.etag);
@@ -76,7 +79,7 @@ function restore(entry: Entry, server: Server, parents: WeakMap<TimelineEdit, st
   }) };
   const clips = new Map(clean.clips.map(c => [c.id, c]));
   const ids = new Set<string>();
-  const seenTiming = new Set<string>();
+  const seenTiming = new Map<string, TimelineEdit>();
   entry.edits.forEach((e, i) => {
     let clip = clips.get(e.clipId);
     const tag = entry.parents[i];
@@ -92,16 +95,25 @@ function restore(entry: Entry, server: Server, parents: WeakMap<TimelineEdit, st
     }
     const timing = entry.timing?.[i];
     if (timing !== undefined) {
-      // A merged receipt can advance the clean timeline past an
-      // unresolved cut. Only its first gesture can need older geometry.
-      requireValid(changesTiming(e) && !seenTiming.has(clip.id) && e.baseRevision < base &&
-        Object.keys(timing).length === 3 && [timing.start, timing.offset, timing.duration].every(validNumber) &&
+      // Only the first timing gesture can need older geometry, except
+      // when a fresh move choice was placed before an unresolved right
+      // cut. That origin can restore only the cut's own before duration.
+      const prior = seenTiming.get(clip.id);
+      const afterChoice = prior && prior === entry.edits[0] && prior.kind === 'move' && prior.baseRevision === base &&
+        prior.before === originals.get(clip.id)?.start && e.kind === 'trimEnd' &&
+        timing.start === clip.start && timing.offset === clip.offset && timing.duration === e.before;
+      const start = timing.comparisonStart;
+      requireValid(changesTiming(e) && (!prior || afterChoice) && e.baseRevision < base &&
+        (start === undefined || (e.kind === 'trimEnd' && timing.duration === e.before &&
+          validNumber(start) && Number.isFinite(start + timing.duration))) &&
+        Object.keys(timing).length === (start === undefined ? 3 : 4) &&
+        [timing.start, timing.offset, timing.duration].every(validNumber) &&
         timing.duration > 0 && timing.offset + timing.duration <= clip.sourceDuration! + 1e-9 &&
         Number.isFinite(timing.start + timing.duration));
       origins.set(e, timing);
-      clip = { ...clip, ...timing };
+      clip = { ...clip, ...timingOf(timing) };
     }
-    if (changesTiming(e)) seenTiming.add(clip.id);
+    if (changesTiming(e)) seenTiming.set(clip.id, e);
     if (e.kind === 'timing') {
       requireValid(Object.keys(e.before).length === 3 && sameTiming(clip, e.before) &&
         Object.keys(e.after).length === 3 &&
@@ -132,9 +144,15 @@ function writer(key: string, scope: AbortSignal, release: () => void,
   // queue exclusive until its last checkpoint or deletion settles.
   lifetime.addEventListener('abort', () => { void tail.then(release); }, { once: true });
   let previous: readonly TimelineEdit[] | undefined;
+  let discarding: { edits: readonly TimelineEdit[] | undefined } | undefined;
   let failed = false;
+  // A retry must never queue the abandoned snapshot behind its deletion.
+  // A new gesture creates a different queue and supersedes the close.
+  function blocked(state: ProjectState) {
+    return discarding && (!discarding.edits || discarding.edits === state.pendingEdits);
+  }
   function write(state: ProjectState) {
-    if (lifetime.aborted) return;
+    if (lifetime.aborted || blocked(state)) return;
     const { server, pendingEdits: edits } = state;
     if (!server || !server.editReceipts || !server.mergeEdits || server.role === 'viewer') return;
     if (previous === edits && !failed) return;
@@ -157,19 +175,27 @@ function writer(key: string, scope: AbortSignal, release: () => void,
     write,
     async flush(state: ProjectState) {
       lifetime.throwIfAborted();
+      if (blocked(state)) throw new Error('Discarding changes on this device.');
       write(state);
       await tail;
+      if (blocked(state)) throw new Error('Discarding changes on this device.');
       if (failed) throw new Error('Could not save on this device. Keep this tab open and retry the save.');
     },
     async discard() {
       lifetime.throwIfAborted();
+      if (discarding) throw new Error('Discarding changes on this device.');
+      discarding = { edits: previous };
       // Only a confirmed user action can remove an unacknowledged edit.
       // Queue the delete behind older checkpoints and ahead of any new edit.
       const removal = tail.then(() => del(key, db()));
       tail = removal.catch(() => { failed = true; });
-      previous = undefined;
-      try { await removal; }
+      try {
+        await removal;
+        if (previous === discarding.edits) previous = undefined;
+        failed = false;
+      }
       catch { throw new Error('Could not discard changes on this device. Keep this tab open and try again.'); }
+      finally { discarding = undefined; }
     },
     close() {
       controller.abort();

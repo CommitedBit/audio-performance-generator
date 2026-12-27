@@ -127,6 +127,38 @@ it('keeps the stopped editor and explains a failed discard before closing', asyn
   expect(store.getState().server).toBeUndefined();
 });
 
+it('blocks both retries while discarding and restores them if the deletion fails', async () => {
+  select('editor');
+  let fail!: () => void;
+  const discard = vi.fn().mockImplementationOnce(() => new Promise<void>((_, reject) => {
+    fail = () => reject(new Error('blocked'));
+  })).mockResolvedValueOnce(undefined);
+  const journal = { write: vi.fn(), close: vi.fn(), discard, flush: vi.fn(), recovered: undefined };
+  const retry = vi.fn();
+  const retryDevice = vi.fn();
+  store.getState().moveClip('c', 2);
+  store.setState({ server: { ...store.getState().server!, journal },
+    saveError: { message: 'Interrupted', retry }, deviceError: { retry: retryDevice } });
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  await act(async () => root.render(<App />));
+  act(() => button('Close project').click());
+  for (const name of ['Retry save', 'Retry device save', 'Close project']) {
+    expect(button(name).disabled).toBe(true);
+    act(() => button(name).click());
+  }
+  expect(retry).not.toHaveBeenCalled();
+  expect(retryDevice).not.toHaveBeenCalled();
+  await act(async () => fail());
+  expect(host.textContent).toContain('Could not discard');
+  expect(store.getState().project.clips[0].start).toBe(2);
+  act(() => { button('Retry save').click(); button('Retry device save').click(); });
+  expect(retry).toHaveBeenCalledOnce();
+  expect(retryDevice).toHaveBeenCalledOnce();
+  await act(async () => button('Close project').click());
+  expect(discard).toHaveBeenCalledTimes(2);
+  expect(store.getState().server).toBeUndefined();
+});
+
 it('places Projects in the account navigation and leaves Viewer playback read-only', async () => {
   select('viewer');
   await act(async () => root.render(<App />));
@@ -1153,6 +1185,122 @@ async function conflictPanel() {
   expect(store.getState().saving).toBe(false);
 }
 
+function delayedDiscard(beforeClose?: () => void) {
+  let finish!: () => void;
+  let fail!: () => void;
+  const discard = vi.fn(() => new Promise<void>((resolve, reject) => {
+    finish = resolve;
+    fail = () => reject(new Error('blocked'));
+  }));
+  const journal = { write: vi.fn(), close: vi.fn(), discard, flush: vi.fn(), recovered: undefined };
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  act(() => store.setState(s => ({ server: { ...s.server!, journal } })));
+  if (beforeClose) act(beforeClose);
+  act(() => button('Close project').click());
+  expect(discard).toHaveBeenCalledOnce();
+  return { finish, fail, journal };
+}
+
+it.each(['before', 'after', 'failed'] as const)('blocks a conflict choice around a confirmed discard (%s)', async order => {
+  await conflictPanel();
+  const read = suspend();
+  const mine = button('Use mine · 18 s');
+  const { finish, fail, journal } = delayedDiscard(order !== 'after' ? () => mine.click() : undefined);
+  if (order === 'after') act(() => mine.click());
+  expect(mine.disabled).toBe(true);
+  expect(button('Keep saved · 14 s').disabled).toBe(true);
+  await act(async () => read(await positionReply(14, 3, 'read')));
+  await act(async () => order === 'failed' ? fail() : finish());
+  expect(request.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  expect(journal.write).not.toHaveBeenCalled();
+  if (order === 'failed') {
+    expect(host.textContent).toContain('Could not discard');
+    expect(mine.disabled).toBe(false);
+    expect(store.getState().pendingEdits).toHaveLength(1);
+  } else expect(store.getState().server).toBeUndefined();
+});
+
+it.each([false, true])('keeps discard state across editor navigation, failed=%s', async failed => {
+  await conflictPanel();
+  const { finish, fail } = delayedDiscard();
+  const direct = fetch;
+  vi.stubGlobal('fetch', (path: string, options?: RequestInit) =>
+    path.endsWith('/live') ? direct(path, options) : new Promise(() => {}));
+  await act(async () => host.querySelector<HTMLAnchorElement>('a[href="/settings"]')!.click());
+  await act(async () => host.querySelector<HTMLAnchorElement>('a[href="/"]')!.click());
+  expect(button('Use mine · 18 s').disabled).toBe(true);
+  expect(button('Close project').disabled).toBe(true);
+  await act(async () => failed ? fail() : finish());
+  if (failed) {
+    expect(button('Use mine · 18 s').disabled).toBe(false);
+    expect(host.textContent).toContain('Could not discard');
+  } else expect(store.getState().server).toBeUndefined();
+});
+
+it('pauses both timing choices while discarding a contested trim', async () => {
+  await openForMerge();
+  const reject = suspend();
+  act(() => store.getState().updateClip('c', { start: .75, offset: .75, duration: .25 }));
+  await act(async () => reject(await cutReply(0, .5, 'conflict', 3)));
+  const { finish } = delayedDiscard();
+  expect(button('Keep saved').disabled).toBe(true);
+  expect(button('Use mine').disabled).toBe(true);
+  await act(async () => finish());
+  expect(store.getState().server).toBeUndefined();
+});
+
+it('finishes discard when access stops without re-saving the abandoned queue', async () => {
+  await watchRole();
+  const fail = suspend();
+  suspend();
+  act(() => store.getState().moveClip('c', 14));
+  await act(async () => fail(new Response(null, { status: 503 })));
+  const denied = suspend();
+  const { finish, journal } = delayedDiscard();
+  await act(async () => denied(new Response(null, { status: 403 })));
+  expect(store.getState().server?.liveStopped).toBe('denied');
+  await act(async () => finish());
+  expect(journal.write).not.toHaveBeenCalled();
+  expect(store.getState().server).toBeUndefined();
+});
+
+it.each(['gesture', 'draft'])('preserves a newer %s that supersedes a delayed close', async kind => {
+  await openForMerge();
+  request.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  await act(async () => store.getState().moveClip('c', 14));
+  const { finish, journal } = delayedDiscard();
+  const input = host.querySelector('textarea')!;
+  act(() => {
+    if (kind === 'gesture') store.getState().moveClip('c', 15);
+    else {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'New line');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  });
+  await act(async () => finish());
+  expect(store.getState().server?.journal).toBe(journal);
+  expect(journal.write).toHaveBeenCalledWith(store.getState());
+  if (kind === 'gesture') expect(store.getState().project.clips[0].start).toBe(15);
+  else expect(input.value).toBe('New line');
+});
+
+it('clears a failed discard warning when Retry save settles the queue', async () => {
+  await openForMerge();
+  request.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  await act(async () => store.getState().moveClip('c', 14));
+  const { fail } = delayedDiscard();
+  await act(async () => fail());
+  expect(host.textContent).toContain('Could not discard');
+  request.mockResolvedValueOnce(await mergeReceipt(1, 3));
+  suspend();
+  await act(async () => button('Retry save').click());
+  expect(host.textContent).toContain('Synced to server');
+  expect(host.textContent).not.toContain('Could not discard');
+  suspend();
+  act(() => store.getState().moveClip('c', 15));
+  expect(host.textContent).not.toContain('Could not discard');
+});
+
 it.each(['mine', 'saved'])('rechecks the %s position once and restores live updates after the choice', async choice => {
   await conflictPanel();
   const read = suspend();
@@ -1286,7 +1434,29 @@ it('formats timing values for reading without rounding the decision sent to the 
   expect(body.after.duration).toBe(1 - .56);
 });
 
-it('keeps distinct timing options visible below one microsecond', async () => {
+it.each(['Keep saved', 'Use mine'])('explains the pending move when %s only chooses duration', async action => {
+  await openForMerge();
+  const reject = suspend();
+  act(() => store.getState().updateClip('c', { duration: .75 }));
+  act(() => store.getState().moveClip('c', .5));
+  const move = store.getState().pendingEdits[1];
+  const reply = await cutReply(0, .6, 'conflict', 3);
+  reply.headers.set('X-Story-Conflict', 'timing');
+  await act(async () => reject(reply));
+  const group = host.querySelector('[role="group"][aria-label="Choose clip duration"]');
+  expect(group?.textContent).toContain('Your move to 0.5 s stays queued and will be checked separately.');
+  expect([...group!.querySelectorAll('dt')].map(e => e.textContent)).toEqual(['Duration', 'Duration']);
+  expect([...group!.querySelectorAll('dd')].map(e => e.textContent)).toEqual(['0.6 s', '0.75 s']);
+  request.mockResolvedValueOnce(await cutReply(0, .6, 'read', 3));
+  suspend();
+  await act(async () => button(action).click());
+  const mine = action === 'Use mine';
+  expect(store.getState().pendingEdits).toEqual(mine
+    ? [expect.objectContaining({ kind: 'trimEnd', before: .6, after: .75 }), move] : [move]);
+  expect(store.getState().project.clips[0]).toMatchObject({ start: .5, duration: mine ? .75 : .6 });
+});
+
+it('keeps distinct durations visible below one microsecond without a pending move', async () => {
   await openForMerge();
   const reject = suspend();
   act(() => store.getState().updateClip('c', { duration: .50000001 }));
@@ -1294,8 +1464,8 @@ it('keeps distinct timing options visible below one microsecond', async () => {
   reply.headers.set('X-Story-Conflict', 'timing');
   await act(async () => reject(reply));
   const values = host.querySelectorAll('.timing-option dd');
-  expect(values[2].textContent).toBe('0.5 s');
-  expect(values[5].textContent).toBe('0.50000001 s');
+  expect([...values].map(e => e.textContent)).toEqual(['0.5 s', '0.50000001 s']);
+  expect(host.textContent).not.toContain('Your move');
 });
 
 it('resumes live reads after two appends without sending another edit or losing the draft', async () => {

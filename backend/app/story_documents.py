@@ -606,13 +606,16 @@ def _compare_pending(
 
     if kind not in timeline_edits.TIMING:
         raise StaleRevision
-    # A merged acknowledgement can skip a competing trim. Walk only the
-    # actual chain of this queue's receipts back to its downloaded revision.
+    # A move can start before a gain reply and a trim just after it.
+    # Earlier gestures may predate the trim, but their verified parent
+    # chain must reach its exact base. A merged reply can skip that base.
     step = submitted
     while step > base:
-        if step not in own or checked[step]["baseRevision"] != base:
+        if step not in own or checked[step]["baseRevision"] > base:
             raise StaleRevision
         step = parents[step][1]
+    if step != base:
+        raise StaleRevision
 
     changes = []
     for rev, prior in checked.items():

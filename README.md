@@ -797,8 +797,9 @@ whether the last update arrived before sending more changes. If
 **Device save failed** appears, keep this tab open, check available
 browser storage and choose **Retry device save**. This retries the
 local write or cleanup. If **Unsaved edits** remains, choose **Retry
-save** as well. Confirming a discard can remove pending edits.
-A request already sent may still finish.
+save** as well. Confirming a discard pauses both retries while this
+tab removes the pending changes. If removal fails, keep the tab open
+and try again. A request already sent may still finish.
 
 On a server with edit receipts and merging, each tab keeps a recovery
 queue for the signed-in account and project. This requires IndexedDB
@@ -815,6 +816,11 @@ Check version history before restoring.
 This queue covers timeline edits only. It records edit, clip and audio
 identifiers, version references and numeric changes. Clearing site data
 or losing the device can lose changes that have not reached the server.
+Finish pending edits before switching to an older browser build. It
+may be unable to read saved timing choices. If a previous build
+already dropped the original bounds of a trim, reopening cannot
+reconstruct them. Keep the profile intact and compare the saved version
+with your intended cut before deciding whether to discard and reapply it.
 Download the project separately for offline playback and editing.
 
 With catalog 16, moving a clip and shortening its end produce two
@@ -867,9 +873,15 @@ Wait for **Synced to server** before closing this tab.
 If you trim one second from the start of a six-second line and another
 Editor trims one second from its end, the result is four seconds long.
 It starts one second later and skips one more second of the recording.
-Gain and fade changes can save alongside either trim.
+Gain and fade changes can save alongside either trim. If a move is
+waiting to save, the editor keeps the original clip bounds for the
+next trim, even when another save finishes between gestures.
 
-When two cuts disagree on the same edge, the handles cross, or one
+When only the end times disagree, **Choose clip duration** compares
+the two lengths. A pending move stays in the queue. The editor checks
+its position separately, whichever duration you choose.
+
+When two cuts disagree on the start, the handles cross, or one
 Editor moves a clip while the other trims its start, **Choose clip
 timing** shows both versions. **Start** is the time on the timeline.
 **Source offset** is where playback begins in the recording.
@@ -879,8 +891,7 @@ mine** to choose all three values together. Matching cuts need no choice.
 If both Editors choose the same gain or fade, saving continues without a
 prompt. For different values, use **Keep saved** or **Use mine**.
 If someone changes a value and then restores it before you decide, the
-editor can ask again. An independent move can survive a disagreement
-about the end of a clip. A verified project rename keeps its new title.
+editor can ask again. A verified project rename keeps its new title.
 A whole-project replacement or missing history can still interrupt a
 save. Check for **Unsaved edits** before leaving the tab.
 
@@ -1080,6 +1091,10 @@ to compare again. If the story changes, review the new times.
 
 For a gain, fade or trim conflict, compare the saved and offline
 values. When only the duration differs, queued moves stay separate.
+If you already chose a position, the next trim comparison uses that
+position. To finish a decision later, reconnect and reopen **Projects**
+with the same account in the original browser profile. Choose **Refresh**
+if needed. **Open offline** stays unavailable until the decision syncs.
 For a complete timing choice, check the start, source offset and
 duration together. Compatible cuts combine automatically.
 
@@ -1226,10 +1241,17 @@ catalog and remains available when the backup drive is disconnected.
 A status lookup does not revalidate the drive. A second concurrent
 creation is refused.
 
-Use `lastSuccess.snapshotAt` for the snapshot cutoff in UTC milliseconds.
-The backup can omit changes made before `finishedAt` if they came after
-the snapshot. A null cutoff means an older receipt. Verify the cutoff
-against the archive manifest before planning a recovery.
+For new backups, `lastSuccess.snapshotAt` dates the SQLite snapshot
+in UTC milliseconds. Creation needs write access to the catalog file.
+It briefly reserves the SQLite writer while opening and dating the
+snapshot, then releases that reservation before copying. A busy
+writer can delay or prevent a backup. Check for a successful receipt.
+
+Changes after the snapshot can be missing even if they precede
+`finishedAt`. Clocks can drift and writes can share a millisecond.
+Older receipts can show a null cutoff or a time earlier than an
+included write, even when the manifest agrees. Check the digest and
+manifest and reconcile from the verified contents of the archive.
 
 If the clock moves backwards after publication, a complete
 `story-<lastAttempt.id>.tar.age` can exist without a success receipt.
@@ -1295,8 +1317,10 @@ python -m app.restore /mnt/copy/story-example.tar.age /srv/recovery/trial --sha2
 
 Enter the matching age X25519 identity only at the hidden terminal
 prompt. A successful run reports `isolated`, the cutoff `snapshotAt`
-in UTC milliseconds, the archive digest and the file count. Compare
-these with your records. Preserve the archive and receipt separately.
+in UTC milliseconds, the archive digest and the file count. Restore
+preserves the time recorded in the original manifest, including for
+older archives. Compare the verified contents with your records.
+Preserve the archive and receipt separately.
 
 The recovery directory contains plaintext. Protect it as carefully as
 the live server. The command checks a format 1 archive, catalog version
@@ -1370,8 +1394,9 @@ the evidence and retry from the original isolated restore in a new
 directory. Protect any working files left by an interruption.
 
 The printed report and private `recovery.json` preserve the backup
-cutoff `snapshotAt`. Work between that cutoff and `lossAt` could be
-missing for the entire `gapMs`. The interval after `evidenceAt` is
+cutoff `snapshotAt`. Use `gapMs` to identify the period to investigate
+up to `lossAt`. Check which changes survived in the recovered catalog,
+especially for older backups. The interval after `evidenceAt` is
 `uncheckedMs`, or the full gap without evidence. For example, a Friday
 backup, Sunday catalog and Monday failure at the same hour leave three
 days of possible lost work and one day of unchecked access changes.
@@ -1385,8 +1410,11 @@ cannot recall files already downloaded by disconnected devices.
 
 After a witnessed planned shutdown, an administrator with a separately
 retained final catalog can [prepare a private recovery copy](docs/recovery-preparation.md).
-This procedure leaves both restricted directories intact and starts no
-services. If the final state is unknown, keep the recovery isolated.
+Before recording the stop, verify the original encrypted backup on
+the offline recovery machine. The administrator and every participant
+must have matching accounts in that backup and the final catalog.
+This procedure leaves both restricted directories intact and starts
+no services. If the final state is unknown, keep the recovery isolated.
 
 ### Delete a project permanently
 
@@ -1485,7 +1513,11 @@ Keep writing, change draft types or leave the editor. Once accepted, the
 take continues privately in the original project. Completion leaves the
 timeline and newer text alone. If you still have the submitted draft
 open, the editor checks for a newer version from another device before
-the next take. Local typing and unfinished duration edits stay in place.
+the next take. If you also choose **Refresh drafts**, the editor keeps
+the newest revision returned for that draft, even if the replies
+arrive out of order. Local typing and unfinished duration edits stay
+in place. If you type a duration while another project is opening,
+the current editor stays open so you can finish the edit.
 If the check fails, open the original draft type and choose **Refresh
 drafts** before generating again. To inspect earlier jobs, use the
 scoped API below.

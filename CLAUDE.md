@@ -287,6 +287,15 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   changes all three values in one receipt. Replay any earlier history
   needed by merged timing receipts, including changes before the new
   request's base. Keep display rounding out of saved seconds.
+- Carry the original clip bounds to the next affected trim before
+  retiring a queued move. A choice of start leaves independent duration
+  changes pending. Keep the original position used for comparison
+  separate from the position selected for replay. A receipt for an
+  earlier gesture may start before the trim's base, but the verified
+  parent chain must reach that exact base.
+- A discard belongs to the open project, even across route changes.
+  Block retries and retire outstanding conflict reads while deleting
+  the queue. A change in access alone cannot recreate discarded work.
 - On `X-Story-Live: 1`, the open editor follows `/v1/projects/{id}/live`
   through the same proxy. The cursor is the last confirmed story ETag.
   The gateway checks current access and reads in one read-only snapshot

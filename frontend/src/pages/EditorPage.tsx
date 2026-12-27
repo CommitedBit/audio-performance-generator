@@ -1,8 +1,7 @@
-import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { currentSession } from '../api/accounts';
 import { pausePlayback } from '../api/accountScope';
-import { choosePosition } from '../api/library';
+import { cancelPositionCheck, choosePosition } from '../api/library';
 import VersionHistory from '../components/VersionHistory';
 import ListenerMix from '../components/ListenerMix';
 import ClipSettings from '../components/ClipSettings';
@@ -37,25 +36,33 @@ function seconds(value: number, other: number) {
 
 function StoryEditor({ reconnecting }: { reconnecting: boolean }) {
   const project = useProjectStore(s => s.project);
+  const pending = useProjectStore(s => s.pendingEdits);
   const server = useProjectStore(s => s.server)!;
   const saving = useProjectStore(s => s.saving);
   const failure = useProjectStore(s => s.saveError);
   const deviceError = useProjectStore(s => s.deviceError);
   const cleaning = useProjectStore(s => s.cleaningDevice);
-  const [closeError, setCloseError] = useState('');
-  const [closing, setClosing] = useState(false);
+  const discard = useProjectStore(s => s.discard);
+  const closing = !!discard && discard.journal === server.journal && !discard.failed;
   const dirty = server.clean !== project;
+  const closeError = discard?.failed && discard.journal === server.journal && discard.edits === pending &&
+    (dirty || deviceError || cleaning) &&
+    'Could not discard changes on this device. Keep this tab open and try again.';
   const viewer = server.role === 'viewer';
   const phase = server.placement?.phase;
   const choice = server.position;
+  const durationOnly = choice?.timing && choice.durationOnly;
+  const moved = durationOnly && pending.some(e => e.clipId === choice.clipId && e.kind === 'move')
+    ? project.clips.find(c => c.id === choice.clipId) : undefined;
   const setting = choice && !choice.timing && choice.setting;
   const label = setting && { gain: 'gain', fadeIn: 'fade in', fadeOut: 'fade out' }[setting];
-  const prompt = label ? 'Choose ' + label : 'Choose a clip position';
+  const prompt = choice?.timing ? (durationOnly ? 'Choose clip duration' : 'Choose clip timing') :
+    label ? 'Choose ' + label : 'Choose a clip position';
   const unit = setting === 'gain' ? '' : ' s';
   const sync = server.restoring ? 'Restoring version…' :
     phase === 'pending' ? 'Adding to timeline…' : phase === 'retry' ? 'Placement unconfirmed' :
     phase === 'changed' || phase === 'denied' ? 'Reopen project' :
-    choice ? (choice.checking ? 'Checking saved clip…' : choice.timing ? 'Choose clip timing' : prompt) :
+    choice ? (choice.checking ? 'Checking saved clip…' : prompt) :
     deviceError ? 'Device save failed' : saving || cleaning ? 'Saving…' :
     dirty ? 'Unsaved edits' : server.journalIssue ? 'Saved version' : 'Synced to server';
   const role = { owner: 'Owner', editor: 'Editor', viewer: 'Viewer' }[server.role];
@@ -67,14 +74,23 @@ function StoryEditor({ reconnecting }: { reconnecting: boolean }) {
       : 'Discard unsaved timeline changes and close this project?')) return;
     if ((dirty || deviceError || cleaning) && server.journal) {
       const drafts = draftEditNumber();
-      setClosing(true);
+      const closingServer = cancelPositionCheck(server);
+      const attempt = { journal: server.journal, edits: pending };
+      useProjectStore.setState({ discard: attempt });
       try { await server.journal.discard(); }
       catch {
-        setCloseError('Could not discard changes on this device. Keep this tab open and try again.');
+        if (useProjectStore.getState().discard === attempt) {
+          useProjectStore.setState({ discard: { ...attempt, failed: true } });
+        }
         return;
-      } finally { setClosing(false); }
+      }
+      if (useProjectStore.getState().discard === attempt) useProjectStore.setState({ discard: undefined });
       const current = useProjectStore.getState();
-      if (current.server !== server || current.project !== project || draftEditNumber() !== drafts) {
+      // The access watch can stop this visit during deletion. Its metadata
+      // change alone must never restore an abandoned queue.
+      const stopped = current.server?.liveStopped && current.server.journal === server.journal &&
+        current.server.liveVisit === server.liveVisit && current.pendingEdits === pending;
+      if ((current.server !== closingServer && !stopped) || current.project !== project || draftEditNumber() !== drafts) {
         if (current.server?.journal === server.journal) server.journal.write(current);
         return;
       }
@@ -101,13 +117,13 @@ function StoryEditor({ reconnecting }: { reconnecting: boolean }) {
             {role} · {reconnecting ? 'Reconnecting to live updates…' : sync}
           </span>
         </div>
-        {!viewer && failure && <button onClick={failure.retry}>Retry save</button>}
+        {!viewer && failure && <button disabled={closing} onClick={failure.retry}>Retry save</button>}
         <button disabled={saving || cleaning || closing} onClick={close}>Close project</button>
       </div>
       {closeError && <p role="alert">{closeError}</p>}
       {deviceError && <div role="alert">
         {dirty ? 'The latest edits are not safe on this device.' : 'Old edits could return on this device.'}
-        {' '}Keep this tab open. <button onClick={deviceError.retry}>Retry device save</button>
+        {' '}Keep this tab open. <button disabled={closing} onClick={deviceError.retry}>Retry device save</button>
       </div>}
       {server.journalIssue && <p role="alert">
         {server.journalIssue === 'unavailable'
@@ -118,23 +134,29 @@ function StoryEditor({ reconnecting }: { reconnecting: boolean }) {
       </p>}
       {failure && <p className="error" role="alert">{failure.message}</p>}
       {choice?.timing ? (
-        <div className="panel position-choice" role="group" aria-label="Choose clip timing">
+        <div className="panel position-choice" role="group" aria-label={prompt}>
           <div className="spacer">
             <strong>{choice.label}</strong>
-            <div className="muted">These edits overlap. Choose which timing everyone will hear.</div>
+            <div className="muted">{durationOnly
+              ? 'Choose the duration only.'
+              : 'These edits overlap. Choose which timing everyone will hear.'}
+              {moved && <> Your move to {seconds(moved.start, choice.saved.start)} stays queued and will be checked separately.</>}
+            </div>
           </div>
           {(['saved', 'mine'] as const).map(side => {
             const cut = choice[side];
             const other = side === 'saved' ? choice.mine : choice.saved;
             return (
               <div className="timing-option" key={side}>
-                <strong>{side === 'saved' ? 'Saved timing' : 'Your timing'}</strong>
+                <strong>{side === 'saved' ? 'Saved' : 'Your'} {durationOnly ? 'duration' : 'timing'}</strong>
                 <dl>
-                  <dt>Start</dt><dd>{seconds(cut.start, other.start)}</dd>
-                  <dt>Source offset</dt><dd>{seconds(cut.offset, other.offset)}</dd>
+                  {!durationOnly && <>
+                    <dt>Start</dt><dd>{seconds(cut.start, other.start)}</dd>
+                    <dt>Source offset</dt><dd>{seconds(cut.offset, other.offset)}</dd>
+                  </>}
                   <dt>Duration</dt><dd>{seconds(cut.duration, other.duration)}</dd>
                 </dl>
-                <button disabled={choice.checking} onClick={() => void choosePosition(choice, side)}>
+                <button disabled={closing || choice.checking} onClick={() => void choosePosition(choice, side)}>
                   {side === 'saved' ? 'Keep saved' : 'Use mine'}
                 </button>
               </div>
@@ -151,10 +173,10 @@ function StoryEditor({ reconnecting }: { reconnecting: boolean }) {
               : 'This clip moved twice. Choose where it should start for everyone.'}</div>
           </div>
           <div className="row">
-            <button disabled={choice.checking} onClick={() => void choosePosition(choice, 'saved')}>
+            <button disabled={closing || choice.checking} onClick={() => void choosePosition(choice, 'saved')}>
               Keep saved · {choice.saved}{unit}
             </button>
-            <button disabled={choice.checking} onClick={() => void choosePosition(choice, 'mine')}>
+            <button disabled={closing || choice.checking} onClick={() => void choosePosition(choice, 'mine')}>
               Use mine · {choice.mine}{unit}
             </button>
           </div>

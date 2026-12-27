@@ -933,3 +933,77 @@ it('binds a matching position to the final drag without claiming the independent
   rows.set(key, { ...row, work: { ...work, edits: [move, last, level] } });
   await expect(readWork(recoverable, signal)).rejects.toThrow(OfflineWorkError);
 });
+
+it.each([
+  { positionUse: 'saved', use: 'saved', repeated: false }, { positionUse: 'saved', use: 'mine', repeated: false },
+  { positionUse: 'saved', use: 'saved', repeated: true }, { positionUse: 'saved', use: 'mine', repeated: true },
+  { positionUse: 'mine', use: 'saved', repeated: false }, { positionUse: 'mine', use: 'mine', repeated: false },
+  { positionUse: 'mine', use: 'saved', repeated: true }, { positionUse: 'mine', use: 'mine', repeated: true },
+] as const)('reopens after choosing $positionUse position and $use timing over a peer left trim (repeat $repeated)',
+  async ({ positionUse, use, repeated }) => {
+    const trim = { ...move, kind: 'trimEnd', before: 5, after: 3, editId: newId() } as const;
+    const end = { ...trim, editId: newId(), before: 3, after: 2 };
+    const edits = [move, trim, ...(repeated ? [last, end] : []), echo];
+    const position = { ...choice, use: positionUse, mine: repeated ? last.after : move.after };
+    const start = position[positionUse];
+    const saved = { start: start + 1, offset: 2, duration: 4 };
+    const mine = { start, offset: 1, duration: repeated ? end.after : trim.after };
+    const tag = (revision: number) => '"' + revision + '-' + 'd'.repeat(64) + '"';
+    const compared = positionUse === 'mine' ? 7 : 6;
+    const pick = { ...newer, revision: compared, etag: tag(compared), kind: 'timing', editId: trim.editId,
+      initial: null, saved, mine, use, ...(repeated && { covered: [end.editId] }) } as const;
+    const first = await writeWork(recoverable, { edits, drafts: {} }, undefined, signal);
+    const selected = await recordDecision(recoverable, first, position, signal);
+    const requests: unknown[] = [];
+    let peerCut = false;
+    const send = vi.fn<typeof fetch>(async (_, init) => {
+      const edit = JSON.parse(String(init?.body));
+      const parent = new Headers(init?.headers).get('X-Story-Base')!;
+      requests.push({ edit, parent });
+      const positioning = edit.editId === position.requestId;
+      const conflict = edit.editId === trim.editId;
+      const moved = edit.editId === echo.editId;
+      if (conflict) peerCut = true;
+      const revision = positioning && !peerCut ? 6 : positioning || conflict ? compared :
+        compared + Number(use === 'mine') + Number(moved);
+      const headers = new Headers({ 'X-Story-Role': 'editor', 'X-Story-Edits': '1', 'Cache-Control': 'no-store',
+        'X-Story-Base': parent, 'X-Story-Edit-Id': edit.editId, ETag: tag(revision) });
+      if (conflict) headers.set('X-Story-Conflict', 'timing');
+      else headers.set('X-Story-Edit-Revision', String(positioning ? 6 : revision));
+      // Reopening recovers the original move receipt alongside the newer peer cut.
+      if (positioning && peerCut) headers.set('X-Story-Committed-ETag', tag(6));
+      const bounds = positioning && !peerCut ? { start } : positioning || conflict ? saved : pick[use];
+      const clips = [{ ...clip, ...bounds }, { ...clip, id: echo.clipId, start: moved ? echo.after : echo.before }];
+      return Response.json(documentFor({ ...base.project, clips }), { headers, status: conflict ? 412 : 200 });
+    });
+    vi.stubGlobal('fetch', send.mockResolvedValueOnce(Response.json({ id: 'ada', name: 'Ada', kind: 'guest', admin: false })));
+    try {
+      await requestSession('GET');
+      async function reopen() {
+        const row = await readWork(recoverable, signal);
+        return syncEdits(recoverable, row.work.edits, signal, row.decisions);
+      }
+      const dispute = await reopen().catch(error => error);
+      if (!(dispute instanceof OfflineConflict) || !dispute.timing) throw new Error('Expected a timing comparison');
+      const { label, ...comparison } = dispute.timing.comparison;
+      expect(label).toBe(clip.label);
+      const decision = { ...comparison, use, requestId: pick.requestId };
+      expect.soft(decision).toEqual(pick);
+      if (repeated) {
+        await expect(recordDecision(recoverable, selected, { ...pick, covered: [last.editId, end.editId] }, signal))
+          .rejects.toThrow(OfflineWorkError);
+      }
+      const generation = await recordDecision(recoverable, selected, decision, signal);
+      expect(await readWork(recoverable, signal)).toMatchObject({ generation, decisions: [position, pick] });
+      expect(await reopen()).toBe(compared + Number(use === 'mine') + 1);
+      const drag = { ...move, baseRevision: position.revision, before: position.saved, after: start, editId: position.requestId };
+      const prefix = positionUse === 'mine' ? [{ edit: drag, parent: position.etag }] : [];
+      const timing = { ...trim, kind: 'timing', baseRevision: compared, before: saved, after: mine, editId: pick.requestId };
+      expect(requests).toEqual([...prefix, { edit: trim, parent: base.etag }, ...prefix,
+        ...(use === 'mine' ? [{ edit: timing, parent: pick.etag }] : []), { edit: echo, parent: base.etag }]);
+      await acknowledgeWork(recoverable, generation, signal);
+      expect(await hasWork(base.accountId, base.ref.id, signal)).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });

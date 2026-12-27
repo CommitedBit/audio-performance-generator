@@ -6,16 +6,19 @@ import io
 import json
 import os
 import secrets
+import sqlite3
 import stat
 import tarfile
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from threading import Event
 from types import SimpleNamespace
 
 import pyrage
 import pytest
 
-from app import backup, catalog, records, sessions
+from app import backup, catalog, records, restore, sessions
 
 
 @pytest.fixture
@@ -189,6 +192,99 @@ def test_cli_reports_snapshot_before_a_later_change_and_publication(mounted, mon
     assert success["snapshotAt"] == manifest["snapshotAt"] == start + 10
     assert backup.main(["admin"]) == 0
     assert json.loads(capsys.readouterr().out) == report
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+def test_snapshot_waits_for_a_catalog_writer_and_dates_the_restored_contents(mounted, monkeypatch, journal):
+    path, drive, password, identity = mounted
+    ready, locked, starting = Event(), Event(), Event()
+    connect = sqlite3.connect
+
+    def observe(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(lambda sql: starting.set() if sql.startswith("BEGIN") else None)
+        return db
+
+    def available(*args):
+        ready.set()
+        assert locked.wait(10)
+        return True
+
+    with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as change:
+        change.setattr(backup, "_separate_storage", available)
+        with closing(connect(path)) as writer, writer:
+            assert writer.execute(f"PRAGMA journal_mode={journal}").fetchone()[0] == journal.lower()
+            request = pool.submit(backup.run, "admin", password, create=True)
+            assert ready.wait(10)
+            writer.execute("BEGIN EXCLUSIVE")
+            change.setattr(sqlite3, "connect", observe)
+            locked.set()
+            assert starting.wait(10)
+            # The backup has attempted its transaction. Let the real clock
+            # advance past that millisecond before writing the included row.
+            time.sleep(0.01)
+            owner = writer.execute("SELECT id FROM accounts").fetchone()[0]
+            records.create_project(writer, owner, "During the wait", project_id="during")
+        success = request.result()["lastSuccess"]
+
+    assert success
+    target = drive / "isolated"
+    restored = restore.run(drive / success["file"], target, success["sha256"], str(identity))
+    manifest = json.loads((target / "recovery.json").read_bytes())["manifest"]
+    assert restored["snapshotAt"] == manifest["snapshotAt"] == success["snapshotAt"]
+    with restore.review(target) as (copy, _), catalog.connect(copy, read_only=True) as db:
+        row = db.execute("SELECT updated_at FROM project_activity WHERE project_id='during'").fetchone()
+        assert row is not None and row[0] <= success["snapshotAt"]
+
+
+@pytest.mark.parametrize("journal", ["DELETE", "WAL"])
+def test_readonly_catalog_cannot_confirm_a_writer_reservation(mounted, monkeypatch, journal):
+    path, drive, password, _ = mounted
+    connect = sqlite3.connect
+
+    def readonly(database, *args, **kwargs):
+        # Force SQLite's read-only fallback even on CI running as root.
+        if database == path.as_uri() + "?mode=rw":
+            database = path.as_uri() + "?mode=ro"
+        return connect(database, *args, **kwargs)
+
+    with closing(connect(path)) as live:
+        assert live.execute(f"PRAGMA journal_mode={journal}").fetchone()[0] == journal.lower()
+        before = path.read_bytes()
+        version = live.execute("PRAGMA data_version").fetchone()
+        good = backup.run("admin", password, create=True)["lastSuccess"]
+        assert good
+        monkeypatch.setattr(sqlite3, "connect", readonly)
+        report = backup.run("admin", password, create=True)
+        assert report["lastAttempt"]["status"] == "failed" and report["lastAttempt"]["reason"] == "snapshot"
+        assert report["lastSuccess"] == good and list(drive.iterdir()) == [drive / good["file"]]
+        assert backup.run("admin", password) == report
+        # Neither a successful reservation nor a failed probe may alter live data.
+        assert live.execute("PRAGMA data_version").fetchone() == version
+        assert path.read_bytes() == before
+
+
+def test_wal_writer_can_commit_after_the_cutoff_before_copying_starts(mounted, monkeypatch):
+    path, drive, password, identity = mounted
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    capture = backup.backup_snapshot.capture
+
+    def write_then_copy(db, *args, **kwargs):
+        with closing(sqlite3.connect(path, timeout=0)) as writer, writer:
+            writer.execute("BEGIN IMMEDIATE")
+            owner = writer.execute("SELECT id FROM accounts").fetchone()[0]
+            records.create_project(writer, owner, "Later WAL commit", project_id="later")
+        capture(db, *args, **kwargs)
+
+    monkeypatch.setattr(backup.backup_snapshot, "capture", write_then_copy)
+    success = backup.run("admin", password, create=True)["lastSuccess"]
+    assert success
+    with catalog.connect(path, read_only=True) as db:
+        assert db.execute("SELECT id FROM projects").fetchone()[0] == "later"
+    packed = pyrage.decrypt((drive / success["file"]).read_bytes(), [identity])
+    with tarfile.open(fileobj=io.BytesIO(packed)) as archive:
+        assert b"Later WAL commit" not in archive.extractfile("catalog.sqlite3").read()
 
 
 def test_legacy_success_has_unknown_cutoff_and_read_does_not_rewrite_it(mounted, monkeypatch, capsys):

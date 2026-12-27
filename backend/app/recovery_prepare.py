@@ -69,7 +69,19 @@ def _check_times(later: sqlite3.Connection, stop: int) -> None:
             raise ValueError
 
 
+def _enrollment(
+    db: sqlite3.Connection, later: sqlite3.Connection, name: str
+) -> tuple[sqlite3.Row, sqlite3.Row]:
+    # A login added or promoted since the backup cannot be re-enrolled.
+    # Check the same fields at the witnessed stop and during rotation.
+    prior, final = sessions._lookup(db, name), sessions._lookup(later, name)
+    if not prior or not final or any(prior[k] != final[k] for k in ("id", "login", "kind", "admin")):
+        raise PermissionError
+    return prior, final
+
+
 def _commitment(
+    db: sqlite3.Connection,
     later: sqlite3.Connection,
     digest: str,
     sha256: str,
@@ -92,7 +104,7 @@ def _commitment(
     names = [sessions.normalize_login(name) for name in (login, *participants)]
     if len(set(names)) != len(names):
         raise ValueError
-    ids = [sessions._lookup(later, name)["id"] for name in names]
+    ids = [_enrollment(db, later, name)[0]["id"] for name in names]
     # v20 has no installation UUID. Bind the exact final bytes, the original archive,
     # and stable account IDs in addition to checking lineage in surviving().
     return restore._checksum(
@@ -110,8 +122,34 @@ def _commitment(
     )
 
 
+def _destination(archive: Path, target: Path, evidence: Path) -> os.stat_result:
+    owner = restore._location(target)
+    if (
+        os.path.lexists(target)
+        or target.is_relative_to(archive.parent)
+        or target.is_relative_to(evidence.parent)
+        or any(
+            os.path.lexists(folder / marker)
+            for folder in target.parents
+            for marker in ("recovery.json", "preparation.json")
+        )
+    ):
+        raise ValueError
+    return owner
+
+
+def _verify_archive(archive: Path, sha256: str, identity: str, snapshot_at: int, work: Path) -> None:
+    manifest = restore._unpack(archive, sha256, identity, work)
+    restore_checks.verify(work, manifest)
+    if snapshot_at != manifest["snapshotAt"]:
+        raise ValueError
+
+
 def record(
     *,
+    archive: Path,
+    target: Path,
+    identity: str,
     evidence: Path,
     sha256: str,
     snapshot_at: int,
@@ -124,19 +162,28 @@ def record(
 ) -> str:
     """At the witnessed stop only. The owner must retain and authenticate this value independently."""
     try:
+        _destination(archive, target, evidence)
         initial = recovery_evidence._pin(evidence)
-        with sessions.administrator(evidence, login, password)() as (later, _), evidence.open("rb") as stream:
-            result = _commitment(
-                later,
-                backup._digest(stream),
-                sha256,
-                snapshot_at,
-                as_of,
-                loss_at,
-                login,
-                participants,
-                voices_verified,
-            )
+        with tempfile.TemporaryDirectory(prefix=".story-record-", dir=target.parent) as folder:
+            work = Path(folder)
+            _verify_archive(archive, sha256, identity, snapshot_at, work)
+            with (
+                catalog.connect(work / restore._DB, read_only=True) as db,
+                recovery_evidence.surviving(db, evidence, login, password) as later,
+                evidence.open("rb") as stream,
+            ):
+                result = _commitment(
+                    db,
+                    later,
+                    backup._digest(stream),
+                    sha256,
+                    snapshot_at,
+                    as_of,
+                    loss_at,
+                    login,
+                    participants,
+                    voices_verified,
+                )
         if recovery_evidence._pin(evidence) != initial:
             raise ValueError
         return result
@@ -153,13 +200,8 @@ def _replacement(
     db: sqlite3.Connection, later: sqlite3.Connection, login: str, current: str, read: Callable[[str], str]
 ) -> tuple[bytes, bytes, str]:
     name = sessions.normalize_login(login)
-    prior, final = sessions._lookup(db, name), sessions._lookup(later, name)
-    if (
-        not prior
-        or not final
-        or any(prior[k] != final[k] for k in ("id", "login", "kind", "admin"))
-        or not _matches(final, current)
-    ):
+    prior, final = _enrollment(db, later, name)
+    if not _matches(final, current):
         raise PermissionError
     password = read(f"New password for {name}: ")
     if password != read("Repeat new password: ") or _matches(prior, password) or _matches(final, password):
@@ -286,18 +328,8 @@ def run(
 ) -> dict:
     """Create a private derivative only. No existing recovery or service is modified."""
     try:
-        owner = restore._location(target)
-        if (
-            os.path.lexists(target)
-            or not restore._DIGEST.fullmatch(approval)
-            or target.is_relative_to(archive.parent)
-            or target.is_relative_to(evidence.parent)
-            or any(
-                os.path.lexists(folder / marker)
-                for folder in target.parents
-                for marker in ("recovery.json", "preparation.json")
-            )
-        ):
+        owner = _destination(archive, target, evidence)
+        if not restore._DIGEST.fullmatch(approval):
             raise ValueError
         initial = recovery_evidence._pin(evidence)
         with tempfile.TemporaryDirectory(prefix=".story-prepare-", dir=target.parent) as folder:
@@ -307,9 +339,8 @@ def run(
             with copy.open("xb") as stream:
                 os.fchmod(stream.fileno(), 0o600)
                 digest = restore._copy(evidence, stream)
-            manifest = restore._unpack(archive, sha256, identity, work)
-            restore_checks.verify(work, manifest)
-            if snapshot_at != manifest["snapshotAt"] or initial != recovery_evidence._pin(evidence):
+            _verify_archive(archive, sha256, identity, snapshot_at, work)
+            if initial != recovery_evidence._pin(evidence):
                 raise ValueError
             password = read("Current administrator password: ")
             with (
@@ -322,7 +353,16 @@ def run(
                     if backup._digest(stream) != digest:
                         raise ValueError
                 expected = _commitment(
-                    later, digest, sha256, snapshot_at, as_of, loss_at, login, participants, voices_verified
+                    db,
+                    later,
+                    digest,
+                    sha256,
+                    snapshot_at,
+                    as_of,
+                    loss_at,
+                    login,
+                    participants,
+                    voices_verified,
                 )
                 if not hmac.compare_digest(approval, expected):
                     raise PermissionError
@@ -364,6 +404,13 @@ def main(argv: list[str] | None = None) -> int:
         "prepare", help="Verify prior approval and prepare a separate private copy", allow_abbrev=False
     )
     for command in (stop, prepare):
+        command.add_argument("--archive", type=Path, required=True, help="Original encrypted backup")
+        command.add_argument(
+            "--target",
+            type=Path,
+            required=True,
+            help="Absent path in a private offline directory. Only prepare creates this path.",
+        )
         command.add_argument("--evidence", type=Path, required=True, help="Standalone final v20 catalog")
         command.add_argument(
             "--sha256", required=True, help="Independently verified encrypted archive SHA-256"
@@ -385,25 +432,24 @@ def main(argv: list[str] | None = None) -> int:
             action="append",
             dest="participants",
             default=[],
-            help="Additional existing login present to re-enroll (repeat for each)",
+            help="Additional login enrolled in both catalogs and present to re-enroll (repeat for each)",
         )
         command.add_argument(
             "--voices-verified",
             action="store_true",
             help="Owner independently confirmed current consent for every archived voice",
         )
-    prepare.add_argument("--archive", type=Path, required=True, help="Original encrypted backup")
-    prepare.add_argument(
-        "--target", type=Path, required=True, help="Absent path inside a private offline directory"
-    )
     args = vars(parser.parse_args(argv))
     action = args.pop("action")
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", GetPassWarning)
             if action == "record":
+                identity = getpass("Backup age identity: ")
                 result = {
-                    "recordSha256": record(**args, password=getpass("Current administrator password: "))
+                    "recordSha256": record(
+                        **args, identity=identity, password=getpass("Current administrator password: ")
+                    )
                 }
             else:
                 approval = getpass("Independently retained final record SHA-256: ")
