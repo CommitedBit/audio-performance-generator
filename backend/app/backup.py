@@ -229,6 +229,20 @@ def _publish(source: BinaryIO, folder: Path, device: int, identifier: str, recip
     return {"file": name, "bytes": size, "sha256": digest}
 
 
+def _capture(snapshot, path: Path, data: Path, stage: Path) -> int:
+    # Exclude WAL commits between pinning the read and sampling the clock.
+    with catalog.connect(path) as reservation:
+        # SQLite can silently open read-only and accept BEGIN IMMEDIATE
+        # without reserving the writer. Require write access without changing a row.
+        reservation.execute("UPDATE accounts SET name=name WHERE 0")
+        with snapshot() as (db, cutoff):
+            # Release before copying. Committing even an empty transaction
+            # can wait for our own rollback-journal reader.
+            reservation.rollback()
+            backup_snapshot.capture(db, data, stage, cutoff=cutoff)
+    return cutoff
+
+
 def _create(snapshot, path: Path, status: Path, report: dict) -> None:
     attempt = {"status": "running", "id": token_hex(16), "startedAt": time.time_ns() // 1_000_000,
                "finishedAt": None}
@@ -249,8 +263,7 @@ def _create(snapshot, path: Path, status: Path, report: dict) -> None:
             reason = "snapshot"
             with tempfile.TemporaryFile(dir=path.parent) as packed:
                 with tempfile.TemporaryDirectory(dir=path.parent, prefix=".story-stage-") as temp:
-                    with snapshot() as (db, cutoff):
-                        backup_snapshot.capture(db, data, Path(temp), cutoff=cutoff)
+                    cutoff = _capture(snapshot, path, data, Path(temp))
                     # Changes can commit while media is copying. The receipt
                     # must describe the same cutoff as the encrypted manifest.
                     if _pack(Path(temp), packed) != cutoff or not 0 <= attempt["startedAt"] <= cutoff:
@@ -311,11 +324,13 @@ def run(login: str, password: str, *, create: bool = False) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, allow_abbrev=False,
-        epilog="Times are UTC milliseconds since the Unix epoch. Use snapshotAt as the recovery cutoff. "
-               "Changes before finishedAt can still be missing. Older receipts show null for an unknown cutoff.",
+        epilog="Times are UTC milliseconds since the Unix epoch. New backups record snapshotAt while "
+               "holding the SQLite writer reservation. Changes before finishedAt can still be missing. "
+               "Older receipts can show null or a time before an included write. "
+               "Reconcile from the verified archive contents.",
     )
     parser.add_argument("login")
-    parser.add_argument("--create", action="store_true", help="Start one backup now")
+    parser.add_argument("--create", action="store_true", help="Start one backup now (requires a writable catalog)")
     args = parser.parse_args(argv)
     try:
         with warnings.catch_warnings():

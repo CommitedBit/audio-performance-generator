@@ -171,8 +171,10 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 - Refreshing Projects cancels older download checks in the same tab.
   An earlier Editor grant can no longer put a withdrawn story back in
   the offline list.
-- Manual backup receipts show the verified snapshot time. A clock
-  reversal during publication preserves the previous successful receipt.
+- Manual backup receipts show the snapshot time. Creation briefly
+  reserves the SQLite writer to keep the timestamp consistent with
+  the captured catalog. A clock reversal during
+  publication preserves the previous successful receipt.
 - Projects can restore missing recordings while keeping unsynced edits
   and private drafts. New edits retain a copy of the original project
   details so they can sync even if the browser loses the download.
