@@ -1091,7 +1091,9 @@ to compare again. If the story changes, review the new times.
 For a gain, fade or trim conflict, compare the saved and offline
 values. When only the duration differs, queued moves stay separate.
 If you already chose a position, the next trim comparison uses that
-position. You can finish either choice after reopening the download.
+position. To finish a decision later, reconnect and reopen **Projects**
+with the same account in the original browser profile. Choose **Refresh**
+if needed. **Open offline** stays unavailable until the decision syncs.
 For a complete timing choice, check the start, source offset and
 duration together. Compatible cuts combine automatically.
 
