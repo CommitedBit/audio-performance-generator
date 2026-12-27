@@ -449,6 +449,22 @@ it('renames the selected duplicate with its original revision and never replays 
   expect(renameProject).toHaveBeenCalledTimes(2);
 });
 
+it('withholds sync status while device cleanup or recovery is unresolved', async () => {
+  const clean = { ...useProjectStore.getState().project, id: harbor.id };
+  const server = { accountId: account.id, id: harbor.id, role: 'owner' as const, revision: 3, etag: 'tag', clean };
+  useProjectStore.setState({ project: clean, server, cleaningDevice: true });
+  await mount([harbor]);
+  expect(host.textContent).toContain('Saving…');
+  act(() => useProjectStore.setState({ cleaningDevice: false, deviceError: { retry: vi.fn() } }));
+  expect(host.textContent).toContain('Device save failed');
+  expect(host.textContent).not.toContain('Synced to server');
+  act(() => useProjectStore.setState({ deviceError: undefined, server: { ...server, journalIssue: 'additional' } }));
+  expect(host.textContent).toContain('Pending edits on device');
+  act(() => useProjectStore.setState({ server: { ...server, journalIssue: 'unavailable' } }));
+  expect(host.textContent).toContain('Editing paused');
+  expect(host.textContent).not.toContain('Synced to server');
+});
+
 it('distinguishes a synced timeline, local edits, a newer revision and another account', async () => {
   const clean = { ...useProjectStore.getState().project, id: harbor.id };
   const server = { accountId: account.id, id: harbor.id, role: 'owner' as const, revision: 3, etag: 'tag', clean };
@@ -984,4 +1000,48 @@ it('retires the previous download inspection on entry to Downloaded', async () =
   await act(async () => late(verified(harbor.id)));
   expect(titles()).toEqual([]);
   expect(vi.mocked(inspectDownloads).mock.calls[0][1].aborted).toBe(true);
+});
+
+it.each(['mine', 'saved'] as const)('shows both complete trims and submits the %s timing choice', async use => {
+  const choice: OfflineChoice = { ...initialChoice, kind: 'timing', initial: { start: 3, offset: 1, duration: 5 },
+    mine: { start: 4, offset: 2, duration: 4 }, saved: { start: 3, offset: 1, duration: 3 } };
+  vi.mocked(syncOffline).mockResolvedValueOnce(positions(choice));
+  await mount([harbor]);
+  expect(host.textContent).toContain('Start 4 s · Offset 2 s · Duration 4 s');
+  expect(host.textContent).toContain('Start 3 s · Offset 1 s · Duration 3 s');
+  vi.mocked(syncOffline).mockResolvedValueOnce(new Map());
+  await click(use === 'mine' ? 'Use my timing' : 'Keep saved timing');
+  expect(syncOffline).toHaveBeenLastCalledWith([harbor], account.id, expect.any(AbortSignal),
+    expect.any(Function), expect.any(Function), { ...choice, use });
+});
+
+it.each([
+  ['gain', 'gain', '', 'mine'], ['fadeIn', 'fade in', ' s', 'saved'], ['fadeOut', 'fade out', ' s', 'mine'],
+] as const)('compares the offline and saved %s in the proper units', async (setting, label, unit, use) => {
+  const choice: OfflineChoice = { ...initialChoice, setting, mine: .6, saved: .3 };
+  vi.mocked(syncOffline).mockResolvedValueOnce(positions(choice));
+  await mount([harbor]);
+  expect(host.textContent).toContain('Your offline ' + label + ' 0.6' + unit);
+  expect(host.textContent).toContain('Saved ' + label + ' 0.3' + unit);
+  if (!unit) expect(host.textContent).not.toContain('0.6 s');
+  vi.mocked(syncOffline).mockResolvedValueOnce(positions({ ...choice, saved: .5 }));
+  await click((use === 'mine' ? 'Use my ' : 'Keep saved ') + label);
+  expect(syncOffline).toHaveBeenLastCalledWith([harbor], account.id, expect.any(AbortSignal),
+    expect.any(Function), expect.any(Function), { ...choice, use });
+  expect(host.textContent).toContain('Review both values again.');
+  expect(host.textContent).toContain('Saved ' + label + ' 0.5' + unit);
+});
+
+it('explains that a right-only comparison keeps queued moves separate', async () => {
+  const saved = { start: 14, offset: 1, duration: 4 };
+  const choice: OfflineChoice = { ...initialChoice, kind: 'timing', rightOnly: true, initial: null,
+    saved, mine: { ...saved, duration: 5 } };
+  vi.mocked(syncOffline).mockResolvedValueOnce(positions(choice));
+  await mount([harbor]);
+  expect(host.textContent).toContain('Only the duration changes. Queued moves and other edits stay separate.');
+  expect(host.textContent).not.toContain('Choose the full timing');
+  vi.mocked(syncOffline).mockResolvedValueOnce(new Map());
+  await click('Keep saved timing');
+  expect(syncOffline).toHaveBeenLastCalledWith([harbor], account.id, expect.any(AbortSignal),
+    expect.any(Function), expect.any(Function), { ...choice, use: 'saved' });
 });

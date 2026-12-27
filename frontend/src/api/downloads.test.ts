@@ -4,6 +4,7 @@ import { accountRequest, requestSession } from './accounts';
 import { packageState } from './packageStore';
 import { prepareEditor } from './editorShell';
 import { rememberDownloads } from './offlineLibrary';
+import { openOffline } from './offlineFiles';
 import { recoveryPackage, sealPackage, type SealedPackage } from './packageIntegrity';
 import { listProjects, type LibraryProject } from './library';
 import { downloadProject, inspectDownloads, refreshSyncedDownload, repairDownload, type Package } from './downloads';
@@ -87,6 +88,7 @@ it('requires cross-window exclusion before modifying a download', async () => {
 });
 
 beforeEach(async () => {
+  pendingWork.mockReset().mockResolvedValue(false);
   permission.mockReset().mockImplementation(async (base, checkedAt) => checkedAt ?? base.checkedAt);
   vi.stubGlobal('navigator', { locks: {
     request: (_key: string, _options: unknown, acquire: (lock: object) => Promise<void>) => acquire({}),
@@ -522,6 +524,17 @@ function confirmed(checked = String(instant), account = user.id, cache = 'no-sto
     'X-Story-Account': account, 'X-Story-Checked-At': checked, 'Cache-Control': cache,
   } });
 }
+it('repairs the sealed base without releasing the sync marker', async () => {
+  await complete();
+  const restored = old as SealedPackage;
+  const marker = { token: 'sync/gen', minimumRevision: 4 };
+  pending = marker;
+  old = undefined;
+  await packageState(user.id, row.id, accountSignal(), () => ({ repair: restored }));
+  expect(old).toEqual(restored);
+  expect(pending).toEqual(marker);
+});
+
 it('can release a matching sync marker without writing a package', async () => {
   pending = { token: 'sync/gen' };
   disk.putAttempt.mockClear();
@@ -612,6 +625,135 @@ async function storedEditor() {
   send.mockClear();
   return vi.spyOn(Date, 'now').mockReturnValue(instant);
 }
+
+const advanced = { ...shared, revision: 4 };
+const moved = { ...document, project: { ...document.project, clips: document.project.clips.map(
+  c => c.id === clip.id ? { ...c, start: 5 } : c,
+) } };
+function updated(revision = 4, extra = {}) {
+  const etag = tag.replace('3-', revision + '-');
+  const res = reply({ etag, revision, checkedAt: instant, document: revision === 3 ? document : moved,
+    drafts: { ...drafts, voice: [{ ...draft, text: 'Fresh words', revision: 3 }] }, ...extra }, 'editor');
+  res.headers.set('ETag', etag);
+  return res;
+}
+function checkedRow(project: LibraryProject) {
+  return Response.json({ projects: [project] }, { headers: confirmed().headers });
+}
+
+it.each([4, -1, 3.5, 'four', null])('withholds a stale grant and manifest after sync through %s', async minimumRevision => {
+  await storedEditor();
+  const prior = structuredClone(old);
+  pending = { token: 'sync/gen', minimumRevision };
+  queue(checkedRow(shared), updated(3));
+  expect((await status(await listProjects(accountSignal()))).get(row.id)).toBe('incomplete');
+  expect(rememberDownloads).toHaveBeenLastCalledWith(user.id, [], expect.any(AbortSignal));
+  expect(permission).not.toHaveBeenCalled();
+  expect(old).toEqual(prior);
+  expect(pending).toEqual({ token: 'sync/gen', minimumRevision });
+});
+
+it.each([shared, advanced])('can recover a confirmed revision $revision with a fresh grant', async current => {
+  await storedEditor();
+  pending = { token: 'sync/gen', minimumRevision: current.revision };
+  queue(checkedRow(current), updated(current.revision));
+  expect((await status(await listProjects(accountSignal()))).get(row.id)).toEqual({ checkedAt: instant });
+  expect(old).toMatchObject({ revision: current.revision, drafts: { voice: [{ text: 'Fresh words' }] } });
+  expect(pending).toBeUndefined();
+});
+
+it('preserves the confirmed revision across staging and a second interrupted idle refresh', async () => {
+  await storedEditor();
+  pending = { token: 'sync/gen', minimumRevision: 4 };
+  queue(checkedRow(advanced), updated());
+  vi.mocked(prepareEditor).mockResolvedValueOnce('failed');
+  expect((await status(await listProjects(accountSignal()))).get(row.id)).toBe('incomplete');
+  expect(pending).toMatchObject({ minimumRevision: 4, candidate: { revision: 4 } });
+  queue(checkedRow(shared), updated(3));
+  expect((await status(await listProjects(accountSignal()))).get(row.id)).toBe('incomplete');
+  expect(pending).toMatchObject({ minimumRevision: 4 });
+});
+
+it.each(['request', 'publish'])('keeps the confirmed revision when an explicit retry fails at %s', async step => {
+  await storedEditor();
+  pending = { token: 'sync/gen', minimumRevision: 4 };
+  if (step === 'request') queue(new Response(null, { status: 503 }));
+  else {
+    queue(updated(), recording(), recording(), updated());
+    onWrite = () => { throw new DOMException('injected', 'QuotaExceededError'); };
+  }
+  await expect(download(advanced)).rejects.toThrow();
+  expect(pending).toMatchObject({ minimumRevision: 4 });
+  send.mockClear();
+  await expect(download(shared)).rejects.toThrow(/project changed/i);
+  expect(send).not.toHaveBeenCalled();
+  expect(pending).toMatchObject({ minimumRevision: 4 });
+});
+
+it.each(['peer move', 'regained grant', 'interrupted draft sync'])(
+  'refreshes an expired Editor download after %s before renewing and reopening', async reason => {
+    const clock = await storedEditor();
+    const previous = old as SealedPackage;
+    const { revision } = reason === 'interrupted draft sync' ? shared : advanced;
+    if (reason !== 'peer move') pending = { token: 'sync/gen' };
+    if (reason === 'regained grant') {
+      queue(checkedRow({ ...advanced, canDownload: false }));
+      expect(await status(await listProjects(accountSignal()))).toEqual(new Map());
+      expect(pending).toEqual({ token: 'sync/gen' });
+      expect(permission).not.toHaveBeenCalled();
+    }
+    send.mockClear();
+    queue(checkedRow({ ...shared, revision }), updated(revision));
+    const listing = await listProjects(accountSignal());
+    expect((await status(listing)).get(row.id)).toEqual({ checkedAt: instant });
+    expect(pending).toBeUndefined();
+    expect((old as SealedPackage).integrity).not.toEqual(previous.integrity);
+    expect(permission).toHaveBeenCalledWith(old, instant, expect.any(AbortSignal));
+    const [entry] = vi.mocked(rememberDownloads).mock.lastCall![1];
+    expect(entry).toMatchObject({ revision, integrity: (old as SealedPackage).integrity, checkedAt: instant });
+    expect(send.mock.calls.map(([url]) => url)).toEqual(['/api/v1/projects?view=library', '/api/v1/projects/sea/download']);
+    clock.mockReturnValue(instant + week - 1);
+    const opened = await openOffline(user.id, entry, accountSignal());
+    expect(opened.project.clips[0].start).toBe(revision === 3 ? 4 : 5);
+    expect(opened.drafts.voice[0].text).toBe('Fresh words');
+    clock.mockReturnValue(instant + week);
+    await expect(openOffline(user.id, entry, accountSignal())).rejects.toThrow(/permission check/i);
+  });
+
+it.each(['busy', 'work', 'retiring work', 'download', 'withdrawn', 'older', 'clock', 'media', 'superseded'])(
+  'keeps stale downloads out of the directory and preserves the old base on %s', async reason => {
+    await storedEditor();
+    if (reason === 'busy') vi.stubGlobal('navigator', { locks: { request: vi.fn((_k, _o, run) => run(null)) } });
+    if (reason === 'retiring work' || reason === 'work') pendingWork.mockResolvedValueOnce(true);
+    if (reason === 'retiring work') pending = { token: 'sync/gen' };
+    if (reason === 'download') pending = { token: 'manual' };
+    const before = structuredClone({ old, pending });
+    const response = reason === 'withdrawn' ? new Response(null, { status: 403 }) :
+      reason === 'older' ? updated(3) :
+      reason === 'clock' ? updated(4, { checkedAt: instant + 1 }) :
+      reason === 'media' ? updated(4, { audio: audio.map(a => ({ ...a, sha256: 'c'.repeat(64) })) }) :
+      updated();
+    if (reason === 'superseded') {
+      const original = response.json.bind(response);
+      vi.spyOn(response, 'json').mockImplementation(() => {
+        pending = { token: 'other' };
+        return original();
+      });
+    }
+    queue(checkedRow(advanced), response);
+    const listing = await listProjects(accountSignal());
+    if (reason === 'withdrawn') {
+      await expect(status(listing)).rejects.toMatchObject({ name: 'AbortError' });
+      expect(rememberDownloads).not.toHaveBeenCalled();
+    } else {
+      expect((await status(listing)).get(row.id)).toBe('incomplete');
+      expect(rememberDownloads).toHaveBeenLastCalledWith(user.id, [], expect.any(AbortSignal));
+    }
+    expect(permission).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(['busy', 'work', 'retiring work', 'download'].includes(reason) ? 1 : 2);
+    expect(old).toEqual(before.old);
+    expect(pending).toEqual(reason === 'superseded' ? { token: 'other' } : before.pending);
+  });
 
 it.each(['revoked','viewer','removed','regranted','offline','copy','legacy','owner mixed','another visit'])(
   'keeps a superseded Editor list out of the download directory (%s)', async fault => {

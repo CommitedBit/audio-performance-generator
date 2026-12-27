@@ -9,7 +9,8 @@ from . import records, story_format
 _FIELDS = {"editId", "projectId", "clipId", "baseRevision", "kind", "before", "after"}
 _UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 TIMING = ("move", "trimStart", "trimEnd", "timing")
-_KINDS = (*TIMING, "gain", "fadeIn", "fadeOut")
+SETTINGS = ("gain", "fadeIn", "fadeOut")
+_KINDS = (*TIMING, *SETTINGS)
 _PLACEMENT = ("start", "offset", "duration")
 
 

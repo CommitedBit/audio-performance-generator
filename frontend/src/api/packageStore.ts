@@ -1,9 +1,9 @@
 import { createStore, promisifyRequest } from 'idb-keyval';
 import type { SealedPackage } from './packageIntegrity';
 
-type Attempt = { token: string; candidate?: SealedPackage };
+export type Attempt = { token: string; minimumRevision?: number; nextGeneration?: string; candidate?: SealedPackage };
 type State = { current?: SealedPackage; attempt?: Attempt };
-type Change = (state: State) => { attempt: Attempt } | { publish: SealedPackage } | { release: true };
+type Change = (state: State) => { attempt: Attempt } | { publish: SealedPackage } | { repair: SealedPackage } | { release: true };
 
 let packages: ReturnType<typeof createStore> | undefined;
 
@@ -50,6 +50,9 @@ export async function packageState(
             const next = change({ current: first.result, attempt: last.result });
             if ('attempt' in next) {
               store.put(next.attempt, pending);
+            } else if ('repair' in next) {
+              // Restoring the original bytes does not retire a sync marker.
+              store.put(next.repair, key);
             } else {
               store.delete(pending);
               if ('publish' in next) store.put(next.publish, key);

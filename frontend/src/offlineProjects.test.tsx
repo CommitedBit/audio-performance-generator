@@ -506,3 +506,21 @@ it('rejects a new edit at the exact deadline even while the timer is suspended',
   expect(host().textContent).not.toContain('Empty Harbor');
   expect(host().textContent).toContain('Offline access paused');
 });
+
+it('explains a pending trim without asking for a position choice', async () => {
+  restore.mockResolvedValue({ project: story.project, work: { edits: [], drafts: {} }, decisions: [{ kind: 'edges' }] });
+  await launch();
+  await click('Open offline Empty Harbor');
+  expect(host().textContent).toContain('Reconnect and open Projects to finish syncing your trims.');
+  expect(host().textContent).not.toContain('The waves');
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('identifies an unfinished setting choice when opening a download', async () => {
+  restore.mockResolvedValue({ project: story.project, work: { edits: [], drafts: {} }, decisions: [{ setting: 'gain' }] });
+  await launch();
+  await click('Open offline Empty Harbor');
+  expect(host().textContent).toContain('Reconnect and open Projects to finish syncing your clip settings.');
+  expect(host().textContent).not.toContain('The waves');
+  expect(write).not.toHaveBeenCalled();
+});
