@@ -1726,9 +1726,19 @@ in the library and changes nothing for Listeners.
 
 The output is 44.1 kHz, two-channel, signed 16-bit PCM. Mono plays
 equally on both sides. The server preserves gaps, applies linear
-clip gains and fades, and clips peaks only after summing. Fades that
-are too long shrink in proportion. The converter treats samples beyond
-the selected cuts as silence. Supported sources are mono or stereo PCM
+clip gains and fades, and checks the final sum across both channels.
+When the sum would overload, one gain adjustment brings the highest
+peak to −1 dBFS across the entire mix. Quieter mixes keep their levels.
+The editor checks decoded clips before scheduling playback and protects
+the louder result when browsers disagree on the last frame of a trim.
+Browser resampling can produce different peaks from the server. The player
+mixes quad and 5.1 sources down to stereo and uses the first two channels
+for other wider layouts. Clip settings and source recordings stay unchanged.
+To replace a previously clipped approval, preview and approve a new mix.
+
+On the server, fades that are too long shrink in proportion. The converter
+treats samples beyond the selected cuts as silence. The server supports
+mono or stereo PCM
 WAVs at up to 192 kHz with 8, 16, 24 or 32 bits per sample and MP3 files
 decoded with local FFmpeg. The gateway image includes FFmpeg. A local
 Python installation needs it on PATH to mix MP3 recordings.

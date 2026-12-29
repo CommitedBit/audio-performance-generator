@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import threading
+import wave
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from test_mix_api import ACCOUNT, HASH, MATCH, PROJECT
@@ -44,6 +47,26 @@ def listen(studio, request_mix):
         assert all(key not in r.text for key in ("Intro", "private marker", s.sources["owner"], str(s.path), s.tag))
 
     return get
+
+
+def test_overloaded_revision_has_one_consistent_render_through_approval(studio, request_mix, listen):
+    s = studio
+    # The test recording is very quiet. Overlap two amplified copies.
+    for clip in s.doc["project"]["clips"]:
+        clip.update(start=0, gain=1600, fadeIn=0, fadeOut=0)
+    edit = s.send("owner", "PUT", URL, s.doc, {MATCH: s.tag})
+    assert edit.status_code == 200
+    s.tag = edit.headers["etag"]
+    preview = request_mix("preview")
+    with wave.open(io.BytesIO(preview.content), "rb") as wav:
+        samples = np.frombuffer(wav.readframes(wav.getnframes()), "<i2")
+    assert np.abs(samples.astype(np.int32)).max() == 29205
+    scope = {ACCOUNT: s.ids["owner"], PROJECT: ID, MATCH: s.tag}
+    for path in ("/mix", "/versions/2/play"):
+        assert s.send("owner", "POST", URL + path, headers=scope).content == preview.content
+    request_mix("approve", preview=preview)
+    assert listen() == preview.content
+    assert s.send("owner").json() == s.doc
 
 
 def test_only_approved_bytes_after_edits_and_new_preview(studio, request_mix, listen, monkeypatch):
