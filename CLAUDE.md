@@ -322,6 +322,23 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   track changes, which must leave an author's draft and job in progress.
   Reopening even the same ID starts a new visit.
 
+## Native Apple Silicon
+
+- [Setup and checks](docs/native-apple-silicon.md) use the same web editor,
+  gateway, catalog and jobs. `scripts/native_projects.py` starts the full
+  account app on loopback HTTPS. `scripts/native_mac.py` adds the WebKit
+  window. `scripts/native_studio.py` can also run an account-free studio
+  with a separate store and a restricted route list.
+- Keep signed-in requests on the existing one-use account relay. Never
+  pass browser cookies, passwords or the window's private key to a model.
+  Share neither execution receipts nor the last user's generation details
+  in provider discovery. Keep the window's trust scoped to this server.
+- `STORY_NATIVE_ROOT` selects only pinned local providers. Keep one isolated
+  process per job, no cloud or stub substitution, and no changes to the
+  CUDA images. On native model API or pin changes, refresh the contract
+  snapshots, check the wheel and checkpoint manifests, and rerun the
+  independent local probes.
+
 ## Invariants: don't break these, and know why they exist
 
 - **Three dependency sets.** Chatterbox, ACE-Step and Stable Audio 3 pin

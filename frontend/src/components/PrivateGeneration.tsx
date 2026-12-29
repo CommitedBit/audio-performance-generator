@@ -1,8 +1,9 @@
-import { useLayoutEffect, useRef, useState } from 'react';
-import type { GenerateOptions, ModelsResponse } from '../api/client';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
+import type { GenerateOptions, ModelsResponse, ProviderInfo } from '../api/client';
 import { cancelTake, startTake, type ProjectJob } from '../api/projectJobs';
 import { allFor, useModels } from '../hooks/useModels';
 import useApprovedVoices from '../hooks/useApprovedVoices';
+import { promptLength } from '../lib/promptLength';
 import type useDrafts from '../store/useDrafts';
 import type { DraftKind, DraftValue } from '../store/useDrafts';
 
@@ -34,22 +35,33 @@ function progressText(job: ProjectJob, label: string) {
   return phase + ' · ' + label;
 }
 
-function choice(
-  models: ModelsResponse, kind: DraftKind, value: DraftValue, approved: ReturnType<typeof useApprovedVoices>,
-): GenerateOptions | string {
-  const { model, voice, seconds } = value.settings;
+function draftProvider(models: ModelsResponse, kind: DraftKind, wanted: string) {
   const local = allFor(models, kind).filter(p => p.available && p.remote === false);
-  const wanted = model.trim();
-  const provider = wanted
+  return wanted
     ? local.find(p => p.id === wanted) ?? local.find(p => p.name === wanted)
     : local.find(p => p.id === models.defaults[kind]) ?? local[0];
-  if (!provider) return wanted ? 'Choose an available local model or clear Model preference.'
+}
+
+function nativeHint(provider: ProviderInfo) {
+  if (provider.capability === 'voice') return 'Built-in English voice only';
+  const seconds = provider.params.find(p => p.name === 'seconds');
+  if (!seconds || seconds.minimum === null || seconds.maximum === null) return;
+  // A saved draft stores whole seconds even if the model accepts fractions.
+  return `${Math.ceil(seconds.minimum)}–${Math.floor(seconds.maximum)} seconds · ${seconds.default} seconds if blank`;
+}
+
+function choice(
+  provider: ProviderInfo | undefined, kind: DraftKind, value: DraftValue, approved: ReturnType<typeof useApprovedVoices>,
+): GenerateOptions | string {
+  const { model, voice, seconds } = value.settings;
+  if (!provider) return model.trim() ? 'Choose an available local model or clear Model preference.'
     : 'No local model is available for this draft.';
   const options: GenerateOptions = { prompt: value.text, provider: provider.id };
   if (kind === 'voice') {
     const voices = provider.voices.filter(v => !v.cloned);
     const name = voice.trim();
     if (name.startsWith('clone:')) {
+      if (provider.supports_voice_cloning === false) return 'Clear Voice preference to use the built-in voice on this model.';
       if (provider.id !== 'chatterbox') return 'Choose local Chatterbox to use an approved voice.';
       if (approved.loading) return 'Checking voice approval…';
       if (!approved.voices) return 'Could not check approved voices.';
@@ -75,8 +87,9 @@ export default function PrivateGeneration({ project, author, kind, label, draft,
   const { settings, text } = draft.value;
   const selected = settings.voice.trim().startsWith('clone:') ? settings.voice.trim() : '';
   const dialogue = kind === 'voice' && !!models && allFor(models, 'voice')
-    .some(p => p.id === 'chatterbox' && p.available && p.remote === false);
+    .some(p => p.id === 'chatterbox' && p.available && p.remote === false && p.supports_voice_cloning !== false);
   const approved = useApprovedVoices(project, author, visit, account, dialogue, !!selected);
+  const details = useId();
   const active = useRef<AbortController | null>(null);
   const [last, setLast] = useState<Notice>();
   const notice = last?.visit === visit ? last : undefined;
@@ -89,7 +102,14 @@ export default function PrivateGeneration({ project, author, kind, label, draft,
   }, [visit]);
 
   if (expired || visit.aborted) return null;
-  const options = models && choice(models, kind, draft.value, approved);
+  const provider = models ? draftProvider(models, kind, settings.model.trim()) : undefined;
+  // Show the available model when a saved preference belongs to another
+  // server, but only the selected provider can receive a request.
+  const suggested = provider ?? (models && draftProvider(models, kind, ''));
+  const native = suggested?.native_apple ? suggested : undefined;
+  const length = promptLength(provider, text);
+  const options = length?.over ? 'Shorten the draft to generate a take. You can still save all the text.'
+    : models && choice(provider, kind, draft.value, approved);
   const saved = draft.status === 'saved' && !!draft.value.text.trim();
 
   async function submit() {
@@ -153,6 +173,7 @@ export default function PrivateGeneration({ project, author, kind, label, draft,
   }
 
   const reason = typeof options === 'string' ? options : undefined;
+  const warning = !!reason && !!native;
   return (
     <div className="private-generation">
       {dialogue && !['loading', 'load-error'].includes(draft.status) && <div className="row">
@@ -174,8 +195,13 @@ export default function PrivateGeneration({ project, author, kind, label, draft,
             : !approved.voices.length ? 'No voices approved for this story.' : ''}
         </span>}
       </div>}
+      {native && <p className="muted">
+        Apple Silicon · {provider ? native.name : 'Available model · ' + native.name} · {nativeHint(native)}
+      </p>}
+      {length && <p className={length.over ? 'error' : 'muted'}>{length.label}</p>}
       <div className="row">
-        {!notice?.busy && <button type="button" disabled={!saved || !options || !!reason} onClick={submit}>
+        {!notice?.busy && <button type="button" disabled={!saved || !options || !!reason} onClick={submit}
+          aria-describedby={details}>
           Generate private take
         </button>}
         {notice?.cancel && <button type="button" onClick={notice.cancel}>Cancel generation</button>}
@@ -186,9 +212,12 @@ export default function PrivateGeneration({ project, author, kind, label, draft,
       </div>
       {notice?.busy
         ? <p className="muted">You can leave. Accepted work continues privately in this project.</p>
-        : <p className="muted">{typeof options === 'string' ? options : options
-          ? <>Local model · {options.provider}{options.voiceId && ' · ' + options.voiceId}. Only you can access this take.</>
-          : 'A local model is required to generate a take.'}</p>}
+        : <p id={details} className={warning ? 'error' : 'muted'} role={warning ? 'alert' : undefined}>
+          {typeof options === 'string' ? options : options ? <>
+            {!native && <>Local model · {options.provider}{options.voiceId && ' · ' + options.voiceId}. </>}
+            Only you can access this take.
+          </> : 'A local model is required to generate a take.'}
+        </p>}
     </div>
   );
 }

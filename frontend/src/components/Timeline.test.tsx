@@ -50,6 +50,7 @@ class FakeSource extends FakeNode {
 
 class FakeContext {
   currentTime = 0;
+  sampleRate = 48000;
   destination = new FakeNode();
   constructor() {
     contextsMade += 1;

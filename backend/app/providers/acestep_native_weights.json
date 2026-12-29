@@ -1,0 +1,98 @@
+{
+  "repository": "ACE-Step/Ace-Step1.5",
+  "revision": "19671f406d603126926c1b7e2adc169acbcade22",
+  "public": true,
+  "gated": false,
+  "components": [
+    "acestep-v15-turbo",
+    "vae",
+    "Qwen3-Embedding-0.6B"
+  ],
+  "files": [
+    {
+      "path": "Qwen3-Embedding-0.6B/added_tokens.json",
+      "bytes": 707,
+      "sha256": null,
+      "git_blob_sha1": "b54f9135e44c1e81047e8d05cb027af8bc039eed"
+    },
+    {
+      "path": "Qwen3-Embedding-0.6B/chat_template.jinja",
+      "bytes": 4116,
+      "sha256": null,
+      "git_blob_sha1": "699ff8df401fe4788525e9c1f9b86a99eadd6230"
+    },
+    {
+      "path": "Qwen3-Embedding-0.6B/config.json",
+      "bytes": 1359,
+      "sha256": null,
+      "git_blob_sha1": "21bd712c76114dc22587c6eeb84ab64186c9d245"
+    },
+    {
+      "path": "Qwen3-Embedding-0.6B/merges.txt",
+      "bytes": 1671853,
+      "sha256": null,
+      "git_blob_sha1": "31349551d90c7606f325fe0f11bbb8bd5fa0d7c7"
+    },
+    {
+      "path": "Qwen3-Embedding-0.6B/model.safetensors",
+      "bytes": 1191586416,
+      "sha256": "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
+      "git_blob_sha1": null
+    },
+    {
+      "path": "Qwen3-Embedding-0.6B/special_tokens_map.json",
+      "bytes": 613,
+      "sha256": null,
+      "git_blob_sha1": "ac23c0aaa2434523c494330aeb79c58395378103"
+    },
+    {
+      "path": "Qwen3-Embedding-0.6B/tokenizer.json",
+      "bytes": 11423705,
+      "sha256": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+      "git_blob_sha1": null
+    },
+    {
+      "path": "Qwen3-Embedding-0.6B/tokenizer_config.json",
+      "bytes": 5404,
+      "sha256": null,
+      "git_blob_sha1": "ddaf69808214a44fdd26d3785b66c1367c78277a"
+    },
+    {
+      "path": "Qwen3-Embedding-0.6B/vocab.json",
+      "bytes": 2776833,
+      "sha256": null,
+      "git_blob_sha1": "4783fe10ac3adce15ac8f358ef5462739852c569"
+    },
+    {
+      "path": "acestep-v15-turbo/config.json",
+      "bytes": 1968,
+      "sha256": null,
+      "git_blob_sha1": "6a0b5c09a654614302947fd1d7041f7ed0764d8c"
+    },
+    {
+      "path": "acestep-v15-turbo/model.safetensors",
+      "bytes": 4787825604,
+      "sha256": "3f6e0797fad420a39bd33979eb6e840e30989e34a3794e843d23b60ec6e422d7",
+      "git_blob_sha1": null
+    },
+    {
+      "path": "acestep-v15-turbo/silence_latent.pt",
+      "bytes": 3841215,
+      "sha256": "a778e9dd942f5e8b2c09c55370782d318834432b03dabbcdf70e6ed49ad6358b",
+      "git_blob_sha1": null
+    },
+    {
+      "path": "vae/config.json",
+      "bytes": 425,
+      "sha256": null,
+      "git_blob_sha1": "f49eb7b261dde15ed29c0fa1e790251dcecbd280"
+    },
+    {
+      "path": "vae/diffusion_pytorch_model.safetensors",
+      "bytes": 337431388,
+      "sha256": "da17edb604c40deaf09e9b24974e590d1ca83a374070e5d0884cfa4bed9a99b0",
+      "git_blob_sha1": null
+    }
+  ],
+  "total_bytes": 6336571606
+}

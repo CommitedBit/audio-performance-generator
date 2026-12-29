@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Any, Literal
 
 from fastapi import HTTPException
@@ -49,6 +50,13 @@ class GenerateBody(BaseModel):
             raise HTTPException(422, "Generation numbers must be finite")
         if isinstance(data, dict) and isinstance(data.get("seconds"), bool):
             raise HTTPException(422, "seconds must be a number")
+        # Native workers require numeric JSON controls. Check before Pydantic
+        # turns a boolean seed into an integer or a quoted length into a float.
+        if isinstance(data, dict) and "STORY_NATIVE_ROOT" in os.environ:
+            if data.get("seed") is not None and type(data["seed"]) is not int:
+                raise HTTPException(422, "Native seed must be an integer")
+            if data.get("seconds") is not None and type(data["seconds"]) not in (int, float):
+                raise HTTPException(422, "Native seconds must be a number")
         return data
 
 

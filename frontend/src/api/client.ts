@@ -36,6 +36,10 @@ export interface ProviderInfo {
   requires_gpu: boolean;
   /** Runs on a third-party service (ElevenLabs): text leaves the machine. */
   remote: boolean;
+  /** Older providers may omit capability limits. A shared model ID doesn't imply the same runtime. */
+  native_apple?: boolean;
+  max_prompt_chars?: number;
+  supports_voice_cloning?: boolean;
   description: string;
   available: boolean;
   unavailable_reason: string;

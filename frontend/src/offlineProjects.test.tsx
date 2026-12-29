@@ -417,6 +417,7 @@ it('pauses active audio at exactly seven days and lets the accepted edits finish
   const stop = vi.fn();
   vi.stubGlobal('AudioContext', class {
     currentTime = 0;
+    sampleRate = 24000;
     resume() {}
     decodeAudioData() { return Promise.resolve({ duration: 2, sampleRate: 24000 }); }
     createBufferSource() { return { start() {}, stop, connect: (node: unknown) => node }; }

@@ -35,6 +35,7 @@ let sources: Source[];
 let gains: [string, number, number][];
 class Context {
   currentTime = 0.9;
+  sampleRate = 24000;
   resume() {}
   decodeAudioData = decode;
   createBufferSource() {

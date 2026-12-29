@@ -1,0 +1,7 @@
+*.app/
+.DS_Store
+/.build-*/
+/build/
+/module-cache/
+/checks/
+/.story-window.sha256

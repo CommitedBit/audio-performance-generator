@@ -1,0 +1,13 @@
+{
+  "repository": "xocialize/moss-soundeffect-mlx",
+  "revision": "4e8e3e36d4d9c991d16a3e65a4b7099d406b9ed8",
+  "archive_url": "https://codeload.github.com/xocialize/moss-soundeffect-mlx/tar.gz/4e8e3e36d4d9c991d16a3e65a4b7099d406b9ed8",
+  "archive_sha256": "1e4eb4b0e2c1fa7c50c3f7f460529acd3924532d6d8ec045f080d3b6659c6ab2",
+  "archive_bytes": 21288229,
+  "license": "Apache-2.0",
+  "distribution": "moss-sfx-mlx",
+  "version": "0.1.0",
+  "wheel": "moss_sfx_mlx-0.1.0-py3-none-any.whl",
+  "wheel_sha256": "71fc3cfeadf8b0c02727a10fbde696c265a97bac21dfea8375fc774d951863f8",
+  "requirements_sha256": "b385ce12d6c7ab41b97ab20b23d20580443a16fdd62c568fa4030cb563a9a0aa"
+}

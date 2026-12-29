@@ -19,6 +19,9 @@ Decisions already made by the owner. Don't relitigate them without asking:
   64–128 GB. The 5090 is reserved for audio.
 - **Docker with CUDA on the VM** is the deployment. The Mac's Docker is for
   development only, using placeholder stubs.
+- The [native Mac app](docs/native-apple-silicon.md) can run the full editor
+  against its own private local library. It uses MLX for music and effects
+  and MPS for built-in speech. RTX 5090 acceptance remains an owner check.
 - **An in-app LLM "director" is planned:** story → cast → cues → timeline (M4
   below).
 
