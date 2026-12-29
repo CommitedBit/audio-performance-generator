@@ -14,7 +14,11 @@ vi.mock('../api/accounts', () => ({
 
 const voice = { id: 'sample', name: 'Private voice', bytes: 1000, created_at: 1 };
 const models: api.ModelsResponse = {
-  device: 'local', providers: [], defaults: { voice: null, music: null, sfx: null },
+  device: 'local', defaults: { voice: 'chatterbox', music: null, sfx: null },
+  providers: [{
+    id: 'chatterbox', name: 'Chatterbox', capability: 'voice', license: 'MIT', requires_gpu: true,
+    available: true, unavailable_reason: '', description: '', loaded: true, remote: false, params: [], voices: [],
+  }],
 };
 let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
@@ -71,31 +75,48 @@ it('a late upload cannot request the next account’s voice list or refresh its 
   expect(host.textContent).not.toContain(voice.name);
 });
 
-it('ignores model and voice results that outlive the account even before unmount', async () => {
+it('waits for model discovery and ignores a reply that outlives the account', async () => {
   let finishModels!: (value: api.ModelsResponse) => void;
-  let finishVoices!: (value: { voices: api.VoiceReference[] }) => void;
   vi.mocked(api.fetchModels).mockReturnValueOnce(new Promise(resolve => { finishModels = resolve; }));
-  vi.mocked(api.listVoiceReferences).mockReturnValueOnce(new Promise(resolve => { finishVoices = resolve; }));
-  await mount();
+  await act(async () => root.render(<MemoryRouter><SettingsPage /></MemoryRouter>));
+  expect(api.listVoiceReferences).not.toHaveBeenCalled();
+  expect(host.querySelector('input[type=file]')).toBeNull();
   await act(async () => {
     resetAccountScope();
     finishModels(models);
-    finishVoices({ voices: [voice] });
   });
   expect(vi.mocked(api.fetchModels).mock.calls[0][0]?.aborted).toBe(true);
   expect(vi.mocked(api.fetchHealth).mock.calls[0][0]?.aborted).toBe(true);
   expect(api.fetchHealth).toHaveBeenCalledOnce();
+  expect(api.listVoiceReferences).not.toHaveBeenCalled();
   expect(host.textContent).toBe('');
 });
 
-it('refreshes once after a current upload and ignores the superseded discovery', async () => {
+it('ignores voice results that outlive the account even before unmount', async () => {
+  let finishVoices!: (value: { voices: api.VoiceReference[] }) => void;
+  vi.mocked(api.listVoiceReferences).mockReturnValueOnce(new Promise(resolve => { finishVoices = resolve; }));
+  await mount();
+  expect(api.listVoiceReferences).toHaveBeenCalledOnce();
+  await act(async () => {
+    resetAccountScope();
+    finishVoices({ voices: [voice] });
+  });
+  expect(host.textContent).toBe('');
+});
+
+it('refreshes once per upload and ignores the superseded discovery', async () => {
   let finish!: (value: api.ModelsResponse) => void;
-  vi.mocked(api.fetchModels).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
   const upload = await mount();
+  vi.mocked(api.fetchModels).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce({ ...models, device: 'new' });
   await act(async () => upload.click());
   expect(api.listVoiceReferences).toHaveBeenCalledTimes(2);
   expect(api.fetchModels).toHaveBeenCalledTimes(2);
   expect(host.textContent).toContain('Added reference');
+  await act(async () => upload.click());
+  expect(vi.mocked(api.fetchModels).mock.calls[1][0]?.aborted).toBe(true);
+  expect(api.listVoiceReferences).toHaveBeenCalledTimes(3);
+  expect(api.fetchModels).toHaveBeenCalledTimes(3);
   await act(async () => finish({ ...models, device: 'old' }));
-  expect(api.fetchHealth).toHaveBeenCalledTimes(2);
+  expect(api.fetchHealth).toHaveBeenCalledTimes(3);
 });

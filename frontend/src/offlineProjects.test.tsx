@@ -417,6 +417,7 @@ it('pauses active audio at exactly seven days and lets the accepted edits finish
   const stop = vi.fn();
   vi.stubGlobal('AudioContext', class {
     currentTime = 0;
+    sampleRate = 24000;
     resume() {}
     decodeAudioData() { return Promise.resolve({ duration: 2, sampleRate: 24000 }); }
     createBufferSource() { return { start() {}, stop, connect: (node: unknown) => node }; }
@@ -505,4 +506,22 @@ it('rejects a new edit at the exact deadline even while the timer is suspended',
   expect(open.mock.calls[0][2].aborted).toBe(true);
   expect(host().textContent).not.toContain('Empty Harbor');
   expect(host().textContent).toContain('Offline access paused');
+});
+
+it('explains a pending trim without asking for a position choice', async () => {
+  restore.mockResolvedValue({ project: story.project, work: { edits: [], drafts: {} }, decisions: [{ kind: 'edges' }] });
+  await launch();
+  await click('Open offline Empty Harbor');
+  expect(host().textContent).toContain('Reconnect and open Projects to finish syncing your trims.');
+  expect(host().textContent).not.toContain('The waves');
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('identifies an unfinished setting choice when opening a download', async () => {
+  restore.mockResolvedValue({ project: story.project, work: { edits: [], drafts: {} }, decisions: [{ setting: 'gain' }] });
+  await launch();
+  await click('Open offline Empty Harbor');
+  expect(host().textContent).toContain('Reconnect and open Projects to finish syncing your clip settings.');
+  expect(host().textContent).not.toContain('The waves');
+  expect(write).not.toHaveBeenCalled();
 });

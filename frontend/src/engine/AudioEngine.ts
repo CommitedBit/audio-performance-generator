@@ -1,5 +1,6 @@
 import type { Clip } from '../types/timeline';
 import { scheduleClip } from './schedule';
+import { playbackGain } from './mixGain';
 import { ClipAudioError, decodeClip } from './ClipAudioError';
 
 /** A clip's audio, from wherever it is kept. Rejects when it cannot be had. */
@@ -14,6 +15,7 @@ const START_LEAD = 0.1;
 
 interface Playback {
   controller: AbortController;
+  master?: GainNode;
   voices: { source: AudioBufferSourceNode; gain: GainNode }[];
   /** settles the play() that started this playback */
   end: () => void;
@@ -85,34 +87,55 @@ export class AudioEngine {
       // Stop can arrive after the buffers win the race but before we resume.
       if (!buffers || this.current !== playback) return;
 
-      const t0 = ctx.currentTime + START_LEAD;
       const plans = clips.map((clip, i) => {
-        const plan = scheduleClip(clip, t0, buffers[i].duration);
+        const plan = scheduleClip(clip, 0, buffers[i].duration);
         if (!plan && clip.projectId) throw new ClipAudioError(clip, 'damaged');
         return plan;
       });
+      const level = await Promise.race([playbackGain(plans, buffers, controller.signal), ended]);
+      if (level === undefined || this.current !== playback) return;
+      if (level < 1) {
+        // A single correction keeps the stereo image and every clip's
+        // balance, including quiet passages before or after a loud overlap.
+        playback.master = ctx.createGain();
+        playback.master.gain.value = level;
+        playback.master.connect(ctx.destination);
+      }
+
+      // Read the clock only after measuring. A long scan must not move the
+      // first few starts into the past. Keep the same sample grid as the
+      // scan even at a rate where the lead takes a fractional frame.
+      const t0 = Math.ceil((ctx.currentTime + START_LEAD) * ctx.sampleRate) / ctx.sampleRate;
       let remaining = 0;
       plans.forEach((plan, i) => {
         if (!plan) return;
         // A GainNode per clip carries its level and fades.
         const gain = ctx.createGain();
+        // Mix wider recordings to stereo before voices meet. Otherwise
+        // Web Audio can upmix every other clip to the widest layout.
+        const channels = buffers[i].numberOfChannels;
+        if (channels > 2) {
+          gain.channelCount = 2;
+          gain.channelCountMode = 'explicit';
+          gain.channelInterpretation = channels === 4 || channels === 6 ? 'speakers' : 'discrete';
+        }
         // At fractional frame boundaries the source can sound one sample
         // before the first gain event. Even a muted trim would play at unity.
         gain.gain.value = plan.gain[0].value;
         for (const p of plan.gain) {
-          if (p.kind === 'set') gain.gain.setValueAtTime(p.value, p.time);
-          else gain.gain.linearRampToValueAtTime(p.value, p.time);
+          if (p.kind === 'set') gain.gain.setValueAtTime(p.value, t0 + p.time);
+          else gain.gain.linearRampToValueAtTime(p.value, t0 + p.time);
         }
         const source = ctx.createBufferSource();
         source.buffer = buffers[i];
-        source.connect(gain).connect(ctx.destination);
+        source.connect(gain).connect(playback.master ?? ctx.destination);
         source.onended = () => {
           // Chromium can fire ended twice. Counting one source twice cuts
           // off the other clips when play() reaches its cleanup.
           source.onended = null;
           if (--remaining === 0) end();
         };
-        source.start(plan.when, plan.offset, plan.duration);
+        source.start(t0 + plan.when, plan.offset, plan.duration);
         remaining += 1;
         playback.voices.push({ source, gain });
       });
@@ -144,6 +167,7 @@ export class AudioEngine {
       }
       gain.disconnect();
     }
+    playback.master?.disconnect();
     playback.end();
     playback.controller.abort();
   }

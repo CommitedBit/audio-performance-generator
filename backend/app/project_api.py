@@ -10,6 +10,7 @@ from time import monotonic, time
 from fastapi import APIRouter, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from starlette.requests import ClientDisconnect
 from starlette.routing import get_route_path
 
 from . import (
@@ -44,7 +45,9 @@ _DRAFTS = _STORY + "/drafts/{kind}"
 _PLACE = _STORY + "/takes/{audio_id}/place"
 _EDITS = _STORY + "/edits"
 _ACTIVITY = _STORY + "/activity"
-LIVE_WAIT = 8.0
+# Cancelled polls can still occupy WebKit's HTTP/1 connections. Yield
+# those slots to queued saves and reopens after four polling intervals.
+LIVE_WAIT = 1.2
 LIVE_INTERVAL = 0.3
 _LIVE_HEADERS = {
     "X-Story-Live": "1", "X-Story-Activity": "1", "X-Story-Merge": "1",
@@ -126,7 +129,7 @@ def _issue(db: sqlite3.Connection, actor: str, fields: dict[str, str]) -> str:
 
 def _command(
     path: Path, route: str, project_id: str | None, fields: dict | None, token: str | None, expected: list[str],
-    match: list[str], resource: str | None, bases: list[str], recovery: list[str],
+    match: list[str], resource: str | None, bases: list[str], recovery: list[str], title_merge: list[str],
 ) -> Response:
     connection = catalog.connect(path, read_only=True) if route == _ACTIVITY else catalog.connect(path)
     with connection as db:
@@ -225,27 +228,36 @@ def _command(
                     raise catalog.CatalogError("Edit receipts unavailable")
                 if not match and not bases:
                     return error(428, "Open the project before editing.")
-                if (match and bases) or (recovery and (recovery != ["1"] or not bases)):
+                if (match and bases) or any(flag and (flag != ["1"] or not bases) for flag in (recovery, title_merge)):
                     raise story_documents.StaleRevision
                 try:
                     raw, tag, committed = story_documents.commit_edit(
                         db, actor, project_id, fields, bases or match, merge=bool(bases),
+                        merge_titles=bool(title_merge),
                     )
-                except story_documents.TimingConflict as conflict:
+                except story_documents.EditConflict as conflict:
                     # Read the exact snapshot we just verified, before releasing
                     # the transaction. This is a choice, never an edit receipt.
                     raw, tag = story_documents.open_story(db, actor, project_id)
                     role = roles.require(db, actor, project_id, "editTimeline")
+                    if story_documents.crossed_title(db, project_id, bases[0], tag):
+                        headers["X-Story-Title-ETag"] = tag
                     return Response(raw, status_code=412, media_type="application/json", headers={
                         **headers, "ETag": tag, "X-Story-Role": role, "X-Story-Conflict": conflict.kind,
                         "X-Story-Base": bases[0], "X-Story-Edit-Id": fields["editId"],
                     })
                 if recovery:
-                    proof = story_documents.committed_tag(db, actor, project_id, fields, bases[0], raw, tag, committed)
+                    proof = story_documents.committed_tag(
+                        db, actor, project_id, fields, bases[0], raw, tag, committed, merge_titles=bool(title_merge),
+                    )
                     if proof:
                         headers["X-Story-Committed-ETag"] = proof
                 if bases:
                     headers["X-Story-Base"] = bases[0]
+                    if story_documents.crossed_title(
+                        db, project_id, bases[0], tag, unverified_after=None if recovery else committed,
+                    ):
+                        headers["X-Story-Title-ETag"] = tag
                 headers.update({"X-Story-Edit-Id": fields["editId"], "X-Story-Edit-Revision": str(committed)})
             elif route == _PLACE:
                 if fields != {}:
@@ -609,7 +621,14 @@ async def _serve(request: Request, route: str, project_id: str | None, resource:
         fields = None
         if request.method in ("POST", "PUT"):
             reader = _document_body if route in (PROJECTS, _STORY, _DRAFTS, _EDITS) else json_fields
-            fields = await reader(request)
+            try:
+                fields = await reader(request)
+            except ClientDisconnect:
+                if route != _ACTIVITY:
+                    raise
+                # A closing tab can abandon its final presence update mid-body.
+                # Let the existing visit expire without dispatching a partial update.
+                return error(400, "Incomplete activity update")
             if isinstance(fields, Response):
                 return fields
 
@@ -618,6 +637,7 @@ async def _serve(request: Request, route: str, project_id: str | None, resource:
                 path, route, project_id, fields, request.cookies.get(COOKIE),
                 request.headers.getlist("x-story-account"), request.headers.getlist("if-match"), resource,
                 request.headers.getlist("x-story-base"), request.headers.getlist("x-story-recover"),
+                request.headers.getlist("x-story-title-merge"),
             )
             # Only after COMMIT. Readers can still announce a drag under the
             # old role until then, and a failed write must leave visits alone.

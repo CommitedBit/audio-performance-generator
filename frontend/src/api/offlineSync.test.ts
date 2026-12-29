@@ -13,7 +13,7 @@ const io = vi.hoisted(() => ({
 }));
 vi.mock('./downloadLock', () => ({ holdDownload: io.lock }));
 vi.mock('./offlineWork', () => ({
-  hasWork: io.has, readRecovery: io.recovery, readWork: io.read, acknowledgeWork: io.acknowledge, decideMove: io.decide,
+  hasWork: io.has, readRecovery: io.recovery, readWork: io.read, acknowledgeWork: io.acknowledge, recordDecision: io.decide,
 }));
 vi.mock('./packageStore', () => ({ packageState: io.package }));
 vi.mock('./offlineEdits', () => ({ syncEdits: io.edits, OfflineConflict: class extends Error {} }));
@@ -35,7 +35,7 @@ const work: OfflineWork = {
   drafts: { voice: [submitted] },
 };
 let events: string[];
-let stored: { current: Awaited<ReturnType<typeof sealPackage>>; attempt?: { token: string } };
+let stored: { current: Awaited<ReturnType<typeof sealPackage>>; attempt?: { token: string; minimumRevision?: number; nextGeneration?: string } };
 let item: LibraryProject;
 async function list(project = row, account = actor.id) {
   send.mockResolvedValueOnce(Response.json({ projects: [project] }, { headers: {
@@ -73,6 +73,7 @@ beforeEach(async () => {
       events.push('stage');
       const next = change(stored);
       if ('release' in next) delete stored.attempt;
+      else if ('repair' in next) stored = { ...stored, current: next.repair };
       else stored = 'publish' in next ? { current: next.publish } : { ...stored, ...next };
     }
     return stored;
@@ -87,12 +88,89 @@ beforeEach(async () => {
 });
 afterEach(() => { vi.unstubAllGlobals(); });
 
+it('records the upload revision before retiring edits even when refresh is interrupted', async () => {
+  item = await list({ ...row, revision: 3 });
+  send.mockResolvedValueOnce(authorized('editor', 3));
+  io.edits.mockResolvedValueOnce(4);
+  let marker: typeof stored.attempt;
+  io.acknowledge.mockImplementationOnce(async () => { marker = structuredClone(stored.attempt); });
+  io.refresh.mockRejectedValueOnce(new Error('lost connection'));
+  expect((await run()).get(row.id)?.state).toBe('refresh');
+  expect(marker).toEqual({ token: 'sync/gen', minimumRevision: 4 });
+  expect(stored.attempt).toEqual(marker);
+});
+
+it('keeps the queue after a retry falls behind an earlier confirmed upload', async () => {
+  const marker = { token: 'sync/gen', minimumRevision: 7 };
+  stored.attempt = marker;
+  expect((await run()).get(row.id)).toEqual({ state: 'pending', timeline: false, drafts: false });
+  expect(events).toEqual([]);
+  expect(io.edits).not.toHaveBeenCalled();
+  expect(stored.attempt).toEqual(marker);
+  expect(io.acknowledge).not.toHaveBeenCalled();
+  expect(io.refresh).not.toHaveBeenCalled();
+});
+
+it.each(['normal', 'repair', 'choice', 'withdrawn'])('blocks a rolled-back listing before %s sync', async mode => {
+  item = await list({ ...row, revision: 3, canDownload: mode !== 'withdrawn' });
+  send.mockClear();
+  const marker = { token: 'sync/gen', minimumRevision: 4 };
+  stored.attempt = marker;
+  if (mode === 'repair') evict();
+  if (mode === 'choice') compare();
+  else send.mockResolvedValueOnce(authorized('editor', 3));
+  const previous = structuredClone(stored);
+  const result = await (mode === 'choice' ? select() : run());
+  expect(result.get(row.id)).toEqual({ state: 'pending', timeline: false, drafts: false });
+  expect(events).toEqual([]);
+  expect(send).not.toHaveBeenCalled();
+  expect(io.repair).not.toHaveBeenCalled();
+  expect(io.decide).not.toHaveBeenCalled();
+  expect(io.edits).not.toHaveBeenCalled();
+  expect(io.acknowledge).not.toHaveBeenCalled();
+  expect(stored).toEqual(previous);
+});
+
+it.each([null, -1, 3.5, NaN, 'four'])('holds a malformed minimum revision %s before repair', async minimumRevision => {
+  evict();
+  Object.assign(stored, { attempt: { token: 'sync/gen', minimumRevision } });
+  expect((await run()).get(row.id)).toEqual({ state: 'pending', timeline: false, drafts: false });
+  expect(io.repair).not.toHaveBeenCalled();
+  expect(events).toEqual([]);
+  expect(stored.attempt).toEqual({ token: 'sync/gen', minimumRevision });
+});
+
+it.each([{ token: 'sync/gen', nextGeneration: 'not-a-generation', minimumRevision: 4 },
+  { token: 'sync/gen', nextGeneration: 'c0e042f4-f713-4844-876c-5309077bbab9' },
+  { token: 'sync/', minimumRevision: 4 }, { token: null, minimumRevision: 4 }])(
+  'never repairs under a malformed transition marker %#', async marker => {
+    evict();
+    Object.assign(stored, { attempt: marker });
+    expect((await run()).get(row.id)).toEqual({ state: 'pending', timeline: false, drafts: false });
+    expect(io.repair).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+    expect(stored.attempt).toEqual(marker);
+  });
+
+it('preserves a confirmed marker through interrupted repair and retries at that exact revision', async () => {
+  const original = evict();
+  const marker = { token: 'sync/gen', minimumRevision: 5 };
+  stored.attempt = marker;
+  io.edits.mockRejectedValueOnce(new Error('lost'));
+  expect((await run()).get(row.id)?.state).toBe('pending');
+  expect(stored).toEqual({ current: original, attempt: marker });
+  expect((await run()).get(row.id)?.state).toBe('synced');
+  expect(io.repair).toHaveBeenCalledOnce();
+  expect(io.acknowledge).toHaveBeenCalledOnce();
+});
+
 it('requires the refreshed download to include the revision from the fresh access check', async () => {
   send.mockResolvedValueOnce(authorized('editor', 8));
   io.read.mockResolvedValue({ work: { edits: [], drafts: work.drafts }, generation: 'gen' });
   io.edits.mockResolvedValue(3);
   const results = await run();
   expect(io.refresh.mock.calls[0][2]).toBe(8);
+  expect(stored.attempt?.minimumRevision).toBe(8);
   expect(results.get('sea')).toEqual({ state: 'synced', timeline: false, drafts: true });
 });
 
@@ -252,6 +330,7 @@ it('can finish online from older sealed metadata when the bytes are unreadable a
 it.each(['missing', 'bytes', 'persistent'])('reopens the same sealed repair after a WebKit read error (%s)', async fault => {
   await withRecording();
   const original = evict();
+  stored.attempt = { token: 'sync/gen', minimumRevision: 5 };
   const fresh = structuredClone(original);
   vi.spyOn(original.audio[0].blob, 'arrayBuffer').mockImplementation(async () => {
     if (fault !== 'persistent') stored.current = fresh;
@@ -335,7 +414,8 @@ it.each(['mine', 'saved'] as const)('saves %s before submitting and retires only
     use, requestId: expect.stringMatching(/^[0-9a-f-]{36}$/) });
   const base = io.read.mock.calls[0][0];
   expect(io.decide).toHaveBeenCalledWith(base, 'gen', decision, expect.any(AbortSignal));
-  expect(io.edits).toHaveBeenNthCalledWith(2, base, pending.edits, expect.any(AbortSignal), [decision]);
+  expect(io.edits).toHaveBeenNthCalledWith(2, base, pending.edits, expect.any(AbortSignal), [decision],
+    expect.objectContaining({ revision: 5, etag: etag(5) }));
   expect(io.acknowledge).toHaveBeenCalledWith(base, 'next', expect.any(AbortSignal));
   expect(stored.attempt?.token).toBe('sync/next');
   expect(events).toEqual(['draft', 'choice', 'trim', 'stage', 'ack', 'refresh']);
@@ -388,7 +468,8 @@ it('resumes the exact persisted decision after a lost response and keeps the oth
   io.read.mockResolvedValue({ work: pending, generation: 'next', decisions });
   expect((await run()).get('sea')?.state).toBe('synced');
   expect(io.decide).toHaveBeenCalledTimes(1);
-  expect(io.edits).toHaveBeenLastCalledWith(io.read.mock.calls[1][0], pending.edits, expect.any(AbortSignal), decisions);
+  expect(io.edits).toHaveBeenLastCalledWith(io.read.mock.calls[1][0], pending.edits, expect.any(AbortSignal), decisions,
+    expect.objectContaining({ revision: 5, etag: etag(5) }));
   expect(io.acknowledge).toHaveBeenCalledWith(io.read.mock.calls[1][0], 'next', expect.any(AbortSignal));
 });
 
@@ -400,6 +481,27 @@ it.each(['older', 'different'])('retains a saved choice when the server snapshot
   expect(send).toHaveBeenCalledTimes(1);
   expect(io.edits).not.toHaveBeenCalled();
   expect(io.acknowledge).not.toHaveBeenCalled();
+});
+
+it.each(['before', 'after'])('keeps a confirmed floor across a crash %s writing a new choice', async phase => {
+  compare();
+  stored.attempt = { token: 'sync/gen', minimumRevision: 5 };
+  io.decide.mockImplementationOnce(async (_base, _generation, _choice, _signal, next) => {
+    if (phase === 'before') throw new Error('storage closed');
+    return next;
+  });
+  io.edits.mockRejectedValueOnce(new Error('lost'));
+  expect((await select()).get(row.id)?.state).toBe('pending');
+  const next = io.decide.mock.calls[0][4];
+  expect(next).toMatch(/^[0-9a-f-]{36}$/);
+  expect(stored.attempt).toEqual({ token: 'sync/gen', minimumRevision: 5, nextGeneration: next });
+  if (phase === 'after') {
+    compare();
+    io.read.mockResolvedValue({ work: pending, generation: next, decisions: [io.decide.mock.calls[0][2]] });
+  }
+  io.edits.mockReset().mockResolvedValue(6);
+  expect((await run()).get(row.id)?.state).toBe('synced');
+  expect(stored.attempt).toEqual({ token: 'sync/' + (phase === 'before' ? 'gen' : next), minimumRevision: 6 });
 });
 
 it('reopens a choice after interrupted retirement, then resumes even if the reply is lost', async () => {
@@ -449,8 +551,9 @@ it('checks access before either upload, saves drafts separately and retires only
   const base = io.read.mock.calls[0][0];
   expect(base).toMatchObject({ accountId: 'ada', ref: { id: 'sea', revision: 3, role: 'editor',
     integrity: stored.current.integrity }, etag: etag(3), drafts: stored.current.drafts });
-  expect(io.edits).toHaveBeenCalledWith(base, work.edits, expect.any(AbortSignal));
-  expect(stored.attempt).toEqual({ token: 'sync/gen' });
+  expect(io.edits).toHaveBeenCalledWith(base, work.edits, expect.any(AbortSignal), undefined,
+    expect.objectContaining({ revision: 5, etag: etag(5) }));
+  expect(stored.attempt).toEqual({ token: 'sync/gen', minimumRevision: 6 });
   expect(io.acknowledge).toHaveBeenCalledWith(base, 'gen', expect.any(AbortSignal));
   expect(io.refresh).toHaveBeenCalledWith(item, stored.current, 6, 'sync/gen', expect.any(AbortSignal));
   expect(report.get('sea')).toEqual({ state: 'synced', timeline: true, drafts: true });
@@ -473,7 +576,7 @@ it.each([false, undefined])('syncs after offline permission becomes %s without r
     expect(io.lock).toHaveBeenCalledWith(actor.id, row.id, 'exclusive', expect.any(AbortSignal));
     expect(io.edits.mock.calls[0][1]).toEqual(work.edits);
     expect(io.acknowledge).toHaveBeenCalledWith(io.read.mock.calls[0][0], 'gen', expect.any(AbortSignal));
-    expect(stored).toEqual({ current: original, attempt: { token: 'sync/gen' } });
+    expect(stored).toEqual({ current: original, attempt: { token: 'sync/gen', minimumRevision: 6 } });
     expect(io.refresh).not.toHaveBeenCalled();
   });
 
@@ -532,6 +635,8 @@ it('preserves an interrupted online-only retirement until the same receipts are 
   io.acknowledge.mockRejectedValueOnce(new Error('aborted'));
   expect((await run()).get(row.id)?.state).toBe('pending');
   expect(stored.attempt?.token).toBe('sync/gen');
+  item = await list({ ...row, revision: 6, canDownload: false });
+  send.mockResolvedValueOnce(authorized('editor', 6));
   expect((await run()).get(row.id)?.state).toBe('synced');
   const uploads = send.mock.calls.filter(([, init]) => init?.method === 'PUT');
   expect(uploads[0][1]?.body).toEqual(uploads[1][1]?.body);
@@ -612,6 +717,8 @@ it.each(['draft','conflict','edit','retire','ack','refresh'])('keeps retry evide
   if (failure !== 'refresh') expect(io.refresh).not.toHaveBeenCalled();
   if (failure === 'ack') {
     expect(stored.attempt?.token).toBe('sync/gen');
+    item = await list({ ...row, revision: 6 });
+    send.mockResolvedValueOnce(authorized('editor', 6));
     expect((await run()).get('sea')?.state).toBe('synced');
     const requests = send.mock.calls.filter(([, init]) => init?.method === 'PUT');
     expect(requests[0][1]?.body).toEqual(requests[1][1]?.body);
@@ -651,4 +758,188 @@ it.each(['scope','navigation','inspection'])('ends the upload at a %s boundary',
   expect(io.acknowledge).not.toHaveBeenCalled();
   expect(io.package).toHaveBeenCalledTimes(1);
   expect(io.lock.mock.calls[0][3].aborted).toBe(true);
+});
+
+it.each(['valid', 'quota', 'different body', 'different tag', 'older'])(
+  'records a confirmed edge comparison before submitting timing (%s)', async fault => {
+    const revision = fault === 'older' ? 4 : 5;
+    const decision = { kind: 'edges', clipId: 'c', editId: 'trim', revision,
+      etag: fault === 'different tag' ? etag(5).replace('a', 'c') : etag(revision),
+      saved: { start: 1, offset: 1, duration: 5 }, combined: { start: 1, offset: 1, duration: 4 } };
+    const clip = { id: 'c', label: 'Bells', trackId: 't', audioId: 'a', ...decision.saved,
+      sourceDuration: 6, gain: 1, fadeIn: 0, fadeOut: 0 };
+    const body = { ...doc, project: { ...doc.project, clips: [clip] } };
+    send.mockResolvedValueOnce(Response.json(body, { headers: authorized().headers }));
+    const snapshot = timeline(body, row.id);
+    if (fault === 'different body') snapshot.clips[0].gain = .5;
+    io.edits.mockRejectedValueOnce(Object.assign(new OfflineConflict(), { edges: { decision, snapshot } }));
+    io.decide.mockImplementation(async () => {
+      events.push('combine');
+      if (fault === 'quota') throw new Error('quota');
+      return 'combined';
+    });
+    const result = (await run()).get('sea');
+    if (fault === 'valid') {
+      expect(result?.state).toBe('synced');
+      expect(events).toEqual(['draft', 'combine', 'trim', 'stage', 'ack', 'refresh']);
+      expect(io.edits.mock.calls[1][3]).toEqual([decision]);
+      expect(io.acknowledge.mock.calls[0][1]).toBe('combined');
+    } else {
+      expect(io.decide).toHaveBeenCalledTimes(fault === 'quota' ? 1 : 0);
+      expect(io.edits).toHaveBeenCalledOnce();
+      expect(io.acknowledge).not.toHaveBeenCalled();
+      expect(stored.attempt).toBeUndefined();
+    }
+  });
+
+it('holds a persisted edge when the same version no longer contains its saved trim', async () => {
+  const saved = { start: 1, offset: 1, duration: 5 };
+  const decision = { kind: 'edges', clipId: 'c', editId: 'trim', revision: 5, etag: etag(5),
+    saved, combined: { ...saved, duration: 4 } };
+  io.read.mockResolvedValue({ work, generation: 'next', decisions: [decision] });
+  expect((await run()).get('sea')?.state).toBe('pending');
+  expect(send).toHaveBeenCalledOnce();
+  expect(io.edits).not.toHaveBeenCalled();
+  expect(io.acknowledge).not.toHaveBeenCalled();
+});
+
+it.each(['mine', 'saved', 'stale', 'stale gestures', 'different document'] as const)(
+  'verifies the second trim before persisting the new timing decision (%s)', async action => {
+    const initial = { start: 1, offset: 1, duration: 5 };
+    const comparison = { ...move, kind: 'timing', editId: 'trim', initial, saved: { ...initial, duration: 3 },
+      mine: { ...initial, duration: 4 }, covered: ['move', 'next-trim'] } as const;
+    const clip = { id: 'c', label: 'Harbor bells', trackId: 't', audioId: 'a', ...comparison.saved,
+      sourceDuration: 6, gain: 1, fadeIn: 0, fadeOut: 0 };
+    const body = { ...doc, project: { ...doc.project, clips: [clip] } };
+    send.mockResolvedValueOnce(Response.json(body, { headers: authorized().headers }));
+    const snapshot = timeline(body, row.id);
+    if (action === 'different document') snapshot.clips[0].gain = .5;
+    const edge = { kind: 'edges', clipId: 'c', editId: 'trim', revision: 4, etag: etag(4),
+      saved: initial, combined: comparison.mine, covered: comparison.covered };
+    io.read.mockResolvedValue({ work, generation: 'gen', decisions: [edge] });
+    io.edits.mockRejectedValueOnce(Object.assign(new OfflineConflict(), { timing: { comparison, snapshot } }));
+    io.decide.mockResolvedValueOnce('fresh');
+    const shown = { ...comparison, accountId: actor.id, projectId: row.id, generation: 'gen' };
+    const click = { ...structuredClone(shown), use: action === 'saved' ? 'saved' as const : 'mine' as const,
+      covered: action === 'stale gestures' ? ['move'] : shown.covered,
+      saved: { ...shown.saved, duration: action === 'stale' ? 2 : shown.saved.duration } };
+    const results = await syncOffline([item], actor.id, signal(), () => false, io.started, click);
+    if (action === 'different document' || action === 'stale' || action === 'stale gestures') {
+      expect(results.get(row.id)?.choice).toEqual(action === 'different document' ? undefined : shown);
+      expect(io.decide).not.toHaveBeenCalled();
+      expect(io.acknowledge).not.toHaveBeenCalled();
+      return;
+    }
+    expect(results.get(row.id)?.state).toBe('synced');
+    const decision = io.decide.mock.calls[0][2];
+    expect(decision).toEqual({ clipId: 'c', editId: 'trim', kind: 'timing', initial, mine: comparison.mine,
+      covered: comparison.covered,
+      saved: comparison.saved, revision: 5, etag: etag(5), use: action, requestId: expect.stringMatching(/^[0-9a-f-]{36}$/) });
+    expect(io.edits.mock.calls[1][3]).toEqual([decision]);
+    expect(io.acknowledge).toHaveBeenCalledWith(expect.anything(), 'fresh', expect.any(AbortSignal));
+  });
+
+it.each(['mine', 'saved', 'field', 'later', 'snapshot', 'changed'] as const)(
+  'revalidates the current setting and all covered edits before accepting %s', async action => {
+    const comparison = { ...move, setting: 'fadeIn', mine: .8, saved: .6, covered: ['again'] } as const;
+    const clip = { id: 'c', label: 'Harbor bells', trackId: 't', audioId: 'a', start: 14, duration: 6,
+      offset: 0, sourceDuration: 6, gain: 1, fadeIn: .6, fadeOut: 0 };
+    const body = { ...doc, project: { ...doc.project, clips: [clip] } };
+    send.mockResolvedValueOnce(Response.json(body, { headers: authorized().headers }));
+    const snapshot = timeline(body, row.id);
+    if (action === 'snapshot') snapshot.clips[0].gain = .5;
+    io.edits.mockRejectedValueOnce(Object.assign(new OfflineConflict(), { setting: { comparison, snapshot } }));
+    io.decide.mockResolvedValueOnce('fresh');
+    const shown = { ...choice, ...comparison };
+    const click = { ...shown, setting: action === 'field' ? 'gain' as const : shown.setting,
+      covered: action === 'later' ? ['other'] : shown.covered, saved: action === 'changed' ? .4 : shown.saved,
+      use: action === 'saved' ? 'saved' as const : 'mine' as const };
+    const results = await syncOffline([item], actor.id, signal(), () => false, io.started, click);
+    if (action !== 'mine' && action !== 'saved') {
+      expect(results.get(row.id)?.choice).toEqual(action === 'snapshot' ? undefined : shown);
+      expect(io.decide).not.toHaveBeenCalled();
+      expect(io.acknowledge).not.toHaveBeenCalled();
+      return;
+    }
+    expect(results.get(row.id)?.state).toBe('synced');
+    const decision = io.decide.mock.calls[0][2];
+    expect(decision).toEqual({ clipId: 'c', editId: move.editId, setting: 'fadeIn', mine: .8, saved: .6,
+      covered: ['again'], revision: 5, etag: etag(5), use: action, requestId: expect.stringMatching(/^[0-9a-f-]{36}$/) });
+    expect(io.edits.mock.calls[1][3]).toEqual([decision]);
+    expect(io.acknowledge).toHaveBeenCalledWith(expect.anything(), 'fresh', expect.any(AbortSignal));
+  });
+
+it('holds a saved setting whose value no longer matches the same revision', async () => {
+  const decision = { clipId: 'c', editId: 'gain', setting: 'gain', revision: 5, etag: etag(5),
+    saved: .4, mine: .6, use: 'saved', requestId: 'new' };
+  io.read.mockResolvedValue({ work, generation: 'next', decisions: [decision] });
+  expect((await run()).get('sea')?.state).toBe('pending');
+  expect(io.edits).not.toHaveBeenCalled();
+  expect(io.acknowledge).not.toHaveBeenCalled();
+});
+
+it('rechecks returned positions against the new revision and independent duration before accepting a click', async () => {
+  const current = { ...move, saved: 8, savedDuration: 4 };
+  for (const stale of [{ revision: 4, etag: etag(4) }, { savedDuration: 3 }]) {
+    io.read.mockResolvedValue({ work: pending, generation: 'gen' });
+    io.edits.mockRejectedValueOnce(Object.assign(new OfflineConflict(), { move: current }));
+    const project = { ...doc.project, clips: [{ id: 'c', label: 'Harbor bells', trackId: 't', audioId: 'a',
+      start: 8, duration: 4, offset: 0, sourceDuration: 6, gain: 1, fadeIn: 0, fadeOut: 0 }] };
+    send.mockResolvedValueOnce(Response.json({ ...doc, project }, { headers: authorized().headers }));
+    const result = await select({ ...choice, ...current, ...stale });
+    expect(result.get(row.id)?.choice).toEqual({ ...choice, ...current });
+    expect(io.decide).not.toHaveBeenCalled();
+    expect(io.acknowledge).not.toHaveBeenCalled();
+  }
+});
+
+it('persists an independent saved duration when the refreshed move is explicitly confirmed', async () => {
+  const current = { ...move, saved: 8, savedDuration: 4 };
+  io.read.mockResolvedValue({ work: pending, generation: 'gen' });
+  io.edits.mockRejectedValueOnce(Object.assign(new OfflineConflict(), { move: current }));
+  io.decide.mockResolvedValueOnce('approved');
+  const project = { ...doc.project, clips: [{ id: 'c', label: 'Harbor bells', trackId: 't', audioId: 'a',
+    start: 8, duration: 4, offset: 0, sourceDuration: 6, gain: 1, fadeIn: 0, fadeOut: 0 }] };
+  send.mockResolvedValueOnce(Response.json({ ...doc, project }, { headers: authorized().headers }));
+  const result = await select({ ...choice, ...current });
+  expect(result.get(row.id)?.state).toBe('synced');
+  expect(io.decide.mock.calls[0][2]).toMatchObject({ saved: 8, savedDuration: 4, mine: move.mine, use: 'mine' });
+  expect(io.acknowledge).toHaveBeenCalledWith(expect.anything(), 'approved', expect.any(AbortSignal));
+});
+
+it.each(['valid', 'changed scope', 'changed title', 'permission hold'])('rechecks a right-only choice before replay (%s)', async action => {
+  const saved = { start: 14, offset: 0, duration: 4 };
+  const comparison = { ...move, editId: 'trim', kind: 'timing', rightOnly: true, initial: null, savedTitle: 'New harbor',
+    saved, mine: { ...saved, duration: 5 } } as const;
+  const clip = { ...saved, id: 'c', label: move.label, trackId: 't', audioId: 'a', sourceDuration: 6,
+    gain: 1, fadeIn: 0, fadeOut: 0 };
+  const body = { ...doc, project: { ...doc.project, clips: [clip], name: comparison.savedTitle } };
+  const shown = { ...choice, ...comparison };
+  const click = { ...shown, use: 'mine' as const, savedTitle: action === 'changed title' ? 'Other' : comparison.savedTitle,
+    rightOnly: action === 'changed scope' ? undefined : true as const };
+  if (action === 'permission hold') {
+    io.read.mockResolvedValue({ work, generation: 'gen', decisions: [{ ...click, requestId: 'existing' }] });
+    send.mockResolvedValueOnce(authorized('viewer'));
+  } else {
+    send.mockResolvedValueOnce(Response.json(body, { headers: authorized().headers }));
+    io.edits.mockRejectedValueOnce(Object.assign(new OfflineConflict(), {
+      timing: { comparison, snapshot: timeline(body, row.id) },
+    }));
+    io.decide.mockResolvedValueOnce('fresh');
+  }
+  const results = await syncOffline([item], actor.id, signal(), () => false, io.started, click);
+  if (action !== 'valid') {
+    expect(results.get(row.id)?.state).toBe(action === 'permission hold' ? 'pending' : 'conflict');
+    expect(io.decide).not.toHaveBeenCalled();
+    expect(io.acknowledge).not.toHaveBeenCalled();
+    if (action === 'permission hold') {
+      expect(send).toHaveBeenCalledOnce();
+      expect(io.edits).not.toHaveBeenCalled();
+    }
+    return;
+  }
+  expect(results.get(row.id)?.state).toBe('synced');
+  const decision = io.decide.mock.calls[0][2];
+  expect(decision).toMatchObject({ rightOnly: true, use: 'mine', saved, mine: comparison.mine, savedTitle: comparison.savedTitle });
+  expect(io.edits.mock.calls[1][3]).toEqual([decision]);
 });

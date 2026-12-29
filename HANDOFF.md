@@ -19,6 +19,9 @@ Decisions already made by the owner. Don't relitigate them without asking:
   64–128 GB. The 5090 is reserved for audio.
 - **Docker with CUDA on the VM** is the deployment. The Mac's Docker is for
   development only, using placeholder stubs.
+- The [native Mac app](docs/native-apple-silicon.md) can run the full editor
+  against its own private local library. It uses MLX for music and effects
+  and MPS for built-in speech. RTX 5090 acceptance remains an owner check.
 - **An in-app LLM "director" is planned:** story → cast → cues → timeline (M4
   below).
 
@@ -240,11 +243,12 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
 - **Foundation gaps outside the plan:**
   - Live timelines follow committed versions through the standard
     same-origin proxy. The gateway checks the catalog every 300 ms while
-    idle and renews the request after eight seconds. Multiple saves can
+    idle and returns after 1.2 seconds. Multiple saves can
     arrive as one current snapshot. The client defers updates during
     active gestures and unconfirmed writes. A role change or incompatible
-    history stops the editor and requires reopening. Competing changes
-    still need a choice of versions and offline recovery remains open.
+    history stops the editor and requires reopening. Rehearse interrupted
+    saves in the original browser profile. A rejected device checkpoint
+    still requires keeping the tab open.
   - Activity and drag previews are advisory. Owners and Editors on one
     gateway exchange account names and temporary geometry for their exact
     saved revision. The browser samples movement every 160 ms and checks
@@ -373,8 +377,9 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     Projects and check both positions against the latest revision.
     Repeat with each choice. Check unrelated queued edits, a second
     live change and a private draft. Interrupt the reply, then Refresh
-    and verify the chosen move commits at most once. Other conflicts
-    still need a resolution workflow.
+    and verify the chosen move commits at most once. Repeat with
+    trims, gain and fades. A missing base or unverifiable history
+    must leave pending changes intact.
   - On a disposable profile, remove one recording from an older
     download with pending edits. Change a different clip online.
     Upgrade and open Projects. Check that only the lost recording is
@@ -417,8 +422,11 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     compares the saved start with their latest local one. The comparison
     and private drafts stay separate. The editor rechecks the version on
     either choice. Only choosing the local start adds a move. Verify both
-    choices, a third move and a lost reply. The comparison lives in the
-    current tab. Offline resumption remains open.
+    choices, a third move and a lost reply. Reopen an interrupted queue,
+    confirm both users see the same timing and check that a lost reply
+    cannot duplicate an edit. Repeat with a rename, an independent end
+    trim and a changed gain. On a shared account, verify that a delayed
+    checkpoint finishes before a later visit reuses its queue.
   - Opposing trims combine when the source interval still fits. Check
     the left offset, timeline start and duration together in both orders.
     Crossing handles, two cuts on one edge and a move against a left trim
@@ -426,7 +434,17 @@ The essentials are below. Items marked **[GPU]** need the VM's results first.
     other timing commits the whole cut once. Old gateways can open the
     saved project but cannot interpret the new timing receipt. Finish
     pending decisions before downgrading and reopen at the current tag.
-  - The queue lives in memory. Project requests and completed takes survive
+  - Delay a gain response while queuing a move and a left trim. Repeat
+    with the trim just after the gain response, then reconnect with an
+    opposing cut. Verify both cuts and the move, including after a
+    browser restart. A duration-only choice leaves moves separate.
+    Offline, resolve a move before a peer changes the cut. Either
+    timing choice must survive a restart and allow later edits to sync.
+  - While discarding edits, leave the editor and return. Check that
+    retry and conflict actions stay disabled until deletion settles.
+    Reopen after success and verify no abandoned edit is submitted.
+    After failure the editor must still offer a recovery path.
+  - The generation queue lives in memory. Project requests and completed takes survive
     in catalog 13 and later. Catalog 15 marks unfinished work as interrupted
     on model-service restart when the original worker no longer holds its
     lock. The picker and timeline never submit a replacement automatically.

@@ -35,7 +35,14 @@ export default function SettingsPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const legacy = currentSession === 'disabled';
-  const canUpload = legacy || (typeof currentSession === 'object' && currentSession.kind === 'full');
+  // Discover capabilities before requesting any private reference names.
+  // The native launcher can also run with just music or sound effects.
+  const native = models && (models.device === 'apple-silicon' ||
+    (models.providers.length > 0 && models.providers.every(p => p.native_apple)));
+  // Other deployments keep personal references even when all workers are down.
+  const references = !!models && !native && (models.providers.length === 0 ||
+    models.providers.some(p => !p.native_apple && p.supports_voice_cloning !== false));
+  const canUpload = references && (legacy || (typeof currentSession === 'object' && currentSession.kind === 'full'));
   const [keyInput, setKeyInput] = useState(() => legacy ? getApiKey() : '');
   const [keySaved, setKeySaved] = useState(keyInput !== '');
 
@@ -50,11 +57,11 @@ export default function SettingsPage() {
   }, [models, account]);
 
   const reloadVoices = useCallback(() => {
-    if (account.aborted) return;
+    if (account.aborted || !references) return;
     return listVoiceReferences()
       .then(result => { if (!account.aborted) setVoices(result.voices); })
       .catch(() => { if (!account.aborted) setVoices([]); });
-  }, [account]);
+  }, [account, references]);
 
   useEffect(() => {
     void reloadVoices();
@@ -62,7 +69,7 @@ export default function SettingsPage() {
 
   const onUpload = async () => {
     const file = fileRef.current?.files?.[0];
-    if (account.aborted || !file) return;
+    if (account.aborted || !canUpload || !file) return;
     setBusy(true);
     setNotice(null);
     try {
@@ -149,7 +156,7 @@ export default function SettingsPage() {
 
       {health && (
         <p className="muted">
-          status <strong>{health.status}</strong> · device <strong>{health.device}</strong> ·{' '}
+          status <strong>{health.status}</strong> · device <strong>{native ? 'Apple Silicon' : health.device}</strong> ·{' '}
           {health.providers_available}/{health.providers_total} providers available
           {health.gpu && (
             <>
@@ -210,8 +217,12 @@ export default function SettingsPage() {
         </table>
       )}
 
-      <h2>Voice references</h2>
-      {!legacy && <p className="muted">Full accounts can upload personal voice samples. Deletion is unavailable.</p>}
+      {native && <p className="muted">
+        {models.providers.some(p => p.capability === 'voice') && 'Built-in English voice only. '}
+        Voice cloning and sample uploads are unavailable on this Mac.
+      </p>}
+      {references && <h2>Voice references</h2>}
+      {references && !legacy && <p className="muted">Full accounts can upload personal voice samples. Deletion is unavailable.</p>}
       {canUpload && (
         <>
           <p className="muted small">
@@ -226,7 +237,7 @@ export default function SettingsPage() {
       )}
       {notice && <p className="muted">{notice}</p>}
 
-      <ul className="voices">
+      {references && <ul className="voices">
         {voices.map(v => (
           <li key={v.id}>
             {v.name} <span className="muted small">({Math.round(v.bytes / 1024)} KB)</span>
@@ -234,7 +245,7 @@ export default function SettingsPage() {
           </li>
         ))}
         {voices.length === 0 && <li className="muted">none yet</li>}
-      </ul>
+      </ul>}
     </div>
   );
 }

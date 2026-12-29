@@ -18,12 +18,25 @@ cloud provider. It is used only when you pick it, never as an automatic
 fallback unless you opt in with `ALLOW_CLOUD_DEFAULT=1`, and its API key never
 reaches the browser.
 
+## Run on an Apple Silicon Mac
+
+The [full Mac app](docs/native-apple-silicon.md) runs on loopback HTTPS with
+individual accounts, saved projects, private drafts and Listener mixes. A
+separate account-free studio lets you try a take. Both modes use
+one local model process per take. It offers an ACE-Step instrumental, English
+Chatterbox speech and MOSS effects. Each provider uses a separate arm64 Python
+environment. Install the pinned files first. Launching the editor does not
+download weights. The Mac profile has no cloud fallback or voice cloning.
+
+The original Docker and RTX 5090 verification instructions follow. Native
+Mac tests are separate from that release decision.
+
 ## Where things run
 
 | | Runs what | Why |
 | --- | --- | --- |
 | **Proxmox VM, RTX 5090** | The full stack — `compose.gpu.yml` | The models need the GPU |
-| **Your Mac** | Vite dev server; `docker-compose.yml` for smoke tests | arm64, no CUDA |
+| **Your Mac** | Native app with saved projects, or Vite and Compose for stub tests | arm64, no CUDA |
 
 `docker-compose.yml` runs **tone-generating stubs, not real models**. It exists
 to exercise the API, the job queue and the UI without a GPU. It is not a
@@ -793,10 +806,35 @@ The editor saves automatically, even if you visit Projects while a save
 is running. New edits made during a save go into the next update. Wait
 for **Synced to server** before closing the tab or signing out.
 If **Unsaved edits** appears, keep the tab open. **Retry save** checks
-whether the last update arrived before sending more changes. If a
-change needs review, the editor keeps your edits in this tab and
-pauses saving the timeline. Review your changes before reopening the story. Confirming
-a reopen discards unsaved edits. A save already sent may still finish.
+whether the last update arrived before sending more changes. If
+**Device save failed** appears, keep this tab open, check available
+browser storage and choose **Retry device save**. This retries the
+local write or cleanup. If **Unsaved edits** remains, choose **Retry
+save** as well. Confirming a discard pauses both retries while this
+tab removes the pending changes. If removal fails, keep the tab open
+and try again. A request already sent may still finish.
+
+On a server with edit receipts and merging, each tab keeps a recovery
+queue for the signed-in account and project. This requires IndexedDB
+and Web Locks on HTTPS or localhost. If storage or locks are unavailable,
+or the browser cannot check saved work, timeline editing pauses.
+
+After an unexpected tab closure, sign in with the same account and
+reopen the project in the same browser profile. The editor checks your
+current access and the saved version before replaying each change.
+If several tabs left pending work, finish one recovery and reopen for
+the next. If a queue belongs to a different version, it stays separate.
+Check version history before restoring.
+
+This queue covers timeline edits only. It records edit, clip and audio
+identifiers, version references and numeric changes. Clearing site data
+or losing the device can lose changes that have not reached the server.
+Finish pending edits before switching to an older browser build. It
+may be unable to read saved timing choices. If a previous build
+already dropped the original bounds of a trim, reopening cannot
+reconstruct them. Keep the profile intact and compare the saved version
+with your intended cut before deciding whether to discard and reapply it.
+Download the project separately for offline playback and editing.
 
 With catalog 16, moving a clip and shortening its end produce two
 separate revisions. Changes wait in order in the open tab. If the server
@@ -848,18 +886,27 @@ Wait for **Synced to server** before closing this tab.
 If you trim one second from the start of a six-second line and another
 Editor trims one second from its end, the result is four seconds long.
 It starts one second later and skips one more second of the recording.
-Gain and fade changes can save alongside either trim.
+Gain and fade changes can save alongside either trim. If a move is
+waiting to save, the editor keeps the original clip bounds for the
+next trim, even when another save finishes between gestures.
 
-When two cuts disagree on the same edge, the handles cross, or one
+When only the end times disagree, **Choose clip duration** compares
+the two lengths. A pending move stays in the queue. The editor checks
+its position separately, whichever duration you choose.
+
+When two cuts disagree on the start, the handles cross, or one
 Editor moves a clip while the other trims its start, **Choose clip
 timing** shows both versions. **Start** is the time on the timeline.
 **Source offset** is where playback begins in the recording.
 **Duration** is how much of it plays. Select **Keep saved** or **Use
 mine** to choose all three values together. Matching cuts need no choice.
 
-Two adjustments to the same level, a move back to the original start,
-a rename, a whole-project save or an insertion can still interrupt
-a save. Check for **Unsaved edits** before leaving the tab.
+If both Editors choose the same gain or fade, saving continues without a
+prompt. For different values, use **Keep saved** or **Use mine**.
+If someone changes a value and then restores it before you decide, the
+editor can ask again. A verified project rename keeps its new title.
+A whole-project replacement or missing history can still interrupt a
+save. Check for **Unsaved edits** before leaving the tab.
 
 **Reconnecting to live updates** means the last confirmed version is
 still on screen. Keep the tab open. The editor checks again automatically.
@@ -876,8 +923,9 @@ can play shared recordings but cannot edit. A Listener cannot open
 the timeline or play its individual recordings.
 
 The browser uses same-origin HTTPS through the existing `/api/` proxy.
-Each `GET /api/v1/projects/{id}/live` waits up to eight seconds for a
-change. Forward the session cookie and the `X-Story-Account`,
+Each `GET /api/v1/projects/{id}/live` waits up to 1.2 seconds for a
+change. Short idle waits free connections for saves and reopens when
+a browser cancels a poll during navigation. Forward the session cookie and the `X-Story-Account`,
 `X-Story-Project` and `X-Story-Since` headers. The last contains the
 complete quoted ETag of the confirmed story. Keep responses uncached.
 The supplied nginx configuration already forwards these headers and
@@ -891,14 +939,24 @@ access without sending story content. A disconnected tab can learn
 about a role change only after contact resumes. Revocation cannot
 recall audio already delivered.
 
-For **Retry save** on an editor that supports merging, forward
-`X-Story-Recover: 1` with the original `X-Story-Base` on
+The browser requests recovery on **Retry save**, when replaying
+the first edit from a recovered queue and when syncing offline edits.
+In merge mode, forward `X-Story-Recover: 1` with the original `X-Story-Base` on
 `POST /api/v1/projects/{id}/edits`. Keep the edit ID and body unchanged.
 If later edits have committed, the gateway checks the intervening
 history and returns the current story and ETag. The original
 `X-Story-Edit-Revision` and `X-Story-Committed-ETag` identify the
 earlier save. A fresh commit or one still at the current version
 needs only the usual receipt.
+
+Forward the browser's `X-Story-Title-Merge: 1` unchanged. The editor
+sends it with `X-Story-Base` on online and reconnecting edits. Strict
+`If-Match` requests and take placement omit it. When a save crosses
+a verified rename, `X-Story-Title-ETag` must match the current ETag
+on success and on marked 412 comparisons. A comparison never confirms
+a save. Check the full story and receipt before retiring an edit.
+Older clients stop at a rename. Missing history or an unverifiable
+rename leaves the edit pending.
 
 Temporary activity uses `POST /api/v1/projects/{id}/activity` with the
 same account and project headers and the current ETag in `If-Match`.
@@ -1044,11 +1102,21 @@ server position in place. Other edits still sync separately. You can
 close this page before choosing. Reopen **Projects** on this device
 to compare again. If the story changes, review the new times.
 
+For a gain, fade or trim conflict, compare the saved and offline
+values. When only the duration differs, queued moves stay separate.
+If you already chose a position, the next trim comparison uses that
+position. To finish a decision later, reconnect and reopen **Projects**
+with the same account in the original browser profile. Choose **Refresh**
+if needed. **Open offline** stays unavailable until the decision syncs.
+For a complete timing choice, check the start, source offset and
+duration together. Compatible cuts combine automatically.
+
 A lost reply can leave a change waiting for confirmation. **Refresh**
 retries the original requests, including a choice you already saved.
-Finish syncing that choice before editing offline again. If a conflict
-has no position buttons, keep this browser's data. Changes such as a
-competing left trim may need further work to resolve safely.
+Finish syncing that choice before editing offline again. If the latest
+confirmed version or its history is unavailable, preserve the browser's
+data while investigating. An interrupted refresh must still recover
+the latest confirmed timeline before the download is usable.
 
 If you still have offline access, wait for **Download verified** before
 disconnecting. If the recordings have changed, you may need to
@@ -1186,6 +1254,36 @@ catalog and remains available when the backup drive is disconnected.
 A status lookup does not revalidate the drive. A second concurrent
 creation is refused.
 
+For new backups, `lastSuccess.snapshotAt` dates the SQLite snapshot
+in UTC milliseconds. Creation needs write access to the catalog file.
+It briefly reserves the SQLite writer while opening and dating the
+snapshot, then releases that reservation before copying. A busy
+writer can delay or prevent a backup. Check for a successful receipt.
+
+Changes after the snapshot can be missing even if they precede
+`finishedAt`. Clocks can drift and writes can share a millisecond.
+Older receipts can show a null cutoff or a time earlier than an
+included write, even when the manifest agrees. Check the digest and
+manifest and reconcile from the verified contents of the archive.
+
+If the clock moves backwards after publication, a complete
+`story-<lastAttempt.id>.tar.age` can exist without a success receipt.
+Keep that archive protected, rely on the previous `lastSuccess`, correct
+the clock and request a fresh backup manually.
+
+To downgrade to a backup command that predates `snapshotAt`, stop all
+backup commands. Keep the original `<catalog>.backup.json` under a new
+private name and verify the copy byte for byte. Keep the encrypted
+archive and independent digest. The old command rejects the extra field.
+In a separate private copy remove only `snapshotAt` from successful
+`lastAttempt` and `lastSuccess` records. Retain those exact converted
+bytes for comparison. Write and sync the working copy in mode 0600
+beside the active file. Replace the active file atomically, sync its
+directory and verify the old status command before creating a backup.
+On upgrade, stop backup commands again and restore the original
+receipt only if the active file still matches the converted one exactly.
+Otherwise keep the newer status active and retain both histories.
+
 A failed creation exits with a nonzero status. For `storage`, check
 the mount and permissions. For `recipient`, check the public recipient
 and backup extra. For `snapshot`, check the catalog version, required
@@ -1232,8 +1330,10 @@ python -m app.restore /mnt/copy/story-example.tar.age /srv/recovery/trial --sha2
 
 Enter the matching age X25519 identity only at the hidden terminal
 prompt. A successful run reports `isolated`, the cutoff `snapshotAt`
-in UTC milliseconds, the archive digest and the file count. Compare
-these with your records. Preserve the archive and receipt separately.
+in UTC milliseconds, the archive digest and the file count. Restore
+preserves the time recorded in the original manifest, including for
+older archives. Compare the verified contents with your records.
+Preserve the archive and receipt separately.
 
 The recovery directory contains plaintext. Protect it as carefully as
 the live server. The command checks a format 1 archive, catalog version
@@ -1307,8 +1407,9 @@ the evidence and retry from the original isolated restore in a new
 directory. Protect any working files left by an interruption.
 
 The printed report and private `recovery.json` preserve the backup
-cutoff `snapshotAt`. Work between that cutoff and `lossAt` could be
-missing for the entire `gapMs`. The interval after `evidenceAt` is
+cutoff `snapshotAt`. Use `gapMs` to identify the period to investigate
+up to `lossAt`. Check which changes survived in the recovered catalog,
+especially for older backups. The interval after `evidenceAt` is
 `uncheckedMs`, or the full gap without evidence. For example, a Friday
 backup, Sunday catalog and Monday failure at the same hour leave three
 days of possible lost work and one day of unchecked access changes.
@@ -1319,6 +1420,14 @@ removal counts, uncertain projects, voice consent and missing work
 on a disposable review copy. Never enable sharing, reuse the old login
 records or point clients at either recovery directory. Reconciliation
 cannot recall files already downloaded by disconnected devices.
+
+After a witnessed planned shutdown, an administrator with a separately
+retained final catalog can [prepare a private recovery copy](docs/recovery-preparation.md).
+Before recording the stop, verify the original encrypted backup on
+the offline recovery machine. The administrator and every participant
+must have matching accounts in that backup and the final catalog.
+This procedure leaves both restricted directories intact and starts
+no services. If the final state is unknown, keep the recovery isolated.
 
 ### Delete a project permanently
 
@@ -1415,8 +1524,16 @@ saved choice and leaves the draft intact.
 
 Keep writing, change draft types or leave the editor. Once accepted, the
 take continues privately in the original project. Completion leaves the
-timeline and newer text alone. To inspect earlier jobs, use the scoped
-API below.
+timeline and newer text alone. If you still have the submitted draft
+open, the editor checks for a newer version from another device before
+the next take. If you also choose **Refresh drafts**, the editor keeps
+the newest revision returned for that draft, even if the replies
+arrive out of order. Local typing and unfinished duration edits stay
+in place. If you type a duration while another project is opening,
+the current editor stays open so you can finish the edit.
+If the check fails, open the original draft type and choose **Refresh
+drafts** before generating again. To inspect earlier jobs, use the
+scoped API below.
 
 While you wait, **Queued** can show how many of your earlier requests
 are still queued for this project on the same worker, service and
@@ -1574,6 +1691,7 @@ caller has a one-second personal recording registered as `take_1`.
   gesture to `POST /v1/projects/{project_id}/edits`. It includes the
   account and project guards and sends the exact quoted ETag in
   `X-Story-Base`. This permits the gateway to check intervening edits.
+  Clients that verify renames also send `X-Story-Title-Merge: 1`.
   A strict client uses `If-Match` alone. Supplying both returns 412.
   Keep the original request and tag for retries. Check the echoed base,
   edit ID, committed revision, current document and current ETag. A retry
@@ -1589,7 +1707,12 @@ caller has a one-second personal recording registered as `take_1`.
   length and no later local timing gesture needs review. Crossed handles
   and `X-Story-Conflict: timing` show both complete cuts when they differ.
   Other unmarked 412 responses leave changes pending.
-- A combined or chosen cut uses one `timing` edit. Each of `before` and
+- A `setting` comparison covers the specified gain or fade. The
+  `setting-return`, `move-return` and `timing-return` comparisons
+  indicate that an intervening change was reversed. Recheck the
+  compared version before sending another decision.
+- A duration-only decision can use `trimEnd` to preserve a separate
+  move. A complete cut uses one `timing` edit. Each of `before` and
   `after` contains exactly `start`, `offset` and `duration` in seconds.
   Use a fresh ID and set `baseRevision` to the revision in `X-Story-Base`.
   The gateway checks the original cut and any intervening changes before
@@ -1726,9 +1849,19 @@ in the library and changes nothing for Listeners.
 
 The output is 44.1 kHz, two-channel, signed 16-bit PCM. Mono plays
 equally on both sides. The server preserves gaps, applies linear
-clip gains and fades, and clips peaks only after summing. Fades that
-are too long shrink in proportion. The converter treats samples beyond
-the selected cuts as silence. Supported sources are mono or stereo PCM
+clip gains and fades, and checks the final sum across both channels.
+When the sum would overload, one gain adjustment brings the highest
+peak to −1 dBFS across the entire mix. Quieter mixes keep their levels.
+The editor checks decoded clips before scheduling playback and protects
+the louder result when browsers disagree on the last frame of a trim.
+Browser resampling can produce different peaks from the server. The player
+mixes quad and 5.1 sources down to stereo and uses the first two channels
+for other wider layouts. Clip settings and source recordings stay unchanged.
+To replace a previously clipped approval, preview and approve a new mix.
+
+On the server, fades that are too long shrink in proportion. The converter
+treats samples beyond the selected cuts as silence. The server supports
+mono or stereo PCM
 WAVs at up to 192 kHz with 8, 16, 24 or 32 bits per sample and MP3 files
 decoded with local FFmpeg. The gateway image includes FFmpeg. A local
 Python installation needs it on PATH to mix MP3 recordings.
@@ -2003,7 +2136,8 @@ loads, VRAM use and audio quality are unverified until
 
 **Not built yet:**
 - Mixdown and export.
-- Resolving offline conflicts beyond competing moves and recovering older work when the entire original download is gone.
+- Recovering offline edits when the original base or the history
+  needed to verify it is missing.
 - Undo.
 - The planned LLM director (see [docs/plan.md](docs/plan.md)).
 

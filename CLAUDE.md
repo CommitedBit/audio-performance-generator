@@ -194,9 +194,22 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   and the complete returned timeline before retiring one change. A replay
   can return a newer current timeline with an older receipt. Stop on
   divergence. Never retry a failed edit as a whole-document PUT.
-- Only an explicit merge retry sends `X-Story-Recover: 1`. Accept an
-  older receipt only with a matching `X-Story-Committed-ETag` and a
-  verified history through the latest document. Never expose old bodies.
+- A reload can leave a durable online queue. Hold its Web Lock until
+  accepted writes and deletions finish, including on account changes.
+  Recheck edit rights and the current version on reopen. Reject a
+  recovery response older than that read, or different at the same
+  revision. A pending queue never grants offline access.
+- Only clients sending `X-Story-Title-Merge: 1` with `X-Story-Base`
+  on edit requests can verify a renamed story. Require a matching
+  `X-Story-Title-ETag` when the name changes. Keep older clients from
+  crossing a rename they would reject after commit.
+- Preserve the minimum confirmed timeline revision through offline
+  queue retirement, repair and refresh. A current grant renews access
+  only after the verified package includes that revision.
+- Send `X-Story-Recover: 1` on explicit merge retries, the recovered
+  queue head and offline replay. Accept an older receipt only with a
+  matching `X-Story-Committed-ETag` and a verified history through the
+  latest document. Never expose old bodies.
   Recheck the first unsent edit from the confirmed commit, since a
   different tab on the same account can have changed a value twice.
   If a one-step commit is proven and the queue conflicts, resume from
@@ -274,6 +287,15 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   changes all three values in one receipt. Replay any earlier history
   needed by merged timing receipts, including changes before the new
   request's base. Keep display rounding out of saved seconds.
+- Carry the original clip bounds to the next affected trim before
+  retiring a queued move. A choice of start leaves independent duration
+  changes pending. Keep the original position used for comparison
+  separate from the position selected for replay. A receipt for an
+  earlier gesture may start before the trim's base, but the verified
+  parent chain must reach that exact base.
+- A discard belongs to the open project, even across route changes.
+  Block retries and retire outstanding conflict reads while deleting
+  the queue. A change in access alone cannot recreate discarded work.
 - On `X-Story-Live: 1`, the open editor follows `/v1/projects/{id}/live`
   through the same proxy. The cursor is the last confirmed story ETag.
   The gateway checks current access and reads in one read-only snapshot
@@ -299,6 +321,23 @@ browser ─ nginx (frontend/) ─/api→ gateway (app.gateway) ─→ model serv
   autosave cannot echo a remote edit. The live visit token survives
   track changes, which must leave an author's draft and job in progress.
   Reopening even the same ID starts a new visit.
+
+## Native Apple Silicon
+
+- [Setup and checks](docs/native-apple-silicon.md) use the same web editor,
+  gateway, catalog and jobs. `scripts/native_projects.py` starts the full
+  account app on loopback HTTPS. `scripts/native_mac.py` adds the WebKit
+  window. `scripts/native_studio.py` can also run an account-free studio
+  with a separate store and a restricted route list.
+- Keep signed-in requests on the existing one-use account relay. Never
+  pass browser cookies, passwords or the window's private key to a model.
+  Share neither execution receipts nor the last user's generation details
+  in provider discovery. Keep the window's trust scoped to this server.
+- `STORY_NATIVE_ROOT` selects only pinned local providers. Keep one isolated
+  process per job, no cloud or stub substitution, and no changes to the
+  CUDA images. On native model API or pin changes, refresh the contract
+  snapshots, check the wheel and checkpoint manifests, and rerun the
+  independent local probes.
 
 ## Invariants: don't break these, and know why they exist
 

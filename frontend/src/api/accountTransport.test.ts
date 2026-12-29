@@ -23,6 +23,28 @@ function reply(status: number, body?: unknown) {
   request.mockResolvedValueOnce(new Response(JSON.stringify(body), { status }));
 }
 
+it('keeps only project presence POSTs alive across navigation without bypassing cancellation', async () => {
+  const { accountRequest, requestSession } = await import('./accounts');
+  reply(200, account);
+  await requestSession('GET');
+  request.mockImplementation(async () => Response.json({ peers: [] }));
+  const options = { projectId: 's', ifMatch: '"1"' };
+  for (const state of ['here', 'preview', 'leave']) {
+    const controller = new AbortController();
+    await accountRequest('projects/s/activity', 'POST', JSON.stringify({ state }),
+      controller.signal, account.id, options);
+    const init = request.mock.calls.at(-1)![1]!;
+    expect(init).toMatchObject({ keepalive: true, credentials: 'same-origin', mode: 'same-origin' });
+    expect(init.signal?.aborted).toBe(false);
+    controller.abort();
+    expect(init.signal?.aborted).toBe(true);
+  }
+  await accountRequest('projects/s/edits', 'POST', '{}', undefined, account.id, options);
+  await accountRequest('projects/s/activity', 'GET', undefined, undefined, account.id, options);
+  await accountRequest('projects/other/activity', 'POST', '{}', undefined, account.id, options);
+  for (const [, init] of request.mock.calls.slice(-3)) expect(init?.keepalive).toBeFalsy();
+});
+
 it('sends the project request UUID on submission only and scopes subsequent job calls', async () => {
   const { accountRequest, requestSession } = await import('./accounts');
   reply(200, account);
@@ -120,4 +142,18 @@ it('never reads or persists private media in the legacy cache, even after remova
   await expect(loadClipAudio({ blobId })).rejects.toThrow(/audio/i);
   expect(get).not.toHaveBeenCalled();
   expect(set).not.toHaveBeenCalled();
+});
+
+it('opts in to verified renames only when the editor can reconcile the result', async () => {
+  const { accountRequest } = await import('./accounts');
+  request.mockImplementation(async () => new Response('{}'));
+  const merge = { projectId: 's', editBase: '"r1"' };
+  const edit = 'projects/s/edits';
+  await accountRequest(edit, 'POST', '{}', undefined, account.id, merge);
+  await accountRequest(edit, 'POST', '{}', undefined, account.id, { ...merge, recoverEdit: true });
+  await accountRequest(edit, 'POST', '{}', undefined, account.id, { projectId: 's', ifMatch: '"r1"' });
+  await accountRequest('projects/s/takes/t/place', 'POST', '{}', undefined, account.id, merge);
+  const sent = request.mock.calls.map(([, options]) => new Headers(options?.headers));
+  expect(sent.map(h => h.get('X-Story-Title-Merge'))).toEqual(['1', '1', null, null]);
+  expect(sent.map(h => h.get('X-Story-Base'))).toEqual(['"r1"', '"r1"', null, '"r1"']);
 });

@@ -114,11 +114,10 @@ def administrator(
 
     @contextmanager
     def snapshot() -> Iterator[tuple[sqlite3.Connection, int]]:
-        cutoff = time.time_ns() // 1_000_000
         with connect(path, read_only=True) as db:
             if _lookup(db, row["login"]) != row:
                 raise PermissionError(_DENIED)
-            yield db, cutoff
+            yield db, time.time_ns() // 1_000_000
 
     return snapshot
 

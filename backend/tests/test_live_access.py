@@ -1,7 +1,9 @@
 """Project reads and delayed writes must reflect the authority still held by this session."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import secrets
 import sqlite3
 import time
@@ -9,6 +11,7 @@ from contextlib import closing
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 from test_story_documents import AUDIO_HASH, ID, ORIGIN, SCOPED, URL, _play
 from test_story_documents import studio as studio
 
@@ -30,6 +33,70 @@ def change(s, previous, role):
     result = s.send("owner", "POST", URL + "/members",
                     {"accountId": s.ids["editor"], "previousRole": previous, "role": role})
     assert result.status_code == 200
+
+
+@pytest.mark.parametrize("timeline", [True, False])
+def test_idle_watch_releases_the_connection_for_queued_edits(studio, monkeypatch, timeline):
+    tag = studio.create()["If-Match"]
+    waits = []
+
+    async def idle(request, delay):
+        # WebKit may leave an abandoned HTTP/1 poll connected until its deadline.
+        assert delay > 0
+        waits.append(delay)
+        return False
+
+    monkeypatch.setattr(project_api, "monotonic", lambda: sum(waits))
+    monkeypatch.setattr(project_api, "_disconnected", idle)
+    reply = watch(studio, "editor", since=tag if timeline else None)
+    assert reply.status_code == 204 and not reply.content
+    assert reply.headers[ROLE] == "editor" and "etag" not in reply.headers
+    assert waits == pytest.approx([0.3] * 4)
+
+
+@pytest.mark.parametrize("route,partial", [("activity", False), ("activity", True), ("edits", True)])
+async def test_only_activity_handles_disconnect_before_complete_body(studio, monkeypatch, route, partial):
+    headers = {
+        **studio.cookies["editor"], **SCOPED, **studio.create(), "X-Story-Account": studio.ids["editor"],
+        "Origin": ORIGIN, "Content-Type": "application/json",
+    }
+    scope = {
+        "type": "http", "http_version": "1.1", "scheme": "https", "method": "POST",
+        "path": URL + "/" + route, "root_path": "/api", "query_string": b"",
+        "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+    }
+    sent = []
+    chunks = [b'{"state":"leave",'] if partial else []
+
+    async def receive():
+        await asyncio.sleep(0)
+        if chunks:
+            return {"type": "http.request", "body": chunks.pop(), "more_body": True}
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    def unexpected(*args):
+        pytest.fail("an abandoned request reached the catalog")
+
+    monkeypatch.setattr(project_api, "_command", unexpected)
+    request = asyncio.wait_for(gateway.app(scope, receive, send), 1)
+    if route == "edits":
+        with pytest.raises(ClientDisconnect):
+            await request
+        return
+    await request
+    assert sent[0]["status"] == 400 and dict(sent[0]["headers"])[b"cache-control"] == b"no-store"
+    assert not chunks
+    body = b"".join(m.get("body", b"") for m in sent)
+    assert json.loads(body) == {"detail": "Incomplete activity update"}
+
+
+def test_complete_malformed_activity_still_follows_json_validation(studio):
+    headers = {**SCOPED, **studio.create(), "X-Story-Account": studio.ids["editor"], "Content-Type": "application/json"}
+    reply = studio.send("editor", "POST", URL + "/activity", headers=headers, raw=b'{"state":"leave",')
+    assert reply.status_code == 400 and reply.json() == {"detail": "Expected string fields"}
 
 
 def test_role_changed_between_polls_returns_without_waiting(studio, monkeypatch):

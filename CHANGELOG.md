@@ -9,6 +9,22 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Run Story Theater on Apple Silicon with a private account library, saved
+  projects, drafts, sharing and Listener mixes. Use the Mac window or serve
+  the same app on loopback HTTPS with your own certificate. A separate
+  account-free studio remains available for quick takes.
+- Generate original instrumentals with ACE-Step Turbo, built-in English
+  speech with Chatterbox, and effects with MOSS. Local isolated workers
+  release the GPU after each job. The editor checks native limits and hides
+  unsupported voice cloning. The Mac profile has no cloud fallback.
+- Protect native takes from overload before WAV encoding. Over-range float
+  samples receive one gain adjustment, and invalid samples fail the job.
+- After a witnessed shutdown, administrators can prepare a separate
+  offline recovery copy. Accounts need fresh passwords and sharing
+  starts disabled. The original restore remains isolated.
+- Check every participant against the verified backup and the final
+  catalog before recording a stop. The record command now requires
+  `--archive`, `--target` and the recovery identity.
 - Administrators can reapply later deletions, revoked access and withdrawn
   mixes to a separate recovery copy. Old clients stay blocked and the
   report shows how much work could be missing.
@@ -166,11 +182,20 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   existing audio and voice files untouched.
 
 ### Fixed
+- Overlapping clips now share one gain adjustment if their combined samples
+  exceed the playback or WAV range. Quieter mixes keep their levels. Existing
+  approvals, source recordings and saved clip settings stay unchanged.
+- Backend CI now checks for an MP3 encoder before testing so the five
+  synthetic MP3 cases run on the hosted runner.
 - Generation now rejects incomplete WAVs, silent or undecodable MP3s and
   MP3s with missing declared frames before saving a take or marking it ready.
 - Refreshing Projects cancels older download checks in the same tab.
   An earlier Editor grant can no longer put a withdrawn story back in
   the offline list.
+- Manual backup receipts show the snapshot time. Creation briefly
+  reserves the SQLite writer to keep the timestamp consistent with
+  the captured catalog. A clock reversal during
+  publication preserves the previous successful receipt.
 - Projects can restore missing recordings while keeping unsynced edits
   and private drafts. New edits retain a copy of the original project
   details so they can sync even if the browser loses the download.
@@ -182,13 +207,38 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
   a drag or a stalled save. The server checks access again before
   returning verified project recordings and delayed private job results.
   Downloaded also checks the current role and offline grant on refresh.
+- Release idle live connections sooner so a WebKit reload can finish
+  saving and reopening the story. Allow final activity updates to finish
+  during navigation, and reject incomplete updates without a server error.
 - Retry save can catch up after other Editors change the story while
   a reply is missing. A repeated live snapshot leaves playback alone.
 - A second queued edit now checks changes made in another tab on the
   same account, even when that tab restored the earlier value.
+- Reopen the same project and browser profile to recover pending
+  timeline edits. Verified renames keep the new title. A device save
+  warning appears if the latest change could not be stored locally.
+- Pause retries while discarding pending changes. A failed discard
+  leaves the changes available to retry.
+- Resolve competing gains, fades, moves and trims online or when
+  syncing offline work.
+  Preserve independent edits and matching choices across retries,
+  including a lost reply after a move or trim.
+- Combine compatible trims after queued moves, even when a save
+  finishes between gestures. Duration choices show which move
+  is still waiting to save.
+- Remember the chosen position when a later offline trim needs
+  review, so the remaining edits can sync after a restart.
+- Renew authorized downloads after syncing and keep interrupted
+  downloads incomplete until they include the last confirmed revision.
 - Private generation shows how many of your earlier requests are still
   queued and updates when they start or are cancelled. A worker keeps
   its generation slot until its provider thread exits.
+- After a private take finishes, the editor checks for a newer draft
+  from another device before the next take. Overlapping manual and
+  automatic checks keep the newest revision of the selected draft
+  and preserve local typing and duration edits still in progress.
+- Keep the editor open if you change the duration while another
+  project is opening.
 - After a model service restarts, project jobs that lost their worker
   now report an interruption. Completed private recordings remain
   available. A restart never resubmits the request. Requires catalog 15.

@@ -15,7 +15,7 @@ function draft(value: DraftValue) {
     status: 'saved', value, selectedId: 'one',
     pendingKinds: [] as { kind: DraftKind; failed: boolean }[],
     variants: [{ ...value, id: 'one', revision: 3 }],
-    update: vi.fn(), select: vi.fn(), refresh: vi.fn(), retry: vi.fn(),
+    update: vi.fn(), editingDuration: vi.fn(), select: vi.fn(), refresh: vi.fn(), retry: vi.fn(),
   };
 }
 

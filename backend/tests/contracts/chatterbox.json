@@ -11,17 +11,70 @@
             "source": "self.conds = conds",
             "via": "self.conds in __init__"
           },
+          "device": {
+            "defined_in": "src/chatterbox/tts.py",
+            "line": 124,
+            "source": "self.device = device",
+            "via": "self.device in __init__"
+          },
+          "s3gen": {
+            "defined_in": "src/chatterbox/tts.py",
+            "line": 121,
+            "source": "self.s3gen = s3gen",
+            "via": "self.s3gen in __init__"
+          },
           "sr": {
             "defined_in": "src/chatterbox/tts.py",
             "line": 119,
             "source": "self.sr = S3GEN_SR  # sample rate of synthesized audio",
             "via": "self.sr in __init__"
+          },
+          "t3": {
+            "defined_in": "src/chatterbox/tts.py",
+            "line": 120,
+            "source": "self.t3 = t3",
+            "via": "self.t3 in __init__"
+          },
+          "ve": {
+            "defined_in": "src/chatterbox/tts.py",
+            "line": 122,
+            "source": "self.ve = ve",
+            "via": "self.ve in __init__"
           }
         },
         "defined_in": "src/chatterbox/tts.py",
         "kind": "class",
         "line": 106,
         "methods": {
+          "from_local": {
+            "binding": "classmethod",
+            "decorators": [
+              "classmethod"
+            ],
+            "defined_in": "src/chatterbox/tts.py",
+            "line": 129,
+            "params": [
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "cls"
+              },
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "ckpt_dir"
+              },
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "device"
+              }
+            ],
+            "returns": "'ChatterboxTTS'"
+          },
           "from_pretrained": {
             "binding": "classmethod",
             "decorators": [

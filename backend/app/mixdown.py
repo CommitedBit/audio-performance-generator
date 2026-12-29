@@ -17,6 +17,7 @@ _RATE = 44_100
 _MAX_BYTES = 512 * 1024 * 1024
 _MAX_SECONDS = 600
 _BLOCK = 1024
+_HEADROOM_PEAK = 32768 * 10 ** (-1 / 20)  # -1 dBFS for overloaded mixes only
 
 
 class RecordingError(ValueError):
@@ -114,12 +115,22 @@ def _place(track: np.ndarray, reader: wave.Wave_read, clip: dict) -> int:
 
 
 def _wave(track: np.ndarray) -> bytes:
+    # Measure the final sum across both channels, including resampling peaks.
+    # One gain preserves dynamics and stereo balance. Separate reductions avoid
+    # a second full-size array for the absolute values of a ten-minute mix.
+    low, high = track.min(), track.max()
+    if not math.isfinite(low) or not math.isfinite(high):
+        raise ValueError("Non-finite mix")
+    gain = _HEADROOM_PEAK / max(-low, high) if low < -32768 or high >= 32768 else 1.0
+
     data = io.BytesIO()
     with wave.open(data, "wb") as wav:
         wav.setparams((2, 2, _RATE, 0, "NONE", ""))
         for i in range(0, len(track), _RATE):
             block = track[i:i + _RATE]
-            wav.writeframesraw(np.clip(np.rint(block), -32768, 32767).astype("<i2").tobytes())
+            # A legal 24/32-bit value just below +1 can still round to 32768.
+            quantized = np.rint(block * gain)
+            wav.writeframesraw(np.clip(quantized, -32768, 32767).astype("<i2").tobytes())
     return data.getvalue()
 
 

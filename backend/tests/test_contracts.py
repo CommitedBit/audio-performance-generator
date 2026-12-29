@@ -1,9 +1,8 @@
 """Provider calls into the model libraries, checked against their pinned sources.
 
-ACE-Step, Stable Audio 3, Chatterbox and diffusers need CUDA torch, so neither
-dev nor CI installs them, and nothing else checks that a provider still calls
-them the way the pinned version defines. A renamed keyword would surface only
-on the GPU box, as a TypeError on the first generation.
+The base dev and CI environments lack the model packages for CUDA and Apple
+Silicon. A renamed keyword could otherwise surface only as a TypeError on the
+first generation on a real worker.
 
 scripts/snapshot_contracts.py records the signatures, config fields and
 attributes the providers use, from the exact pinned sources, into
@@ -27,19 +26,21 @@ read, ImportError for a name) and is also recorded, so a provider that
 swallows the exception -- getattr(obj, name, default) does -- still fails.
 
 The snapshots are only as good as their pins, so the last tests check that the
-refs they were taken at are the refs compose and pyproject.toml install, and
-that each is pinned exactly, not by a floor -- except diffusers, whose
-snapshot is of the floor the repo declares.
+refs agree with compose, pyproject.toml and the native profiles.
+Only diffusers is snapshotted at the declared floor.
 """
 from __future__ import annotations
 
 import collections.abc
 import importlib.machinery
 import inspect
+import io
 import json
 import re
+import runpy
 import sys
 import types
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -540,6 +541,71 @@ def test_acestep_audio_entry_checks_every_key_read(monkeypatch, read):
     assert len(contracts.violations) == 1
 
 
+# -- ACE-Step 1.5 via ACE-Music (staged MLX) -------------------------------------------
+
+
+def test_acestep_mlx_native_calls_match_pinned_contract(contracts, monkeypatch, tmp_path):
+    lib = contracts.library("acestep_mlx")
+    module = "acemusic.backend.step15.mlx"
+    loads, calls = [], []
+
+    class Audio:
+        def __init__(self, **kwargs):
+            loads.append(kwargs)
+            self.staged = kwargs["staged"]
+            self.params = {"num_inference_steps": 8, "guidance_scale": 1.0, "shift": 3.0}
+            self.text = types.SimpleNamespace(forward=lambda tokens: None)
+            self.vae = types.SimpleNamespace(decode=lambda x: None)
+            self.w = {"weight": object()}
+
+        def velocity(self, x, src, condition, t):
+            pass
+
+        def offline(self, **kwargs):
+            calls.append(kwargs)
+            self.text.forward([1])
+            self.text = None
+            for step in range(self.params["num_inference_steps"]):
+                self.velocity(None, None, None, step)
+            self.w.clear()
+            self.vae.decode(None)
+            return _tone(2, 960000).T
+
+    FakeAudio = lib.cls(module, "Audio", Audio)
+    # The provider temporarily wraps this method to observe actual steps.
+    assert callable(FakeAudio.velocity)
+    FakeAudio._fake_attributes |= {"velocity"}
+    lib.install({module: {"Audio": FakeAudio}})
+
+    from app.providers import acestep_mlx
+    from app.providers.native_process import worker_env
+
+    root = tmp_path / "backend/models/acestep-native/checkpoints"
+    (root / "acestep-v15-turbo").mkdir(parents=True)
+    reload_settings(monkeypatch, **worker_env("acestep", tmp_path, tmp_path / "work"))
+    monkeypatch.setattr(acestep_mlx, "verify_files", lambda directory, manifest: {})
+    monkeypatch.setattr(acestep_mlx, "find_spec", lambda name: True)
+    mx = types.ModuleType("mlx.core")
+    mx.gpu = "gpu"
+    mx.default_device = lambda: types.SimpleNamespace(type="gpu")
+    mx.metal = types.SimpleNamespace(is_available=lambda: True)
+    mx.clear_cache = lambda: None
+    mx.set_cache_limit = lambda size: None
+    mx.get_active_memory = mx.get_peak_memory = lambda: 100
+    mlx = types.ModuleType("mlx")
+    mlx.core = mx
+    monkeypatch.setitem(sys.modules, "mlx", mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+    result = acestep_mlx.AceMlxProvider().generate(GenerateRequest("ambient", Capability.MUSIC, seconds=10, seed=7))
+
+    assert loads == [{"root": root, "dit": "turbo", "staged": True}]
+    expected = {"think": False, "lyrics": "[Instrumental]",
+                "metadata": {"caption": "ambient", "duration": 20, "language": "unknown"}}
+    assert calls == [{"data": expected, "seed": 7, "cancelled": None}]
+    assert result.sample_rate == 48000
+    assert wav_duration(result.audio) == pytest.approx(10.0)
+
+
 # -- Stable Audio 3 ----------------------------------------------------------------
 
 
@@ -676,9 +742,18 @@ def test_stable_audio_diffusers_loader(sa3_diffusers):
 @pytest.fixture
 def chatterbox(contracts, fake_torch, monkeypatch):
     lib = contracts.library("chatterbox")
-    calls: dict[str, list] = {"from_pretrained": [], "generate": [], "manual_seed": []}
+    calls: dict[str, list] = {"from_pretrained": [], "from_local": [], "generate": [], "manual_seed": []}
 
     class ChatterboxTTS:
+        @classmethod
+        def from_local(cls, ckpt_dir, device):
+            calls["from_local"].append((ckpt_dir, device))
+            tensor = types.SimpleNamespace(device=types.SimpleNamespace(type="mps"))
+            t3 = types.SimpleNamespace(parameters=lambda: [tensor], inference=lambda: tensor)
+            s3gen = types.SimpleNamespace(parameters=lambda: [tensor], inference=lambda: (tensor, None))
+            ve = types.SimpleNamespace(parameters=lambda: [tensor])
+            return lib.make(cls, sr=24000, conds=object(), t3=t3, s3gen=s3gen, ve=ve, device=device)
+
         @classmethod
         def from_pretrained(cls, device):
             calls["from_pretrained"].append(device)
@@ -686,11 +761,28 @@ def chatterbox(contracts, fake_torch, monkeypatch):
 
         def generate(self, **kwargs):
             calls["generate"].append(kwargs)
+            if calls["from_local"]:
+                self.t3.inference()
+                self.s3gen.inference()
             return _tone(1, 24000)                                     # (1, n), as Chatterbox returns
 
     monkeypatch.setattr(fake_torch, "manual_seed", lambda seed: calls["manual_seed"].append(seed))
     lib.install({"chatterbox.tts": {"ChatterboxTTS": lib.cls("chatterbox.tts", "ChatterboxTTS", ChatterboxTTS)}})
     return calls
+
+
+def test_chatterbox_native_calls_match_pinned_contract(chatterbox, monkeypatch, tmp_path):
+    from app.providers import chatterbox_native
+
+    reload_settings(monkeypatch, CHATTERBOX_REQUIRE_MPS="1", DEVICE="mps")
+    monkeypatch.setattr(chatterbox_native, "preflight", lambda: tmp_path)
+    monkeypatch.setattr(chatterbox_native, "verify_files", lambda root, manifest: {})
+    result = ChatterboxProvider().generate(GenerateRequest("Good morning.", Capability.VOICE))
+
+    assert chatterbox["from_local"] == [(tmp_path, "mps")]
+    assert chatterbox["from_pretrained"] == []
+    assert chatterbox["generate"] == [{"text": "Good morning."}]
+    assert result.sample_rate == 24000
 
 
 def test_chatterbox_default_voice(chatterbox):
@@ -717,6 +809,60 @@ def test_chatterbox_cloned_voice(chatterbox):
     assert chatterbox["manual_seed"] == []
 
 
+# -- MOSS SoundEffect (native MLX only) -----------------------------------------------
+
+
+def test_moss_native_calls_match_pinned_contract(contracts, monkeypatch, tmp_path):
+    from app.providers import moss_sfx
+
+    lib = contracts.library("moss_sfx_mlx")
+    module = "moss_sfx_mlx.pipeline_mlx"
+    Engine = lib.cls(module, "WanAudioPipeline")
+    Prompter = lib.cls("moss_sfx_mlx.prompter", "WanPrompter")
+    loads, calls = [], []
+
+    class DAC:
+        def decode(self, z):
+            return z
+
+    Decoder = lib.cls("moss_sfx_mlx.model.dac_vae", "DAC", DAC)
+
+    class MossSoundEffectPipeline:
+        @classmethod
+        def from_pretrained(cls, **kwargs):
+            loads.append(kwargs)
+            # The provider wraps the decoder method in place to observe MLX use.
+            vae = types.SimpleNamespace(decode=Decoder().decode)
+            prompter = lib.make(Prompter, text_encoder=lambda: None)
+            engine = lib.make(Engine, prompter=prompter, dit=lambda: None, vae=vae)
+            return lib.make(cls, sample_rate=48000, engine=engine)
+
+        def __call__(self, **kwargs):
+            calls.append(kwargs)
+            self.engine.prompter.text_encoder()
+            self.engine.dit()
+            return self.engine.vae.decode(_tone(1, int(kwargs["seconds"] * self.sample_rate))[None])
+
+    pipeline = lib.cls(module, "MossSoundEffectPipeline", MossSoundEffectPipeline)
+    lib.install({module: {"MossSoundEffectPipeline": pipeline}})
+    reload_settings(monkeypatch, MOSS_LOCAL_DIR=str(tmp_path), DEVICE="mps", MOSS_REQUIRE_MLX="1")
+    monkeypatch.setattr(moss_sfx, "verify_files", lambda root, manifest: {})
+    monkeypatch.setattr(moss_sfx, "_preflight", lambda: None)
+    monkeypatch.setattr(moss_sfx, "_require_gpu", lambda: None)
+    # The contract double passes a tone through DAC to exercise its pinned
+    # signature. The real latent-to-PCM tiling is covered by test_moss_sfx.
+    monkeypatch.setattr(moss_sfx, "_decode_tiled", lambda decode, z: decode(z))
+    provider = moss_sfx.MossSfxProvider()
+    monkeypatch.setattr(provider, "unavailable_reason", lambda: "")
+    result = provider.generate(GenerateRequest("footsteps", Capability.SFX, seconds=2.5, seed=1))
+
+    assert loads == [{"model_dir": tmp_path}]
+    assert calls == [{"prompt": "footsteps", "seconds": 2.5, "num_inference_steps": 100, "cfg_scale": 4.0,
+                      "seed": 1, "max_inference_seconds": 30}]
+    assert result.sample_rate == 48000
+    assert wav_duration(result.audio) == pytest.approx(2.5)
+
+
 # -- the snapshots and the pins they were taken at ------------------------------------
 
 
@@ -726,7 +872,7 @@ def _snapshots() -> dict[str, dict]:
 
 def test_snapshots_record_where_they_came_from():
     snaps = _snapshots()
-    assert set(snaps) == {"acestep", "stable_audio_3", "chatterbox", "diffusers"}
+    assert set(snaps) == {"acestep", "acestep_mlx", "stable_audio_3", "chatterbox", "diffusers", "moss_sfx_mlx"}
     for name, snap in snaps.items():
         source = snap["source"]
         assert re.fullmatch(r"[0-9a-f]{64}", source["sha256"]), name
@@ -842,6 +988,58 @@ def test_pins_agree_with_the_snapshots(site):
             f"{site} pins {name} as {sorted(set(found))}, but tests/contracts/{name}.json was taken at "
             f"{wanted[name]!r}, and every place must pin it so (`>=` only for FLOOR_PINNED): change the pin "
             "everywhere, then re-run scripts/snapshot_contracts.py")
+
+
+def test_acestep_mlx_fetches_only_the_pinned_python_file(monkeypatch):
+    # The release archive also contains media. Allow only the raw module
+    # defining Audio, including when the Python source is unavailable.
+    revision = "d97b8501184b23875ed4c2020cc124cb450aef24"
+    module = "acemusic/backend/step15/mlx.py"
+    url = f"https://raw.githubusercontent.com/ACE-Music/ACE-Music-V1-Flash/{revision}/{module}"
+    script = runpy.run_path(str(REPO / "scripts/snapshot_contracts.py"))
+    (lib,) = [item for item in script["LIBRARIES"] if item.name == "acestep_mlx"]
+    requests = []
+
+    def get(request, timeout):
+        requests.append(request.full_url)
+        if len(requests) > 1:
+            raise OSError("source unavailable")
+        return io.BytesIO(b"class Audio:\n    def __init__(self): pass\n    def offline(self): pass\n")
+
+    monkeypatch.setattr(urllib.request, "urlopen", get)
+    sample = script["snapshot"](lib)
+    with pytest.raises(OSError, match="source unavailable"):
+        script["snapshot"](lib)
+    assert requests == [url, url]
+    assert sample["modules"]["acemusic.backend.step15.mlx"]["Audio"]["defined_in"] == module
+    assert _snapshots()["acestep_mlx"]["source"] == {
+        "distribution": "acemusic", "ref": revision, "url": url,
+        "sha256": "684dcdb9a244df967aaf6ffdf46b5b41b358c8f29187bd3b7740ae33f19e5242",
+    }
+
+
+def test_acestep_mlx_snapshot_matches_native_profile():
+    source = _snapshots()["acestep_mlx"]["source"]
+    profile = (REPO / "profiles/native-ace-mlx.env").read_text()
+    assert f"# acemusic source {source['ref']}" in profile.splitlines()
+    requirements = json.loads((REPO / "profiles/native-ace-mlx-requirements.json").read_text())
+    assert requirements["repository"] == "ACE-Music/ACE-Music-V1-Flash"
+    assert requirements["revision"] == source["ref"]
+    assert requirements["distribution"] == source["distribution"]
+    assert requirements["source_files_sha256"]["acemusic/backend/step15/mlx.py"] == source["sha256"]
+
+
+def test_moss_snapshot_matches_native_source_profile():
+    # GitHub's archive endpoint redirects to codeload. Compare the bytes too.
+    source = _snapshots()["moss_sfx_mlx"]["source"]
+    profile = json.loads((REPO / "profiles/native-moss-source.json").read_text())
+    repository = profile["repository"]
+    revision = profile["revision"]
+    assert repository == "xocialize/moss-soundeffect-mlx"
+    assert revision == source["ref"] == "4e8e3e36d4d9c991d16a3e65a4b7099d406b9ed8"
+    assert source["url"] == f"https://github.com/{repository}/archive/{revision}.tar.gz"
+    assert profile["archive_url"] == f"https://codeload.github.com/{repository}/tar.gz/{revision}"
+    assert profile["archive_sha256"] == source["sha256"]
 
 
 def test_diffusers_floor_matches_the_provider_check():

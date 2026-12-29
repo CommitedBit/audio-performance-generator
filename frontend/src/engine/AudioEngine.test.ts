@@ -75,6 +75,7 @@ class FakeSource extends FakeNode {
 class FakeContext {
   static made: FakeContext[] = [];
   currentTime = 0;
+  sampleRate = 48000;
   destination = new FakeNode();
   sources: FakeSource[] = [];
   resume = vi.fn(async () => {});
@@ -318,6 +319,94 @@ describe('play', () => {
     b.finish();
     await done;
     expect(settled).toBe(true);
+  });
+});
+
+// -- timeline headroom ----------------------------------------------------------
+
+describe('timeline headroom', () => {
+  function recordings(...tracks: number[][][]) {
+    const decoded = tracks.map(track => ({
+      sampleRate: 48000,
+      numberOfChannels: track.length,
+      duration: track[0].length / 48000,
+      length: track[0].length,
+      getChannelData: vi.fn((i: number) => Float32Array.from(track[i])),
+    }));
+    vi.spyOn(FakeContext.prototype, 'decodeAudioData').mockImplementation(async data =>
+      decoded[Number(new TextDecoder().decode(data))]);
+    return new AudioEngine(async clip => new Blob([clip.blobId]));
+  }
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it('keeps the original voices and fades but lowers the entire stereo performance on overload', async () => {
+    const engine = recordings([[0, 0, 0, 0], [0, -0.75, 0, 0]], [[0, -0.5, 0, 0]]);
+    const clips = [
+      clip({ blobId: '0', gain: 2, fadeIn: 1 / 48000 }),
+      clip({ blobId: '1', id: 'mono' }),
+      clip({ blobId: '1', id: 'later', start: 5, gain: 0.5 }),
+    ];
+    const original = structuredClone(clips);
+    const done = engine.play(clips);
+    await settle();
+    const voices = ctx().sources.map(source => source.outputs[0] as FakeGain);
+    const master = voices[0].outputs[0] as FakeGain;
+    expect(master).toBeInstanceOf(FakeGain);
+    expect(master.outputs).toEqual([ctx().destination]);
+    expect(master.gain.value).toBeCloseTo(10 ** (-1 / 20) / 2, 7);
+    expect(voices.every(gain => gain.outputs[0] === master)).toBe(true);
+    expect(voices.map(gain => gain.gain.events.at(-1)?.[1])).toEqual([2, 1, 0.5]);
+    expect(clips).toEqual(original);
+    engine.stop();
+    await done;
+    expect(master.outputs).toHaveLength(0);
+
+    // Replaying a subset reuses the decode but must forget the old attenuation.
+    const replay = engine.play([clips[1]]);
+    await settle();
+    expect((ctx().sources.at(-1)!.outputs[0] as FakeGain).outputs).toEqual([ctx().destination]);
+    finishAll();
+    await replay;
+  });
+
+  it.each([
+    { layout: 'quad', samples: [0, 0.75, 0, 0.5], peak: 1.25, mode: 'speakers' },
+    { layout: '5.1 center', samples: [0, 0, 0.9375, 0.75, 0, 0], peak: Math.SQRT2 * 0.9375, mode: 'speakers' },
+    { layout: '5.1 left surround', samples: [0.5, 0, 0.25, 0, 0.75, 0], peak: 1 + Math.SQRT2, mode: 'speakers' },
+    { layout: 'three discrete channels', samples: [0.625, 0, 1], peak: 1.25, mode: 'discrete' },
+  ])('measures the same stereo downmix as the graph for $layout', async ({ samples, peak, mode }) => {
+    const engine = recordings(samples.map(x => [x]));
+    const done = engine.play([clip({ blobId: '0' }), clip({ blobId: '0', id: 'second' })]);
+    await settle();
+    const voice = ctx().sources[0].outputs[0] as FakeGain;
+    const master = voice.outputs[0] as FakeGain;
+    expect(master).toBeInstanceOf(FakeGain);
+    expect(master.gain.value).toBeCloseTo(10 ** (-1 / 20) / peak, 7);
+    expect(voice).toMatchObject({ channelCount: 2, channelCountMode: 'explicit', channelInterpretation: mode });
+    finishAll();
+    await done;
+  });
+
+  it('starts on the measured frame grid even when 100 ms is half a frame off', async () => {
+    const engine = new AudioEngine(tenSeconds);
+    const done = engine.play([clip()]);
+    ctx().sampleRate = 11025;
+    await settle();
+    expect(ctx().sources[0].started!.when * ctx().sampleRate).toBeCloseTo(1103, 8);
+    finishAll();
+    await done;
+  });
+
+  it('leaves a safe sum alone even when the individual peaks would add to more than unity', async () => {
+    const engine = recordings([[0.875, 0.25, -0.75]], [[-0.875, 0.25, 0.75]]);
+    const done = engine.play([clip({ blobId: '0' }), clip({ id: 'second', blobId: '1' })]);
+    await settle();
+    for (const source of ctx().sources) {
+      expect((source.outputs[0] as FakeGain).outputs).toEqual([ctx().destination]);
+    }
+    finishAll();
+    await done;
   });
 });
 

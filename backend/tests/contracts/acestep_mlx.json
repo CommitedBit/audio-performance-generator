@@ -1,0 +1,170 @@
+{
+  "generated_by": "scripts/snapshot_contracts.py",
+  "library": "acestep_mlx",
+  "modules": {
+    "acemusic.backend.step15.mlx": {
+      "Audio": {
+        "attributes": {
+          "params": {
+            "defined_in": "acemusic/backend/step15/mlx.py",
+            "line": 99,
+            "source": "self.params = recipe(path, dit)",
+            "via": "self.params in __init__"
+          },
+          "staged": {
+            "defined_in": "acemusic/backend/step15/mlx.py",
+            "line": 94,
+            "source": "self.staged = staged",
+            "via": "self.staged in __init__"
+          },
+          "text": {
+            "defined_in": "acemusic/backend/step15/mlx.py",
+            "line": 108,
+            "source": "self.text = Qwen(text)",
+            "via": "self.text in __init__"
+          },
+          "vae": {
+            "defined_in": "acemusic/backend/step15/mlx.py",
+            "line": 109,
+            "source": "self.vae = Oobleck(vae_path(root, vae))",
+            "via": "self.vae in __init__"
+          },
+          "w": {
+            "defined_in": "acemusic/backend/step15/mlx.py",
+            "line": 139,
+            "source": "self.w = {k: w for k, w in self.w.items() if not k.startswith(\"encoder.\")}",
+            "via": "self.w in condition"
+          }
+        },
+        "defined_in": "acemusic/backend/step15/mlx.py",
+        "kind": "class",
+        "line": 92,
+        "methods": {
+          "__init__": {
+            "binding": "method",
+            "decorators": [],
+            "defined_in": "acemusic/backend/step15/mlx.py",
+            "line": 93,
+            "params": [
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "self"
+              },
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "root"
+              },
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "dit"
+              },
+              {
+                "annotation": null,
+                "default": "False",
+                "kind": "KEYWORD_ONLY",
+                "name": "staged"
+              },
+              {
+                "annotation": null,
+                "default": "\"official\"",
+                "kind": "KEYWORD_ONLY",
+                "name": "vae"
+              }
+            ],
+            "returns": null
+          },
+          "offline": {
+            "binding": "method",
+            "decorators": [],
+            "defined_in": "acemusic/backend/step15/mlx.py",
+            "line": 201,
+            "params": [
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "self"
+              },
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "data"
+              },
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "seed"
+              },
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "cancelled"
+              },
+              {
+                "annotation": null,
+                "default": "None",
+                "kind": "KEYWORD_ONLY",
+                "name": "progress"
+              }
+            ],
+            "returns": null
+          },
+          "velocity": {
+            "binding": "method",
+            "decorators": [],
+            "defined_in": "acemusic/backend/step15/mlx.py",
+            "line": 176,
+            "params": [
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "self"
+              },
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "x"
+              },
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "src"
+              },
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "condition"
+              },
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "t"
+              }
+            ],
+            "returns": null
+          }
+        }
+      }
+    }
+  },
+  "source": {
+    "distribution": "acemusic",
+    "ref": "d97b8501184b23875ed4c2020cc124cb450aef24",
+    "sha256": "684dcdb9a244df967aaf6ffdf46b5b41b358c8f29187bd3b7740ae33f19e5242",
+    "url": "https://raw.githubusercontent.com/ACE-Music/ACE-Music-V1-Flash/d97b8501184b23875ed4c2020cc124cb450aef24/acemusic/backend/step15/mlx.py"
+  }
+}
