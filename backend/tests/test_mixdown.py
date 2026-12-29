@@ -71,13 +71,51 @@ def test_shorten_long_fades_in_proportion_and_keep_the_peak():
     assert normal[[441, 882, 2205, 3528, 3969], 1].tolist() == [6000, 12000, 12000, 12000, 6000]
 
 
-def test_quantize_and_saturate_only_after_summing():
-    a = attach([32000, -32000, 1, 3, -1, -3, 30000, -30000])
-    b = attach([32000, -32000, 1, 3, -1, -3, 30000, -30000])
-    c = attach([-32000, 32000, 0, 0, 0, 0, 0, 0])
+def test_quantize_only_after_summing_and_leave_safe_cancellation_alone():
+    a = attach([32000, -32000, 1, 3, -1, -3])
+    b = attach([32000, -32000, 1, 3, -1, -3])
+    c = attach([-32000, 32000, 0, 0, 0, 0])
     out = result(a, b, c, clips=[place(a, gain=0.5), place(b), place(c)])
-    assert out[:, 0].tolist() == [16000, -16000, 2, 4, -2, -4, 32767, -32768]
+    assert out[:, 0].tolist() == [16000, -16000, 2, 4, -2, -4]
     assert not result(a, clips=[place(a, gain=0)]).any()
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_late_overlap_turns_down_the_entire_stereo_mix_once(sign):
+    # The loudest sample is in the second output block, on the right.
+    bed = attach(np.tile([10000, -20000 * sign], (44103, 1)))
+    hit = attach([[0, -20000 * sign], [0, -16000 * sign], [-10000, 0]])
+    clips = [place(bed), place(hit, start=1)]
+    out = result(bed, hit, clips=clips)
+    # -1 dBFS at the 40000 peak. The quieter overloaded peak must
+    # remain distinct, and the opposite speaker must keep its balance.
+    assert out.shape == (44103, 2)
+    assert out[[0, 44099, 44100, 44101, 44102]].tolist() == [
+        [7301, -14602 * sign], [7301, -14602 * sign], [7301, -29205 * sign],
+        [7301, -26284 * sign], [0, -14602 * sign],
+    ]
+    assert clips == [place(bed), place(hit, start=1)]
+
+
+@pytest.mark.parametrize("gain", [2, 1e100])
+def test_single_loud_clip_is_scaled_before_pcm_conversion(gain):
+    item = attach([16384, -16384, 8192, 0])
+    out = result(item, clips=[place(item, gain=gain)])
+    assert out[:, 0].tolist() == [29205, -29205, 14602, 0]
+
+
+def test_resampling_can_overload_a_single_unamplified_clip():
+    # A band-limited step overshoots even though no input sample is too loud.
+    item = attach(np.repeat([0, 30000, 0], 800), rate=24000)
+    out = result(item)
+    assert out.max() == 29205
+    assert 0 < out[2205, 0] < 29205
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_nonfinite_samples_cannot_silence_or_bypass_peak_check(value):
+    with pytest.raises(ValueError):
+        mixdown._wave(np.array([[40000.0, value]]))
 
 
 @pytest.mark.parametrize(("width", "values", "expected"), [
