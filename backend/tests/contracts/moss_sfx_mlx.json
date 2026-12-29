@@ -1,0 +1,236 @@
+{
+  "generated_by": "scripts/snapshot_contracts.py",
+  "library": "moss_sfx_mlx",
+  "modules": {
+    "moss_sfx_mlx.model.dac_vae": {
+      "DAC": {
+        "attributes": {},
+        "defined_in": "moss_sfx_mlx/model/dac_vae.py",
+        "kind": "class",
+        "line": 211,
+        "methods": {
+          "decode": {
+            "binding": "method",
+            "decorators": [],
+            "defined_in": "moss_sfx_mlx/model/dac_vae.py",
+            "line": 289,
+            "params": [
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "self"
+              },
+              {
+                "annotation": "mx.array",
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "z"
+              }
+            ],
+            "returns": null
+          }
+        }
+      }
+    },
+    "moss_sfx_mlx.pipeline_mlx": {
+      "MossSoundEffectPipeline": {
+        "attributes": {
+          "engine": {
+            "defined_in": "moss_sfx_mlx/pipeline_mlx.py",
+            "line": 115,
+            "source": "self.engine = engine",
+            "via": "self.engine in __init__"
+          },
+          "sample_rate": {
+            "defined_in": "moss_sfx_mlx/pipeline_mlx.py",
+            "line": 116,
+            "source": "self.sample_rate = int(sample_rate)",
+            "via": "self.sample_rate in __init__"
+          }
+        },
+        "defined_in": "moss_sfx_mlx/pipeline_mlx.py",
+        "kind": "class",
+        "line": 110,
+        "methods": {
+          "__call__": {
+            "binding": "method",
+            "decorators": [],
+            "defined_in": "moss_sfx_mlx/pipeline_mlx.py",
+            "line": 196,
+            "params": [
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "self"
+              },
+              {
+                "annotation": "Union[str, List[str]]",
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "prompt"
+              },
+              {
+                "annotation": "float",
+                "default": "10.0",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "seconds"
+              },
+              {
+                "annotation": "int",
+                "default": "100",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "num_inference_steps"
+              },
+              {
+                "annotation": "float",
+                "default": "4.0",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "cfg_scale"
+              },
+              {
+                "annotation": "float",
+                "default": "5.0",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "sigma_shift"
+              },
+              {
+                "annotation": "int",
+                "default": "0",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "seed"
+              },
+              {
+                "annotation": "str",
+                "default": "\"\"",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "negative_prompt"
+              },
+              {
+                "annotation": "bool",
+                "default": "True",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "append_duration_suffix"
+              },
+              {
+                "annotation": "int",
+                "default": "1",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "num_channels"
+              },
+              {
+                "annotation": "Optional[int]",
+                "default": "None",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "max_inference_seconds"
+              },
+              {
+                "annotation": "Optional[mx.array]",
+                "default": "None",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "latents"
+              },
+              {
+                "annotation": null,
+                "default": "tqdm",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "progress_bar_cmd"
+              }
+            ],
+            "returns": null
+          },
+          "from_pretrained": {
+            "binding": "classmethod",
+            "decorators": [
+              "classmethod"
+            ],
+            "defined_in": "moss_sfx_mlx/pipeline_mlx.py",
+            "line": 120,
+            "params": [
+              {
+                "annotation": null,
+                "default": null,
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "cls"
+              },
+              {
+                "annotation": null,
+                "default": "None",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "model_dir"
+              },
+              {
+                "annotation": null,
+                "default": "mx.bfloat16",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "dtype"
+              },
+              {
+                "annotation": null,
+                "default": "\"dit.safetensors\"",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "dit_file"
+              },
+              {
+                "annotation": null,
+                "default": "None",
+                "kind": "POSITIONAL_OR_KEYWORD",
+                "name": "quantization"
+              }
+            ],
+            "returns": null
+          }
+        }
+      },
+      "WanAudioPipeline": {
+        "attributes": {
+          "dit": {
+            "defined_in": "moss_sfx_mlx/pipeline_mlx.py",
+            "line": 39,
+            "source": "self.dit = dit",
+            "via": "self.dit in __init__"
+          },
+          "prompter": {
+            "defined_in": "moss_sfx_mlx/pipeline_mlx.py",
+            "line": 42,
+            "source": "self.prompter = prompter",
+            "via": "self.prompter in __init__"
+          },
+          "vae": {
+            "defined_in": "moss_sfx_mlx/pipeline_mlx.py",
+            "line": 40,
+            "source": "self.vae = vae",
+            "via": "self.vae in __init__"
+          }
+        },
+        "defined_in": "moss_sfx_mlx/pipeline_mlx.py",
+        "kind": "class",
+        "line": 35,
+        "methods": {}
+      }
+    },
+    "moss_sfx_mlx.prompter": {
+      "WanPrompter": {
+        "attributes": {
+          "text_encoder": {
+            "defined_in": "moss_sfx_mlx/prompter.py",
+            "line": 90,
+            "source": "self.text_encoder = None",
+            "via": "self.text_encoder in __init__"
+          }
+        },
+        "defined_in": "moss_sfx_mlx/prompter.py",
+        "kind": "class",
+        "line": 86,
+        "methods": {}
+      }
+    }
+  },
+  "source": {
+    "distribution": "moss-sfx-mlx",
+    "ref": "4e8e3e36d4d9c991d16a3e65a4b7099d406b9ed8",
+    "sha256": "1e4eb4b0e2c1fa7c50c3f7f460529acd3924532d6d8ec045f080d3b6659c6ab2",
+    "url": "https://github.com/xocialize/moss-soundeffect-mlx/archive/4e8e3e36d4d9c991d16a3e65a4b7099d406b9ed8.tar.gz"
+  }
+}

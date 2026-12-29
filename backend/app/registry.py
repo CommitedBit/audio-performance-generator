@@ -8,6 +8,7 @@ missing HF_TOKEN look like a bug in the UI.
 from __future__ import annotations
 
 import logging
+import os
 
 from .config import get_settings
 from .providers.base import Capability, Provider
@@ -35,6 +36,19 @@ def preference_rank(provider_id: str) -> tuple[int, int]:
 
 
 def _build() -> list[Provider]:
+    # An explicit native launch must never fall through to CUDA, placeholders
+    # or cloud providers when a Mac runtime or a checkpoint is missing.
+    if "STORY_NATIVE_ROOT" in os.environ:
+        from .providers.native_process import studio_providers
+
+        return studio_providers()
+
+    # A staged decoder is single-use. Only the one-take worker requests it.
+    if os.getenv("ACESTEP_REQUIRE_MLX") == "1":
+        from .providers.acestep_mlx import AceMlxProvider
+
+        return [AceMlxProvider()]
+
     from .providers.stub import StubMusic, StubSfx, StubVoice
 
     providers: list[Provider] = []
@@ -63,6 +77,13 @@ def _build() -> list[Provider]:
     try_add(MusicGenProvider, "musicgen")
     try_add(ElevenLabsVoice, "elevenlabs-voice")
     try_add(ElevenLabsSfx, "elevenlabs-sfx")
+
+    # Native MOSS must never join "auto", even on a host with MLX installed.
+    if (os.getenv("MOSS_REQUIRE_MLX") == "1"
+            and "moss-sfx-mlx" in {name.strip() for name in get_settings().providers.split(",")}):
+        from .providers.moss_sfx import MossSfxProvider
+
+        try_add(MossSfxProvider, MossSfxProvider.id)
 
     # Placeholders only on request, and last so a real provider always wins the
     # default slot. They used to be added whenever no real provider was

@@ -35,6 +35,7 @@ from .config import get_settings
 from .gpu_lock import gpu_slot
 from .jobs import Job, JobQueue, JobStatus
 from .providers.base import Capability, GenerateRequest, ParamSpec
+from .providers.native_process import NativeProcess
 from .registry import get_registry
 from .rng import rng_scope
 from .schemas import GenerateBody, HealthResponse, SpeechBody
@@ -159,6 +160,7 @@ def _gpu_info() -> dict | None:
 def health():
     summaries = [health_status.summary(p) for p in get_registry().all()]
     overall, capabilities = health_status.summarize(summaries)
+    private = media_access.shared_native_service()
     return {
         "status": overall,
         "version": __version__,
@@ -166,8 +168,8 @@ def health():
         "providers_available": sum(p["available"] for p in summaries),
         "providers_total": len(summaries),
         "capabilities": capabilities,
-        "gpu": _gpu_info(),
-        "jobs": queue.stats(),
+        "gpu": None if private else _gpu_info(),
+        "jobs": None if private else queue.stats(),
     }
 
 
@@ -337,6 +339,22 @@ def _validate_params(provider, seconds: float | None, params: dict) -> float | N
     return value
 
 
+def _prepare_request(provider, body: GenerateBody, prompt: str, voice_id: str | None) -> GenerateRequest:
+    req = GenerateRequest(
+        prompt=prompt, capability=provider.capability, voice_id=voice_id,
+        seconds=body.seconds, seed=body.seed, params=dict(body.params),
+    )
+    if isinstance(provider, NativeProcess):
+        # Validate raw controls before normalization drops unsupported fields
+        # and before _reserve consumes the story's idempotency key.
+        try:
+            provider.validate_request(req)
+        except ValueError:
+            raise HTTPException(422, "Invalid native generation parameters") from None
+    req.seconds = _validate_params(provider, body.seconds, req.params)
+    return req
+
+
 def _job_payload(job: Job) -> dict:
     if job._record_failed:
         raise HTTPException(503, "Job receipt unavailable")
@@ -423,16 +441,14 @@ async def generate_speech(body: SpeechBody, wait: bool = Query(True)):
         voice_id = body.resolved_voice()
 
     provider = _resolve(Capability.VOICE, body.provider)
-    params = dict(body.params)
-    seconds = _validate_params(provider, body.seconds, params)
-    req = GenerateRequest(
-        prompt=prompt,
-        capability=Capability.VOICE,
-        voice_id=voice_id,
-        seconds=seconds,
-        seed=body.seed,
-        params=params,
-    )
+    if provider.id == "chatterbox" and getattr(provider, "require_mps", False):
+        # Native speech is built-in only. Reject both aliases and undeclared
+        # controls before _submit can look up or hash a private reference.
+        controls = {control.name for control in provider.params()}
+        if (any(value not in (None, "default") for value in (body.voice, body.voice_id))
+                or body.params.keys() - controls):
+            raise HTTPException(403, "Access denied")
+    req = _prepare_request(provider, body, prompt, voice_id)
     job = await _submit(provider, req, "speech")
     if wait:
         await queue.wait_for(job, timeout=SPEECH_INLINE_WAIT)
@@ -449,16 +465,7 @@ async def _enqueue(capability: Capability, body: GenerateBody, kind: str):
     if _has_clone_token(body) or (body.voice and body.voice != "default" and media_access.current()):
         raise HTTPException(403, "Access denied")
     provider = _resolve(capability, body.provider)
-    params = dict(body.params)
-    seconds = _validate_params(provider, body.seconds, params)
-    req = GenerateRequest(
-        prompt=body.prompt,
-        capability=capability,
-        voice_id=body.voice_id,
-        seconds=seconds,
-        seed=body.seed,
-        params=params,
-    )
+    req = _prepare_request(provider, body, body.prompt, body.voice_id)
     job = await _submit(provider, req, kind)
     return JSONResponse(_job_payload(job), status_code=202)
 

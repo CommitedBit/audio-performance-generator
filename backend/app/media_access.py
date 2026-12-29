@@ -69,6 +69,10 @@ def _enabled() -> bool:
     return "STORY_CATALOG" in os.environ or "STORY_ORIGIN" in os.environ
 
 
+def shared_native_service() -> bool:
+    return "STORY_NATIVE_ROOT" in os.environ and _enabled()
+
+
 def _require_schema(db: sqlite3.Connection) -> None:
     if db.execute("PRAGMA user_version").fetchone()[0] < 6:
         raise catalog.CatalogError("Upgrade recording access first")
@@ -279,10 +283,15 @@ def public_models(payload: dict) -> dict:
     # and remote voice libraries out of it, including on the model service.
     if not _enabled():
         return payload
-    return {**payload, "providers": [
-        {**p, "voices": [v for v in p.get("voices", []) if not v.get("cloned") and not p.get("remote")]}
-        for p in payload["providers"]
-    ]}
+    providers = []
+    for original in payload["providers"]:
+        # Do not mutate the shared registry cache. Execution receipts can
+        # identify the previous request's duration, timing and model activity.
+        p = original.copy()
+        p.pop("execution", None)
+        p["voices"] = [v for v in p.get("voices", []) if not v.get("cloned") and not p.get("remote")]
+        providers.append(p)
+    return {**payload, "providers": providers}
 
 
 def _issue(path: Path, method: str, route: str) -> str:
@@ -452,6 +461,10 @@ async def middleware(request: Request, call_next, *, upstream: bool) -> Response
     internal = upstream and route.startswith(_PREFIX + "/")
     if internal:
         route = route.removeprefix(_PREFIX)
+    # Native speech has no cloning path. Reject before multipart parsing
+    # can spool a private sample to disk, even on a standalone service.
+    if "STORY_NATIVE_ROOT" in os.environ and route == "/v1/voices" and request.method == "POST":
+        return error(403, "Access denied")
     if "x-story-download" in request.headers and (
         internal or not _enabled() or request.method != "GET" or not route.startswith("/v1/audio/")
     ):
