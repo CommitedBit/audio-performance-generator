@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
 """Snapshot the third-party APIs the model providers call, from the pinned sources.
 
-The providers in backend/app/providers/{acestep,stable_audio,chatterbox}.py call
-libraries that need CUDA torch, so neither dev nor CI can import them. Their
-calls were once checked against the pinned sources by throwaway scripts that
-are gone, and Chatterbox's never were. This records what the pinned sources
+The CUDA and Apple Silicon providers call libraries unavailable in the base
+dev and CI environments. This records what the pinned sources
 actually define -- every function, method, constructor and config field the
 providers touch, with each parameter's name, kind and default -- into
 backend/tests/contracts/<library>.json. backend/tests/test_contracts.py builds
 fakes from those files and runs the providers' real load and generate paths
 against them, offline.
 
-Nothing here imports the libraries or torch: each source archive is downloaded
-at its exact pin and parsed with `ast`. Names are resolved the way Python would
-resolve them -- through re-exports, relative imports and base classes (C3
-order) -- so a method inherited from a mixin is found where it is defined.
+Nothing here imports the libraries or torch. Source archives or individual
+modules are downloaded at their exact pins and parsed with `ast`. The resolver
+follows re-exports, relative imports and base classes (C3 order) within the
+downloaded source, so inherited methods can be found in their mixins.
 
 The snapshots record only what the source defines. A symbol a provider uses
 that the source lacks is written as null and a requested attribute that is
@@ -27,11 +25,12 @@ the files are byte-identical; --check regenerates in memory and fails if the
 committed snapshots differ.
 
 When a pin changes, change it everywhere it appears (test_contracts.py checks
-the compose files and pyproject.toml agree), update LIBRARIES below, re-run
-this, and let the contract test say which provider calls broke.
+the compose files, pyproject.toml and native profiles agree), update LIBRARIES
+below, re-run this, and let the contract test say which provider calls broke.
 
 usage: scripts/snapshot_contracts.py            (needs network; stdlib only)
        scripts/snapshot_contracts.py --check
+       scripts/snapshot_contracts.py --library acestep_mlx [--check]
 """
 from __future__ import annotations
 
@@ -93,6 +92,12 @@ class Library:
     uses: dict[str, tuple]    # import path -> names a provider uses from it
     github: str = ""          # "owner/repo" for a commit archive
     pypi: str = ""            # PyPI project for an sdist
+    raw_github: str = ""      # "owner/repo" for a single Python module
+
+    @property
+    def raw_path(self) -> str:
+        (module,) = self.uses
+        return module.replace(".", "/") + ".py"
 
 
 LIBRARIES = [
@@ -110,6 +115,21 @@ LIBRARIES = [
                 Dataclass("GenerationConfig"),
                 Dataclass("GenerationResult"),
                 Function("generate_music", dict_literals=("audio_dict",)),
+            ),
+        },
+    ),
+    # The upstream archive includes unrelated recordings. Fetch only the
+    # module containing the methods used by the local MLX worker.
+    Library(
+        name="acestep_mlx",
+        distribution="acemusic",
+        raw_github="ACE-Music/ACE-Music-V1-Flash",
+        ref="d97b8501184b23875ed4c2020cc124cb450aef24",
+        package="acemusic",
+        uses={
+            "acemusic.backend.step15.mlx": (
+                Class("Audio", methods=("__init__", "offline", "velocity"),
+                      attributes=("staged", "params", "text", "vae", "w")),
             ),
         },
     ),
@@ -137,8 +157,27 @@ LIBRARIES = [
         package="chatterbox",
         uses={
             "chatterbox.tts": (
-                Class("ChatterboxTTS", methods=("from_pretrained", "generate"), attributes=("sr", "conds")),
+                Class("ChatterboxTTS", methods=("from_pretrained", "from_local", "generate"),
+                      attributes=("sr", "conds", "device", "t3", "s3gen", "ve")),
             ),
+        },
+    ),
+    # Optional Apple Silicon worker. Keep this source pin in the native
+    # profile only, separate from the CUDA image dependency sets.
+    Library(
+        name="moss_sfx_mlx",
+        distribution="moss-sfx-mlx",
+        github="xocialize/moss-soundeffect-mlx",
+        ref="4e8e3e36d4d9c991d16a3e65a4b7099d406b9ed8",
+        package="moss_sfx_mlx",
+        uses={
+            "moss_sfx_mlx.pipeline_mlx": (
+                Class("MossSoundEffectPipeline", methods=("from_pretrained", "__call__"),
+                      attributes=("sample_rate", "engine")),
+                Class("WanAudioPipeline", attributes=("prompter", "dit", "vae")),
+            ),
+            "moss_sfx_mlx.prompter": (Class("WanPrompter", attributes=("text_encoder",)),),
+            "moss_sfx_mlx.model.dac_vae": (Class("DAC", methods=("decode",)),),
         },
     ),
     # The Stable Audio 3 provider's fallback loader. Not pinned exactly: the
@@ -173,7 +212,10 @@ def _get(url: str) -> bytes:
 
 
 def fetch(lib: Library) -> tuple[str, bytes]:
-    """(url, archive bytes) for the library at its pin."""
+    """(url, source bytes) for the library at its pin."""
+    if lib.raw_github:
+        url = f"https://raw.githubusercontent.com/{lib.raw_github}/{lib.ref}/{lib.raw_path}"
+        return url, _get(url)
     if lib.github:
         url = f"https://github.com/{lib.github}/archive/{lib.ref}.tar.gz"
         return url, _get(url)
@@ -191,11 +233,20 @@ def fetch(lib: Library) -> tuple[str, bytes]:
 # -- the source tree -----------------------------------------------------------
 
 class Source:
-    """The package's modules, read straight out of the archive."""
+    """Python modules read directly from a pinned source file or archive."""
 
-    def __init__(self, archive: bytes, package: str) -> None:
+    def __init__(self, data: bytes, lib: Library) -> None:
+        self._trees: dict[str, ast.Module] = {}
+        self.paths: dict[str, str] = {}
+        self.text: dict[str, str] = {}
+        if lib.raw_github:
+            (module,) = lib.uses
+            self.paths[module] = lib.raw_path
+            self.text[module] = data.decode("utf-8")
+            return
+        package = lib.package
         files: dict[str, str] = {}
-        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
             for member in tar.getmembers():
                 if member.isfile() and member.name.endswith(".py"):
                     files[member.name] = tar.extractfile(member).read().decode("utf-8")
@@ -208,8 +259,6 @@ class Source:
         # match the file paths in the upstream repo or sdist at that ref.
         self.top = inits[0].split("/", 1)[0] + "/"
         base = inits[0][: -len(f"{package}/__init__.py")]
-        self.paths: dict[str, str] = {}
-        self.text: dict[str, str] = {}
         for path, text in files.items():
             if not path.startswith(base + package + "/"):
                 continue
@@ -219,7 +268,6 @@ class Source:
             module = ".".join(parts)
             self.paths[module] = path[len(self.top):]
             self.text[module] = text
-        self._trees: dict[str, ast.Module] = {}
 
     def tree(self, module: str) -> ast.Module:
         if module not in self._trees:
@@ -581,8 +629,8 @@ def record_dataclass(src: Source, resolver: Resolver, found: Found) -> dict:
 
 
 def snapshot(lib: Library) -> dict:
-    url, archive = fetch(lib)
-    src = Source(archive, lib.package)
+    url, data = fetch(lib)
+    src = Source(data, lib)
     resolver = Resolver(src)
     modules: dict[str, dict] = {}
     for module, uses in lib.uses.items():
@@ -615,7 +663,7 @@ def snapshot(lib: Library) -> dict:
             "distribution": lib.distribution,
             "ref": lib.ref,
             "url": url,
-            "sha256": hashlib.sha256(archive).hexdigest(),
+            "sha256": hashlib.sha256(data).hexdigest(),
         },
         "generated_by": "scripts/snapshot_contracts.py",
         "modules": modules,
@@ -630,10 +678,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--check", action="store_true",
                         help="regenerate in memory and fail if the committed snapshots differ")
+    parser.add_argument("--library", choices=[lib.name for lib in LIBRARIES],
+                        help="fetch and check or refresh only this library")
     args = parser.parse_args()
 
     stale = []
     for lib in LIBRARIES:
+        if args.library and args.library != lib.name:
+            continue
         print(f"{lib.distribution} @ {lib.ref}", file=sys.stderr)
         text = render(snapshot(lib))
         path = OUT_DIR / f"{lib.name}.json"

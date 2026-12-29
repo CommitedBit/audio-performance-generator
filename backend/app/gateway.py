@@ -272,7 +272,9 @@ async def ready():
 async def list_models():
     providers, _, down = await _gather_models()
     return media_access.public_models({
-        "device": "multi-service",
+        # A failed worker can leave discovery empty. The Mac still does
+        # not accept reference uploads, even while it has no providers.
+        "device": "apple-silicon" if "STORY_NATIVE_ROOT" in os.environ else "multi-service",
         "providers": providers,
         "defaults": _defaults(providers),
         "upstreams_down": down,
@@ -356,6 +358,12 @@ async def speech(body: SpeechBody, wait: bool = Query(True)):
     prompt = body.resolved_prompt()
     if not prompt or not prompt.strip():
         raise HTTPException(422, "prompt/input is empty")
+    # The worker only sees the chosen alias. Reject a hidden reference
+    # before collapsing a personal request to the built-in voice.
+    if "STORY_NATIVE_ROOT" in os.environ and any(
+        value not in (None, "default") for value in (body.voice, body.voice_id)
+    ):
+        raise HTTPException(403, "Access denied")
     actor = media_access.current()
     if actor and actor.project_id is not None:
         try:

@@ -18,12 +18,25 @@ cloud provider. It is used only when you pick it, never as an automatic
 fallback unless you opt in with `ALLOW_CLOUD_DEFAULT=1`, and its API key never
 reaches the browser.
 
+## Run on an Apple Silicon Mac
+
+The [full Mac app](docs/native-apple-silicon.md) runs on loopback HTTPS with
+individual accounts, saved projects, private drafts and Listener mixes. A
+separate account-free studio lets you try a take. Both modes use
+one local model process per take. It offers an ACE-Step instrumental, English
+Chatterbox speech and MOSS effects. Each provider uses a separate arm64 Python
+environment. Install the pinned files first. Launching the editor does not
+download weights. The Mac profile has no cloud fallback or voice cloning.
+
+The original Docker and RTX 5090 verification instructions follow. Native
+Mac tests are separate from that release decision.
+
 ## Where things run
 
 | | Runs what | Why |
 | --- | --- | --- |
 | **Proxmox VM, RTX 5090** | The full stack — `compose.gpu.yml` | The models need the GPU |
-| **Your Mac** | Vite dev server; `docker-compose.yml` for smoke tests | arm64, no CUDA |
+| **Your Mac** | Native app with saved projects, or Vite and Compose for stub tests | arm64, no CUDA |
 
 `docker-compose.yml` runs **tone-generating stubs, not real models**. It exists
 to exercise the API, the job queue and the UI without a GPU. It is not a

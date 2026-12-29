@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiError,
   type Capability,
@@ -10,6 +10,7 @@ import {
 import { allFor, useModels } from '../hooks/useModels';
 import { saveBlob } from '../hooks/useIndexedAudio';
 import { formatElapsed } from '../lib/format';
+import { promptLength } from '../lib/promptLength';
 import useProjectStore, { trackIdForType } from '../store/useProjectStore';
 
 const CAPABILITIES: { id: Capability; label: string; placeholder: string }[] = [
@@ -72,9 +73,12 @@ export default function GenerationPanel() {
     [providers, providerId]
   );
 
-  const voiceId = provider?.voices.some(v => v.id === chosenVoiceId)
+  const lengthId = useId();
+  const length = promptLength(provider, text.trim());
+  const voices = provider?.supports_voice_cloning === false ? provider.voices.filter(v => !v.cloned) : provider?.voices;
+  const voiceId = voices?.some(v => v.id === chosenVoiceId)
     ? chosenVoiceId
-    : provider?.voices[0]?.id ?? '';
+    : voices?.[0]?.id ?? '';
 
   // Duration bounds come from the provider, not a fixed range: ACE-Step takes
   // 10-600 s, ElevenLabs SFX at most 22 s. A provider with no `seconds` param
@@ -86,6 +90,9 @@ export default function GenerationPanel() {
   );
   const minSeconds = secondsSpec?.minimum ?? 0;
   const maxSeconds = secondsSpec?.maximum ?? Infinity;
+  const rangeId = useId();
+  const invalidLength = !!secondsSpec && !(Number.isFinite(seconds) && seconds >= minSeconds && seconds <= maxSeconds);
+  const invalidNativeLength = provider?.native_apple && invalidLength;
 
   // On switching provider, keep the chosen length if it still fits, otherwise
   // take the new provider's default. Keyed on provider only, so typing a
@@ -146,11 +153,11 @@ export default function GenerationPanel() {
 
   const handleGenerate = async () => {
     const prompt = text.trim();
-    if (!sameVisit() || !prompt || !provider) return;
+    if (!sameVisit() || !prompt || !provider || length?.over) return;
     // Two clicks can arrive before React disables Generate. Keep one job to cancel.
     if (abortRef.current && !abortRef.current.signal.aborted) return;
 
-    if (secondsSpec && !(Number.isFinite(seconds) && seconds >= minSeconds && seconds <= maxSeconds)) {
+    if (invalidLength) {
       // Checked here rather than left to the server so an out-of-range value
       // never creates a job that can only fail.
       setError(`Length must be ${formatRange(minSeconds, maxSeconds)} seconds for ${provider.name}`);
@@ -230,7 +237,7 @@ export default function GenerationPanel() {
 
   if (expired) return null;
   const active = CAPABILITIES.find(c => c.id === capability)!;
-  const blocked = busy || !provider?.available || !text.trim();
+  const blocked = busy || !provider?.available || !text.trim() || length?.over || invalidNativeLength;
 
   return (
     <div className="panel">
@@ -246,7 +253,7 @@ export default function GenerationPanel() {
           </button>
         ))}
         <span className="spacer" />
-        {models && <span className="muted">device: {models.device}</span>}
+        {models && <span className="muted">{provider?.native_apple ? 'Apple Silicon' : 'device: ' + models.device}</span>}
       </div>
 
       {loading && <p className="muted">Discovering models…</p>}
@@ -258,14 +265,20 @@ export default function GenerationPanel() {
       )}
 
       <textarea
+        aria-label={active.label + ' prompt'}
+        aria-invalid={length?.over}
+        aria-describedby={length && lengthId}
         value={text}
         onChange={e => setText(e.target.value)}
         rows={4}
         placeholder={active.placeholder}
         disabled={busy}
       />
+      {length && <div id={lengthId} className={length.over ? 'error' : 'muted small'}>
+        {length.label}{length.over && <span role="alert"> · Shorten the prompt to generate.</span>}
+      </div>}
 
-      <div className="row">
+      <div className="row generation-controls">
         <label>
           Model
           <select value={providerId} onChange={e => setProviderId(e.target.value)} disabled={busy}>
@@ -285,11 +298,11 @@ export default function GenerationPanel() {
           </select>
         </label>
 
-        {capability === 'voice' && provider && provider.voices.length > 0 && (
+        {capability === 'voice' && voices && voices.length > 0 && (
           <label>
             Voice
             <select value={voiceId} onChange={e => setVoiceId(e.target.value)} disabled={busy}>
-              {provider.voices.map(v => (
+              {voices.map(v => (
                 <option key={v.id} value={v.id}>
                   {v.name}
                   {v.cloned ? ' (cloned)' : ''}
@@ -311,8 +324,12 @@ export default function GenerationPanel() {
               onChange={e => setSeconds(Number(e.target.value))}
               disabled={busy}
               aria-label="Length in seconds"
+              aria-invalid={invalidNativeLength}
+              aria-describedby={rangeId}
             />
-            s <span className="muted small">({formatRange(minSeconds, maxSeconds)})</span>
+            s <span id={rangeId} className={invalidNativeLength ? 'error' : 'muted small'}>
+              ({formatRange(minSeconds, maxSeconds)})
+            </span>
           </label>
         )}
 

@@ -37,7 +37,8 @@ os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="apg-test-")
 os.environ.setdefault("DEVICE", "cpu")
 os.environ.setdefault("DEV_STUB", "1")
 os.environ.setdefault("MODEL_IDLE_TIMEOUT", "0")      # no background sweeper unless a test asks
-for var in ("API_KEY", "GPU_LOCK_FILE", "ELEVENLABS_API_KEY", "HF_TOKEN", "SA3_MODEL", "PROVIDERS"):
+for var in ("API_KEY", "GPU_LOCK_FILE", "ELEVENLABS_API_KEY", "HF_TOKEN", "SA3_MODEL", "PROVIDERS",
+            "ACESTEP_REQUIRE_MLX", "CHATTERBOX_REQUIRE_MPS", "MOSS_REQUIRE_MLX", "STORY_NATIVE_ROOT"):
     os.environ.pop(var, None)
 
 

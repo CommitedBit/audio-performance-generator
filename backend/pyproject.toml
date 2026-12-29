@@ -54,7 +54,7 @@ flash = ["flash-attn>=2.6"]
 #     reason requirements-models.txt exists.
 # The administrator runs backups separately from the gateway and GPU images.
 backup = ["pyrage>=1.4,<2"]
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.6", "pyrage>=1.4,<2"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.6", "pyrage>=1.4,<2", "tomli>=2; python_version < '3.11'"]
 
 # No torch index here on purpose: the CUDA index is chosen per image by the
 # Dockerfile's TORCH_INDEX build arg (cu128 for Blackwell). A cu124 entry used

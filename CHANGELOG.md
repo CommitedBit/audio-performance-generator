@@ -9,6 +9,16 @@ cut a release: [docs/git-workflow.md](docs/git-workflow.md#releases).
 ## [Unreleased]
 
 ### Added
+- Run Story Theater on Apple Silicon with a private account library, saved
+  projects, drafts, sharing and Listener mixes. Use the Mac window or serve
+  the same app on loopback HTTPS with your own certificate. A separate
+  account-free studio remains available for quick takes.
+- Generate original instrumentals with ACE-Step Turbo, built-in English
+  speech with Chatterbox, and effects with MOSS. Local isolated workers
+  release the GPU after each job. The editor checks native limits and hides
+  unsupported voice cloning. The Mac profile has no cloud fallback.
+- Protect native takes from overload before WAV encoding. Over-range float
+  samples receive one gain adjustment, and invalid samples fail the job.
 - Administrators can reapply later deletions, revoked access and withdrawn
   mixes to a separate recovery copy. Old clients stay blocked and the
   report shows how much work could be missing.

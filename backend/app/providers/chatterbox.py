@@ -6,13 +6,15 @@ feature that makes it interesting versus a flat local TTS.
 """
 from __future__ import annotations
 
+import copy
 import importlib.util
 import logging
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from .. import storage
-from ..config import get_settings
+from ..config import _bool, get_settings
+from . import chatterbox_native
 from .base import (
     AudioResult,
     Capability,
@@ -22,6 +24,7 @@ from .base import (
     VoiceInfo,
     pcm_to_wav,
 )
+from .native_levels import native_wav
 
 log = logging.getLogger(__name__)
 
@@ -39,9 +42,14 @@ class ChatterboxProvider(Provider):
     requires_gpu = False          # runs on CPU, just slowly
     description = "Expressive English TTS with zero-shot voice cloning from a short reference sample."
 
-    def __init__(self) -> None:
+    def __init__(self, *, native: bool = False) -> None:
         super().__init__()
         self._voice_lock = threading.RLock()
+        self.require_mps = native or _bool("CHATTERBOX_REQUIRE_MPS")
+        self._execution: dict | None = None
+        if self.require_mps:
+            self.requires_gpu = True
+            self.description = "English text to speech with the built-in voice on Apple Silicon."
 
     @contextmanager
     def in_use(self):
@@ -58,7 +66,25 @@ class ChatterboxProvider(Provider):
             return ""
         return "chatterbox-tts is not installed in this image (pip install chatterbox-tts)"
 
+    def load_failure(self) -> str | None:
+        failure = super().load_failure()
+        # Discovery and health include the failure text. Third-party loaders
+        # can embed private checkpoint paths in their exceptions.
+        if self.require_mps and failure:
+            return "native Chatterbox failed to load"
+        return failure
+
+    def info(self) -> dict:
+        info = super().info()
+        if self.require_mps:
+            info["execution"] = copy.deepcopy(self._execution) if self.loaded else None
+        return info
+
     def _load(self):
+        if self.require_mps:
+            model, self._execution = chatterbox_native.load()
+            return model
+
         from chatterbox.tts import ChatterboxTTS
 
         device = get_settings().device
@@ -68,6 +94,8 @@ class ChatterboxProvider(Provider):
     def voices(self) -> list[VoiceInfo]:
         # The built-in voice plus every uploaded clone reference.
         out = [VoiceInfo(id="default", name="Chatterbox default", description="Built-in voice")]
+        if self.require_mps:
+            return out
         for rec in storage.list_voice_references():
             out.append(
                 VoiceInfo(id=rec["id"], name=rec.get("name", rec["id"]), description="Cloned", cloned=True)
@@ -77,7 +105,10 @@ class ChatterboxProvider(Provider):
     def params(self) -> list[ParamSpec]:
         return [
             ParamSpec("exaggeration", "float", 0.5, 0.0, 2.0, "Emotional intensity; above ~1.0 gets unstable"),
-            ParamSpec("cfg_weight", "float", 0.5, 0.0, 1.0, "Prompt adherence; lower is looser and often more natural"),
+            # In 0.1.7 T3 always doubles the BOS embedding but tts.py only
+            # doubles text for positive CFG. Zero yields mismatched batches.
+            ParamSpec("cfg_weight", "float", 0.5, 0.01 if self.require_mps else 0.0, 1.0,
+                      "Prompt adherence. Lower values sound looser."),
             ParamSpec("temperature", "float", 0.8, 0.05, 2.0, "Sampling randomness"),
         ]
 
@@ -86,6 +117,12 @@ class ChatterboxProvider(Provider):
             return self._generate(req)
 
     def _generate(self, req: GenerateRequest) -> AudioResult:
+        controls = ("exaggeration", "cfg_weight", "temperature")
+        if self.require_mps and (req.voice_id not in (None, "default") or req.params.keys() - controls):
+            raise ValueError("native Chatterbox accepts only the built-in voice")
+        cfg = req.params.get("cfg_weight", 0.5)
+        if self.require_mps and (type(cfg) not in (float, int) or not 0.01 <= cfg <= 1):
+            raise ValueError("Apple Chatterbox cfg_weight must be between 0.01 and 1")
         model = self.load()
 
         kwargs: dict = {}
@@ -95,7 +132,7 @@ class ChatterboxProvider(Provider):
                 raise ValueError(f"unknown voice reference: {req.voice_id}")
             kwargs["audio_prompt_path"] = str(ref)
 
-        for key in ("exaggeration", "cfg_weight", "temperature"):
+        for key in controls:
             if key in req.params and req.params[key] is not None:
                 kwargs[key] = float(req.params[key])
 
@@ -118,19 +155,22 @@ class ChatterboxProvider(Provider):
         # Chatterbox 0.1.7 replaces self.conds when given a reference, then
         # reuses it for the next built-in request, even across accounts.
         original = getattr(model, "conds", None)
-        try:
-            wav = model.generate(text, **kwargs)
-        finally:
-            if "audio_prompt_path" in kwargs:
-                model.conds = original
-        sr = int(getattr(model, "sr", 24000))
+        with chatterbox_native.synthesis(model, self._execution) if self.require_mps else nullcontext():
+            try:
+                wav = model.generate(text, **kwargs)
+            finally:
+                if "audio_prompt_path" in kwargs:
+                    model.conds = original
+            # Validate the watermarked output before marking synthesis successful.
+            return self._encode(wav, int(getattr(model, "sr", 24000)))
 
+    def _encode(self, wav, sr: int) -> AudioResult:
         # Chatterbox returns a torch tensor shaped (1, n).
         arr = wav.detach().cpu().numpy() if hasattr(wav, "detach") else wav
         if getattr(arr, "ndim", 1) == 2 and arr.shape[0] == 1:
             arr = arr[0]
 
-        audio = pcm_to_wav(arr, sr)
+        audio = native_wav(arr, sr) if self.require_mps else pcm_to_wav(arr, sr)
         return AudioResult(
             audio=audio,
             sample_rate=sr,
